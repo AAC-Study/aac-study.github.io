@@ -91,9 +91,12 @@ step('direct chat only between friends, and not when blocked', function () {
   // sender is forced to the caller
   ok(B, "insert into public.messages(chat_id, sender_id, body) values (" + q(cid) + ", " + q(A) + ", 'forged')");
   assert.strictEqual(ok(A, "select count(*) from public.messages where chat_id = " + q(cid) + " and body = 'forged' and sender_id = " + q(B)), '1');
+  const old = ok(B, "insert into public.messages(chat_id, body) values (" + q(cid) + ", 'before block') returning id");
   ok(A, rpc('sc_block', q(B) + ', true'));
   fails(B, "insert into public.messages(chat_id, body) values (" + q(cid) + ", 'hey')", 'sc_err_blocked');
+  fails(B, "update public.messages set body = 'rewritten' where id = " + old, 'sc_err_blocked');
   ok(A, rpc('sc_block', q(B) + ', false'));
+  ok(B, "update public.messages set body = 'edited after unblock' where id = " + old);
   ok(B, "insert into public.messages(chat_id, body) values (" + q(cid) + ", 'back')");
   ok(A, rpc('sc_friend_remove', q(B)));
   fails(B, "insert into public.messages(chat_id, body) values (" + q(cid) + ", 'hey')", 'sc_err_not_friends');
@@ -311,6 +314,8 @@ step('admin: invite code get/set, only for admin', function () {
   let err = '';
   try { admin("insert into auth.users(email, raw_user_meta_data) values ('z@x.y', '{\"name\":\"Z\",\"invite\":\"TEST\"}')"); } catch (e) { err = String(e.stderr || e.message); }
   assert.ok(/invalid_invite/.test(err), 'old code no longer works: ' + err);
+  // телефон пишет первую букву большой, лишний пробел: код всё равно подходит (10.12)
+  admin("insert into auth.users(email, raw_user_meta_data) values ('z2@x.y', '{\"name\":\"Z\",\"invite\":\" New-code-2026 \"}')");
   admin("update public.app_secrets set value = 'TEST' where key = 'invite_code'");
 admin("update public.app_secrets set value = '' where key = 'email_domains'");   // тестовые адреса @x.y
 });

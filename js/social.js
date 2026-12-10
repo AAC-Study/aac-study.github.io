@@ -923,7 +923,10 @@
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.blob();
-      }).then(function (b) { return URL.createObjectURL(b); }, function (e) { delete mediaCache[path]; throw e; });
+      }).then(function (b) {
+        // тип задаём сами: присланный .html с типом text/html не должен открыться на нашем сайте как страница
+        return URL.createObjectURL(new Blob([b], { type: m.kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' }));
+      }, function (e) { delete mediaCache[path]; throw e; });
       return mediaCache[path];
     }
   };

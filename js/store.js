@@ -452,8 +452,8 @@
           if (after > before) setTimeout(function () { U.toast(t('level_up', { n: after }), 'level'); }, 400);
           return { added: r.added, xp: r.xp, level: after, leveledUp: after > before };
         }, function (e) {
-          // нет сети или сбой сервера: очки не теряем — запоминаем и отправим ещё раз позже
-          if (!e || !e.status || e.status >= 500) { awardQ(key, { points: points, meta: meta || null }); throw e; }
+          // нет сети, сбой сервера или урок ещё не внесён в базу (bad_key до setup.html): очки не теряем — запоминаем и отправим ещё раз позже
+          if (!e || !e.status || e.status >= 500 || /bad_key/.test(e.message || '')) { awardQ(key, { points: points, meta: meta || null }); throw e; }
           awardQ(key, null); delete done[key]; throw e;
         });
       }
@@ -500,9 +500,11 @@
         var x = new Error(code); x.code = code; throw x;
       });
     };
-    Store.listIssues = function () {
+    Store.listIssues = function (openOnly) {
       if (!me || me.role !== 'admin') return Promise.resolve([]);
-      return api('GET', '/rest/v1/issues?select=id,info,resolved,created_at,profiles(name)&order=created_at.desc&limit=200').then(function (rows) {
+      // openOnly: только счётчик для точки в меню, без info (там скриншоты, это мегабайты на каждый переход)
+      var q = openOnly ? 'select=id,resolved,created_at&resolved=is.false&limit=200' : 'select=id,info,resolved,created_at,profiles(name)&order=created_at.desc&limit=200';
+      return api('GET', '/rest/v1/issues?' + q).then(function (rows) {
         return (rows || []).map(function (x) { return { id: x.id, at: x.created_at, who: x.profiles ? x.profiles.name : '', info: x.info, resolved: x.resolved }; });
       }).catch(function () { return []; });
     };

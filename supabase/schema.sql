@@ -43,7 +43,8 @@ language plpgsql security definer set search_path = public as $$
 declare code text; is_first boolean;
 begin
   select value into code from public.app_secrets where key = 'invite_code';
-  if coalesce(new.raw_user_meta_data->>'invite', '') is distinct from code then
+  -- без учёта регистра и пробелов: телефон сам делает первую букву большой (проверка 10.12)
+  if upper(btrim(coalesce(new.raw_user_meta_data->>'invite', ''))) is distinct from upper(btrim(code)) then
     raise exception 'invalid_invite';
   end if;
   if not public.email_domain_ok(new.email) then
@@ -51,7 +52,7 @@ begin
   end if;
   select not exists(select 1 from public.profiles) into is_first;
   insert into public.profiles(id, name, role)
-  values (new.id, coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)),
+  values (new.id, left(coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)), 64),
           case when is_first then 'admin' else 'student' end);
   return new;
 end $$;
@@ -299,9 +300,12 @@ alter table public.issues drop constraint if exists issues_info_size;
 alter table public.issues add constraint issues_info_size check (octet_length(info::text) <= 4500000) not valid;
 create or replace function public.issues_limit() returns trigger
 language plpgsql security definer set search_path = public as $$
+declare manual boolean := coalesce(new.info->>'type', '') = 'user';
 begin
-  if (select count(*) from public.issues where user_id = new.user_id and created_at > now() - interval '1 hour') >= 10 then raise exception 'too_many_reports'; end if;
-  if (select count(*) from public.issues where user_id = new.user_id) >= 300 then raise exception 'too_many_reports'; end if;
+  -- ручные сообщения и автоматические (ошибки, непонятый ответ) считаем отдельно, чтобы авто не съели лимит человека (10.12)
+  if (select count(*) from public.issues where user_id = new.user_id and created_at > now() - interval '1 hour'
+        and (coalesce(info->>'type', '') = 'user') = manual) >= 10 then raise exception 'too_many_reports'; end if;
+  if (select count(*) from public.issues where user_id = new.user_id and (coalesce(info->>'type', '') = 'user') = manual) >= 300 then raise exception 'too_many_reports'; end if;
   -- всего от одного человека не больше ~30 МБ (03.11)
   if new.user_id is not null and (select coalesce(sum(octet_length(i.info::text)), 0) from public.issues i where i.user_id = new.user_id)
      + octet_length(new.info::text) > 30000000 then raise exception 'too_many_reports'; end if;

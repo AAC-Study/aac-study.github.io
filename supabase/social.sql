@@ -589,6 +589,9 @@ begin
   if old.kind = 'text' and new.body is null then raise exception 'sc_err_empty'; end if;
   if old.kind <> 'text' and new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
   select * into c from public.chats where id = old.chat_id;
+  -- заблокированный не может переписать старые сообщения в личке (проверка 10.12)
+  if c.kind = 'direct' and exists(select 1 from public.chat_members k where k.chat_id = c.id and k.user_id <> old.sender_id
+                                   and public.sc_blocked_either(old.sender_id, k.user_id)) then raise exception 'sc_err_blocked'; end if;
   if c.kind = 'group' and public.sc_has_banned(c.banned_words, new.body) then raise exception 'sc_err_banned_word'; end if;
   if c.kind = 'group' and not c.p_links and public.sc_has_link(new.body)
      and not exists(select 1 from public.chat_members where chat_id = c.id and user_id = old.sender_id and role in ('owner', 'admin')) then

@@ -179,7 +179,7 @@
   }
   function refreshAdminDot() {
     var a = $('#nav-admin'); var bell = $('.bell');
-    Store.listIssues().then(function (items) {
+    Store.listIssues(true).then(function (items) {
       var open = items.filter(function (x) { return !x.resolved; }).length;
       if (a) a.classList.toggle('navlink--dot', open > 0);
       if (bell && Store.auth.current() && Store.auth.current().role === 'admin') bell.classList.toggle('bell--has', open > 0);
@@ -194,7 +194,7 @@
     if (p) { p.parentNode.removeChild(p); return; }
     var me = Store.auth.current();
     var pop = el('div', { class: 'notif-pop' }, [el('b', null, t('notifications')), el('p', { class: 'muted', style: 'margin:8px 0 0' }, t('no_notifications'))]);
-    if (me && me.role === 'admin') Store.listIssues().then(function (items) {
+    if (me && me.role === 'admin') Store.listIssues(true).then(function (items) {
       var n = items.filter(function (x) { return !x.resolved; }).length;
       if (n) { var pp = $('p', pop); pp.textContent = ''; pp.appendChild(el('a', { href: '#/admin' }, t('admin_new', { n: n }))); }
     });
