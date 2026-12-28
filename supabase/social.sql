@@ -481,7 +481,7 @@ begin
   -- защита от спама файлами (04.11): не больше 60 файлов в час и ~300 МБ всего от одного человека
   and (select count(*) from storage.objects o where o.bucket_id = 'chat'
          and (storage.foldername(o.name))[2] = auth.uid()::text and o.created_at > now() - interval '1 hour') < 60
-  and (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]+$' then (o.metadata->>'size')::bigint else 0 end), 0)
+  and (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]{1,15}$' then (o.metadata->>'size')::bigint else 0 end), 0)
          from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = auth.uid()::text) < 300000000;
 end $$;
 -- права в группе: 'info' | 'settings' | 'delete' | 'ban' | 'add' | 'pin' | 'promote'
@@ -560,8 +560,8 @@ on conflict do nothing;
 -- Старые значения не из набора сайта (реакция «constructor», титул «__proto__») ломали чат и список людей (круг 6),
 -- а титулы, рамки и стили выше уровня человека остались с тех пор, когда база их не проверяла (круг 7). Сайт такие
 -- и так не показывает. Пороги уровней в истории ни разу не повышались, формула уровня та же, что при записи (sc_level),
--- поэтому честно открытое не пропадает. Чистка не должна ронять установку: строка, которую не сохранить
--- (например, старые prefs больше 8 КБ под NOT VALID проверкой), пропускается с NOTICE. Повторный запуск ничего не трогает.
+-- поэтому честно открытое не пропадает. Старые prefs больше 8 КБ (проверка NOT VALID) ужимаем, пока строка не влезет:
+-- иначе на ней падали бан, очки и любая правка (круг 8). Ошибка одной строки установку не роняет. Повторный запуск ничего не трогает.
 do $$
 declare r record; np jsonb; nf text; lvl int; skipped text[] := '{}';
   known text[] := array['title', 'nickStyle', 'bubbleStyle', 'chatBg', 'hwRemind', 'pushTopics', 'hintOpen', 'demoUnlock'];   -- ключи, что читает сайт
@@ -576,23 +576,30 @@ begin
           and coalesce((select s.lvl from public.sc_style_levels s where s.kind = x.kind and s.id = np ->> x.k), 1000) > lvl);
     end if;
     nf := case when coalesce((select s.lvl from public.sc_style_levels s where s.kind = 'frame' and s.id = r.frame), 1000) > lvl then 'none' else r.frame end;
-    continue when np is not distinct from r.prefs and nf is not distinct from r.frame;
     if octet_length(np::text) > 8000 then
-      select coalesce(jsonb_object_agg(e.key, e.value), '{}') into np from jsonb_each(np) e where e.key = any(known);
+      -- сначала: только ключи сайта и только небольшие значения (hwRemind.tz на 9000 знаков и т. п. уходит)
+      if jsonb_typeof(np) = 'object' then
+        select coalesce(jsonb_object_agg(e.key, e.value), '{}') into np from jsonb_each(np) e where e.key = any(known) and octet_length(e.value::text) <= 1000;
+      end if;
+      -- всё ещё много — оставляем только титул и стили (они уже проверены выше)
+      if octet_length(np::text) > 8000 or jsonb_typeof(np) <> 'object' then
+        select coalesce(jsonb_object_agg(e.key, e.value), '{}') into np
+          from jsonb_each(case when jsonb_typeof(np) = 'object' then np else '{}' end) e
+          where e.key in ('title', 'nickStyle', 'bubbleStyle', 'chatBg') and octet_length(e.value::text) <= 200;
+      end if;
     end if;
-    if octet_length(np::text) > 8000 then skipped := skipped || r.id::text; continue; end if;
+    continue when np is not distinct from r.prefs and nf is not distinct from r.frame;
     begin
       update public.profiles set prefs = np, frame = nf where id = r.id;
     exception when others then skipped := skipped || r.id::text;
     end;
   end loop;
   if cardinality(skipped) > 0 then raise notice 'чистка оформления пропустила профили (поправить вручную): %', skipped; end if;
-  -- фон группы: убираем, если он выше уровня всех, кто мог его поставить (владелец и админы группы)
+  -- Фон группы: только неизвестные сайту id. Уровни тут не смотрим: старая база фон не проверяла, а ставить его могли
+  -- и участники с правом «информация», и владелец, которого уже нет, — честный фон пропал бы (круг 8)
   begin
     update public.chats c set bg = null
-      where c.bg is not null and coalesce((select s.lvl from public.sc_style_levels s where s.kind = 'bg' and s.id = c.bg), 1000)
-        > coalesce((select max(public.sc_level(p.xp)) from public.chat_members m join public.profiles p on p.id = m.user_id
-                    where m.chat_id = c.id and m.role in ('owner', 'admin')), -1);
+      where c.bg is not null and not exists(select 1 from public.sc_style_levels s where s.kind = 'bg' and s.id = c.bg);
   exception when others then raise notice 'чистка фона групп пропущена: %', sqlerrm;
   end;
 end $$;
@@ -662,7 +669,7 @@ begin
       -- файл должен лежать в бакете; размер берём у Storage, а не у браузера (проверка 28.12)
       select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
       if not found then raise exception 'sc_err_generic'; end if;
-      if md->>'size' ~ '^[0-9]+$' then new.file_size := least((md->>'size')::bigint, 2147483647)::int; end if;
+      if md->>'size' ~ '^[0-9]{1,15}$' then new.file_size := least((md->>'size')::bigint, 2147483647)::int; end if;
       if new.file_size is not null and (new.file_size < 0 or new.file_size > 10485760) then raise exception 'sc_err_generic'; end if;
       if new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
     else
@@ -931,18 +938,28 @@ begin
 end $$;
 
 -- действия с участником: kick | ban | unban | restrict | unrestrict | promote | demote
--- JSON от браузера: объект, и у каждого известного ключа свой тип (null можно). Раньше проходили число, массив, «true» строкой (круг 7)
+-- JSON от браузера: объект, и у каждого известного ключа свой тип (null можно). Раньше проходили число, массив, «true» строкой (круг 7).
+-- ["int", от, до] — целое в этих границах: дробное или огромное число давало сырую ошибку базы вместо sc_err_* (круг 8)
 create or replace function public.sc_json_ok(j jsonb, spec jsonb) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
   select j is not null and jsonb_typeof(j) = 'object'
-     and not exists(select 1 from jsonb_each(j) e where jsonb_typeof(e.value) <> 'null' and not coalesce((spec -> e.key) ? jsonb_typeof(e.value), true));
+     and not exists(select 1 from jsonb_each(j) e where jsonb_typeof(e.value) <> 'null' and (spec -> e.key) is not null and not (
+       case when spec -> e.key ->> 0 <> 'int' then (spec -> e.key) ? jsonb_typeof(e.value)
+            when jsonb_typeof(e.value) <> 'number' then false
+            else (e.value #>> '{}')::numeric between (spec -> e.key ->> 1)::numeric and (spec -> e.key ->> 2)::numeric
+                 and (e.value #>> '{}')::numeric % 1 = 0 end));
 $$;
 
+drop function if exists public.sc_member_action(uuid, uuid, text, timestamptz, jsonb);   -- срок стал текстом (круг 8)
 create or replace function public.sc_member_action(p_chat uuid, p_user uuid, p_action text,
-  p_until timestamptz default null, p_rights jsonb default '{}'::jsonb) returns text
+  p_until text default null, p_rights jsonb default '{}'::jsonb) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare me uuid := public.sc_uid(); a public.chat_members; t public.chat_members; ok boolean;
+declare me uuid := public.sc_uid(); a public.chat_members; t public.chat_members; ok boolean; until_at timestamptz;
 begin
+  -- срок — текстом и проверяем сами: «not-a-date» в параметре timestamptz давал сырую ошибку базы (круг 8)
+  if p_until is not null then
+    begin until_at := p_until::timestamptz; exception when others then raise exception 'sc_err_generic'; end;
+  end if;
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   select * into a from public.chat_members where chat_id = p_chat and user_id = me;
   if a.user_id is null then raise exception 'sc_err_not_member'; end if;
@@ -955,7 +972,7 @@ begin
     -- админа может ограничить только владелец или тот, кто его назначил
     if t.role = 'admin' and not (a.role = 'owner' or t.promoted_by = me) then raise exception 'sc_err_no_rights'; end if;
     if p_action = 'ban' then
-      insert into public.chat_bans(chat_id, user_id, until, by_id) values (p_chat, p_user, p_until, me)
+      insert into public.chat_bans(chat_id, user_id, until, by_id) values (p_chat, p_user, until_at, me)
         on conflict (chat_id, user_id) do update set until = excluded.until, by_id = excluded.by_id, created_at = now();
     end if;
     if p_action in ('kick', 'ban') then
@@ -964,7 +981,7 @@ begin
       perform public.sc_system(p_chat, me, case when p_action = 'ban' then 'banned' else 'kicked' end, p_user);
     elsif p_action = 'restrict' then
       if t.user_id is null then raise exception 'sc_err_not_member'; end if;
-      update public.chat_members set restricted_until = coalesce(p_until, 'infinity'::timestamptz), role = 'member',
+      update public.chat_members set restricted_until = coalesce(until_at, 'infinity'::timestamptz), role = 'member',
         r_info = false, r_delete = false, r_ban = false, r_add = false, r_pin = false, r_promote = false
         where chat_id = p_chat and user_id = p_user;
     else
@@ -1043,7 +1060,7 @@ declare me uuid := public.sc_uid(); k text; w text[];
                            'only_admins','slow_sec','autodel_sec','autodel_scope','banned_words'];
 begin
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
-  if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["number"],"autodel_sec":["number"],
+  if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["int",0,86400],"autodel_sec":["int",0,31622400],
       "banned_words":["array"],"only_admins":["boolean"],"p_text":["boolean"],"p_photos":["boolean"],"p_files":["boolean"],"p_stickers":["boolean"],
       "p_links":["boolean"],"p_reactions":["boolean"],"p_add":["boolean"],"p_pin":["boolean"],"p_info":["boolean"]}') then raise exception 'sc_err_generic'; end if;
   for k in select jsonb_object_keys(p_patch) loop
@@ -1183,7 +1200,7 @@ begin
     'sc_friend_request(uuid)', 'sc_friend_cancel(uuid)', 'sc_friend_accept(uuid)', 'sc_friend_decline(uuid)',
     'sc_friend_remove(uuid)', 'sc_friend_restore(uuid)', 'sc_block(uuid, boolean)', 'sc_pin_user(uuid, boolean)',
     'sc_public_stats(uuid)', 'sc_my_chats()', 'sc_mark_read(uuid)', 'sc_open_direct(uuid)', 'sc_create_group(text, uuid[])',
-    'sc_group_add(uuid, uuid[])', 'sc_member_action(uuid, uuid, text, timestamptz, jsonb)', 'sc_leave(uuid)',
+    'sc_group_add(uuid, uuid[])', 'sc_member_action(uuid, uuid, text, text, jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid, jsonb)', 'sc_pin_message(uuid, bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint, text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid, boolean)', 'sc_here(uuid, boolean)'] loop
     execute format('revoke execute on function public.%s from public, anon', f);
@@ -1253,7 +1270,7 @@ grant execute on function public.sc_orphan_files(int) to service_role;
 -- а не по лежащим файлам: удалённые тоже были загрузками («20 в час» иначе обходили удалением).
 create or replace function public.storage_quota() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare u uuid; sz bigint := case when new.metadata->>'size' ~ '^[0-9]+$' then (new.metadata->>'size')::bigint else 0 end;
+declare u uuid; sz bigint := case when new.metadata->>'size' ~ '^[0-9]{1,15}$' then (new.metadata->>'size')::bigint else 0 end;
   b record; mt text := lower(btrim(split_part(coalesce(new.metadata->>'mimetype', ''), ';', 1)));
 begin
   -- Коды: Storage отвечает 4xx с нашим текстом только на 42501 (403) и 22P02 (400), на остальные — 500 без текста (круг 7)
@@ -1286,7 +1303,7 @@ begin
     if u is null then return new; end if;
     if exists(select 1 from public.profiles where id = u and banned) then raise exception 'sc_err_banned' using errcode = '42501'; end if;
     if not public.quota_take(u, 'chat_up', 1, 60, interval '1 hour') then raise exception 'sc_err_upload_rate' using errcode = '42501'; end if;
-    if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]+$' then (o.metadata->>'size')::bigint else 0 end), 0)
+    if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]{1,15}$' then (o.metadata->>'size')::bigint else 0 end), 0)
           from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = u::text) + sz > 300000000 then
       raise exception 'sc_err_upload_full' using errcode = '42501';
     end if;
@@ -1442,7 +1459,7 @@ declare f text;
     'sc_friend_request(uuid)', 'sc_friend_cancel(uuid)', 'sc_friend_accept(uuid)', 'sc_friend_decline(uuid)',
     'sc_friend_remove(uuid)', 'sc_friend_restore(uuid)', 'sc_block(uuid,boolean)', 'sc_pin_user(uuid,boolean)',
     'sc_public_stats(uuid)', 'sc_my_chats()', 'sc_mark_read(uuid)', 'sc_open_direct(uuid)', 'sc_create_group(text,uuid[])',
-    'sc_group_add(uuid,uuid[])', 'sc_member_action(uuid,uuid,text,timestamp with time zone,jsonb)', 'sc_leave(uuid)',
+    'sc_group_add(uuid,uuid[])', 'sc_member_action(uuid,uuid,text,text,jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid,jsonb)', 'sc_pin_message(uuid,bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
     'sc_seen()', 'sc_presence(uuid[])',

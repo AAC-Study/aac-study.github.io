@@ -259,7 +259,8 @@
 
     Store.sb = { url: URL, key: KEY, api: api, uid: function () { return sess && sess.user.id; },
       token: function () { return fresh().then(function (x) { return x && x.access_token; }); },
-      rpc: function (name, args, opts) { return api('POST', '/rest/v1/rpc/' + name, args || {}, opts); }, compat: compat };
+      rpc: function (name, args, opts) { return api('POST', '/rest/v1/rpc/' + name, args || {}, opts); }, compat: compat,
+      oldDb: function () { return oldDb; } };
 
     /* ссылка из письма «подтверди почту»: Supabase возвращает сюда с #access_token=… — сразу входим */
     function fromLink() {

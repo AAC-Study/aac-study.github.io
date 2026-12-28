@@ -472,6 +472,13 @@ alter table public.push_subs add constraint push_subs_endpoint_ok check (
 -- язык только из списка (иначе пуши ломались у всех после такой подписки), ua не длиннее 300 (проверка 28.12)
 alter table public.push_subs drop constraint if exists push_subs_lang_ok;
 alter table public.push_subs add constraint push_subs_lang_ok check (lang in ('he', 'ru', 'en') and (ua is null or char_length(ua) <= 300)) not valid;
+-- старые подписки до этих проверок (круг 8): чужой адрес вместо службы пушей или ключи длиннее нормы — не настоящая подписка,
+-- удаляем (функция слала бы туда пуши); язык не из списка и длинный ua — правим на месте, подписка остаётся
+delete from public.push_subs where not (
+  endpoint ~* '^https://([a-z0-9-]+\.)*(fcm\.googleapis\.com|android\.googleapis\.com|updates\.push\.services\.mozilla\.com|notify\.windows\.com|push\.apple\.com)/'
+  and char_length(endpoint) <= 1000 and char_length(p256dh) <= 200 and char_length(auth) <= 100);
+update public.push_subs set lang = case when lang is null or lang in ('he', 'ru', 'en') then lang else 'he' end, ua = left(ua, 300)
+  where lang not in ('he', 'ru', 'en') or char_length(ua) > 300;
 create or replace function public.push_subs_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
@@ -491,6 +498,13 @@ delete from public.push_subs where origin is null and created_at < '2026-11-02 1
 -- 2) Сообщения о проблемах: не больше ~4 МБ (4 фото), 10 в час и 300 всего от одного человека.
 alter table public.issues drop constraint if exists issues_info_size;
 alter table public.issues add constraint issues_info_size check (octet_length(info::text) <= 4500000) not valid;
+-- старые сообщения больше лимита (до проверки 02.11): админ не мог отметить их решёнными. Строка остаётся,
+-- а вместо info — короткая метка: тип, начало текста и первые имена полей (круг 8)
+update public.issues set info = jsonb_strip_nulls(jsonb_build_object('trimmed', true,
+    'type', case when jsonb_typeof(info -> 'type') = 'string' then left(info ->> 'type', 20) end,
+    'text', case when jsonb_typeof(info -> 'text') = 'string' then left(info ->> 'text', 2000) end,
+    'keys', case when jsonb_typeof(info) = 'object' then (select coalesce(jsonb_agg(k), '[]') from (select k from jsonb_object_keys(info) k order by k limit 10) x) end))
+  where octet_length(info::text) > 4500000;
 create or replace function public.issues_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare manual boolean := coalesce(new.info->>'type', '') = 'user';

@@ -168,10 +168,10 @@ step('group: member permissions (text, links, stickers, photos, reactions)', fun
   fails(B, "insert into public.messages(chat_id, kind, media_path) values (" + q(G) + ", 'photo', " + q(G + '/' + C + '/x.jpg') + ")", 'sc_err_generic');
 });
 step('group: restrict until date, ban, admins rights', function () {
-  fails(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'restrict', now() + interval '1 hour', '{}'"), 'sc_err_no_rights');
+  fails(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'restrict', (now() + interval '1 hour')::text, '{}'"), 'sc_err_no_rights');
   ok(A, rpc('sc_member_action', q(G) + ", " + q(B) + ", 'promote', null, '{\"ban\": true, \"delete\": true}'"));
   fails(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'promote', null, '{\"info\": true}'"), 'sc_err_no_rights');
-  ok(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'restrict', now() + interval '1 hour', '{}'"));
+  ok(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'restrict', (now() + interval '1 hour')::text, '{}'"));
   fails(C, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'muted?')", 'sc_err_restricted');
   ok(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'unrestrict', null, '{}'"));
   ok(C, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'free')");
@@ -1072,11 +1072,13 @@ step('O4 rights / group patch must be a JSON object with the right value types',
     fails(R3.x, rpc('sc_group_update', q(g) + ", " + bad), 'sc_err_generic');
   ok(R3.x, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0, \"banned_words\": [\"a\"], \"about\": null, \"p_text\": true}'"));
 });
-step('P2/P5 setup cleanup never fails: >8 KB prefs trimmed to known keys or skipped with NOTICE; locked items above the level reset', function () {
-  const big = newUser('P2 big'), huge = newUser('P2 huge'), low = newUser('P5 low'), high = newUser('P5 high');
+step('P2/P5/R1/R3 setup cleanup never fails and skips no row: >8 KB prefs trimmed until they fit; locked items above the level reset; group bg only if unknown', function () {
+  const big = newUser('P2 big'), huge = newUser('P2 huge'), huge2 = newUser('R3 huge2'), low = newUser('P5 low'), high = newUser('P5 high');
   admin("alter table public.profiles drop constraint profiles_prefs_size");
   admin("update public.profiles set frame = 'bogus', prefs = jsonb_build_object('title', '__proto__', 'hintOpen', false, 'junk', repeat('x', 9000)) where id = " + q(big));
   admin("update public.profiles set frame = 'bogus', prefs = jsonb_build_object('title', '__proto__', 'pushTopics', jsonb_build_object('x', repeat('y', 9000))) where id = " + q(huge));
+  admin("update public.profiles set prefs = jsonb_build_object('title', 'newbie', 'hwRemind', jsonb_build_object('tz', repeat('z', 1500)), 'pushTopics', jsonb_build_object('a', repeat('p', 900)), " +
+    "'hintOpen', repeat('h', 900), 'demoUnlock', repeat('d', 900), 'nickStyle', 'plain', 'bubbleStyle', repeat('b', 900), 'chatBg', repeat('c', 900), 'x', repeat('w', 9000)) where id = " + q(huge2));
   admin("update public.profiles set xp = 0, frame = 'golden', prefs = '{\"title\":\"legend\",\"nickStyle\":\"celestial\",\"bubbleStyle\":\"classic\",\"chatBg\":\"petals\",\"lang\":\"ru\"}' where id = " + q(low));
   admin("update public.profiles set xp = 1000000, frame = 'golden', prefs = '{\"title\":\"legend\",\"nickStyle\":\"celestial\"}' where id = " + q(high));
   admin("alter table public.profiles add constraint profiles_prefs_size check (octet_length(prefs::text) <= 8000) not valid");
@@ -1089,15 +1091,43 @@ step('P2/P5 setup cleanup never fails: >8 KB prefs trimmed to known keys or skip
   for (let i = 0; i < 2; i++) {
     const r = setup();
     assert.strictEqual(r.status, 0, 'setup run ' + (i + 1) + ' failed: ' + (r.stderr || '').split('\n').filter((l) => /ERROR/.test(l)).join(' '));
-    assert.ok(new RegExp('пропустила профили.*' + huge).test(r.stderr), 'NOTICE names the skipped row');
+    assert.ok(!/пропустила профили/.test(r.stderr), 'no row skipped');
   }
   assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(big)), 'none|{"hintOpen": false}', 'trimmed to the keys the site uses');
-  assert.strictEqual(admin("select frame || '|' || (prefs->>'title') from public.profiles where id = " + q(huge)), 'bogus|__proto__', 'too big even trimmed: left as is');
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(huge)), 'none|{}', 'big value inside a known key dropped');
   assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(low)), 'none|{"lang": "ru", "bubbleStyle": "classic"}', 'locked items reset, open ones kept');
   assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(high)), 'golden|{"title": "legend", "nickStyle": "celestial"}', 'honest high level keeps everything');
-  assert.strictEqual(admin("select coalesce(bg, 'null') from public.chats where id = " + q(gl)), 'null', 'group bg above every admin level removed');
+  assert.strictEqual(admin("select string_agg(k, ',' order by k) from public.profiles, jsonb_object_keys(prefs) k where id = " + q(huge2)), 'demoUnlock,hintOpen,nickStyle,pushTopics,title',
+    'unknown key, big hwRemind and invalid styles dropped; small known values kept');
+  assert.strictEqual(admin("select count(*) from public.profiles where octet_length(prefs::text) > 8000"), '0', 'every row fits');
+  admin("update public.profiles set xp = xp + 1 where id in (" + q(big) + ", " + q(huge) + ", " + q(huge2) + ")");   // как award: строка правится
+  assert.strictEqual(admin("select bg from public.chats where id = " + q(gl)), 'petals', 'R1: known bg kept even above the owner level');
   assert.strictEqual(admin("select bg from public.chats where id = " + q(R3.g5)), 'petals', 'a high-level admin could set it: kept');
-  admin("update public.profiles set prefs = '{}' where id = " + q(huge));
+  admin("update public.chats set bg = 'no-such-bg' where id = " + q(gl)); setup();
+  assert.strictEqual(admin("select coalesce(bg, 'null') from public.chats where id = " + q(gl)), 'null', 'unknown bg id removed');
+});
+step('Q1 numbers and dates: out-of-range, fractional and bad dates answer sc_err_generic, not a raw database error', function () {
+  const g = R3.g5;
+  for (const bad of ["'{\"slow_sec\": 99999999999999}'", "'{\"slow_sec\": 1.5}'", "'{\"slow_sec\": -1}'", "'{\"autodel_sec\": 31622401}'", "'{\"autodel_sec\": 1e400}'"])
+    fails(R3.x, rpc('sc_group_update', q(g) + ", " + bad), 'sc_err_generic');
+  ok(R3.x, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 30, \"autodel_sec\": 0}'"));
+  fails(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'restrict', 'not-a-date', '{}'"), 'sc_err_generic');
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'restrict', '2099-01-01T00:00:00Z', '{}'"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'unrestrict', null, '{}'"));
+  ok(R3.x, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0}'"));
+});
+step('R4 legacy issue over 4.5 MB and legacy push subscriptions: setup trims or removes them, admin can resolve, ban and award', function () {
+  const u = newUser('R4 u');
+  admin("alter table public.issues drop constraint issues_info_size; alter table public.push_subs drop constraint push_subs_endpoint_ok; alter table public.push_subs drop constraint push_subs_lang_ok");
+  const iss = admin("insert into public.issues(user_id, info) values (" + q(u) + ", jsonb_build_object('type', 'user', 'text', 'help', 'images', jsonb_build_array(repeat('i', 4600000)))) returning id");
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang, ua) values (" + q(u) + ", 'https://evil.example/x', 'p', 'a', 'ru', 'x'), (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/r4', 'p', 'a', 'xx', " + "repeat('u', 400))");
+  admin("alter table public.profiles drop constraint profiles_prefs_size; update public.profiles set prefs = to_jsonb(repeat('s', 9000)) where id = " + q(u));
+  const r = setup(); assert.strictEqual(r.status, 0, (r.stderr || '').split('\n').filter((l) => /ERROR/.test(l)).join(' '));
+  assert.strictEqual(admin("select prefs::text from public.profiles where id = " + q(u)), '{}', 'R3: 9 KB prefs that are not an object → {}');
+  assert.strictEqual(admin("select info::text from public.issues where id = " + iss), '{"keys": ["images", "text", "type"], "text": "help", "type": "user", "trimmed": true}');
+  assert.strictEqual(admin("select string_agg(endpoint || ' ' || lang || ' ' || char_length(ua), ',') from public.push_subs where user_id = " + q(u)), 'https://fcm.googleapis.com/fcm/send/r4 he 300');
+  admin("update public.issues set resolved = true where id = " + iss);
+  ok(A, "select public.admin_ban(" + q(u) + ", true)"); ok(A, "select public.admin_ban(" + q(u) + ", false)");
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

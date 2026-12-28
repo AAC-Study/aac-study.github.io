@@ -517,8 +517,8 @@
           if (st.closed) return;
           enable(true);
           save.querySelector('.av__save-l').textContent = tt('av_save');
-          var c = window.Social && Social.normErr(e).code;   // лимит или запрет из базы — своим текстом (круг 7)
-          msgSlot.innerHTML = ''; msgSlot.appendChild(msgBox({ kind: 'bad', text: c && c !== 'sc_err_generic' && c !== 'err_network' ? tt(c) : tt('av_err_save') }));
+          var c = window.Social && Social.normErr(e).code;   // лимит из базы — своим текстом (круг 7); отказ RLS старой базы — это лимит, а не «нет прав» (круг 8)
+          msgSlot.innerHTML = ''; msgSlot.appendChild(msgBox({ kind: 'bad', text: c && ['sc_err_generic', 'err_network', 'sc_err_no_rights'].indexOf(c) < 0 ? tt(c) : tt('av_err_save') }));
         });
       }
     }
