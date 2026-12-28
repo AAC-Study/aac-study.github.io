@@ -6,7 +6,7 @@
 try {
   var fl = document.createElement('link');
   fl.rel = 'stylesheet'; fl.media = 'print';
-  fl.href = 'https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap';
+  fl.href = 'https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700;800&family=Nunito:wght@400;600;700;800&family=Varela+Round&family=JetBrains+Mono:wght@400;600&display=swap';
   fl.onload = function () { fl.media = 'all'; };
   document.head.appendChild(fl);
 } catch (e) {}
