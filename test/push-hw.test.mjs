@@ -30,6 +30,7 @@ const page = (rows, q) => { const off = Number(q.get('offset')) || 0; return row
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url), m = init.method || 'GET', q = u.searchParams;
   const p = u.pathname.replace('/rest/v1/', '');
+  if (String(url).length > 8000) return J({ message: 'URI Too Long' }, 414);   // как сервер перед PostgREST (~220 id в in.(…))
   if (u.pathname === '/auth/v1/user') return J({}, 401);
   if (p === 'app_secrets') { const key = q.get('key').slice(3); if (key === 'cron_key') return J([{ value: W.cron }]); if (key === 'vapid') return J([{ value: '{}' }]); return J([]); }
   if (p === 'hw_items') return J(W.items);

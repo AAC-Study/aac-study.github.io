@@ -16,7 +16,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
       or lower(split_part(coalesce(email, ''), '@', 2)) = any (string_to_array(replace(lower((select value from public.app_secrets where key = 'email_domains')), ' ', ''), ','));
 $$;
 revoke execute on function public.email_domain_ok(text) from public, anon, authenticated;
--- для сайта: можно ли сменить почту на эту (только вошедшим; список доменов сам не показываем)
+-- можно ли сменить почту на эту. Сайт её пока не зовёт (экрана смены почты нет) — снаружи закрыта (круг 3)
 create or replace function public.email_domain_allowed(p_email text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select auth.uid() is not null and public.email_domain_ok(left(p_email, 320));
@@ -96,9 +96,26 @@ $$;
 revoke execute on function public.name_ok(text, uuid) from public, anon, authenticated;
 
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
+create or replace function public.profile_name(p_meta jsonb, p_email text, p_id uuid) returns text
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare nm text; base text;
+begin
+  nm := left(coalesce(nullif(trim(p_meta->>'name'), ''), split_part(p_email, '@', 1)), 64);
+  -- имя не подошло — регистрацию не ломаем: «имя (2)», без невидимых символов (часть почты не показываем другим)
+  if not public.name_ok(nm, p_id) then
+    base := btrim(regexp_replace(nm, '[\u0001-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'));
+    if regexp_replace(public.name_key(base), '[!-/:-@\[-`{-~]+', '', 'g') = '' then base := 'User'; end if;
+    for i in 2..99 loop
+      nm := left(base, 58) || ' (' || i || ')';
+      exit when public.name_ok(nm, p_id);
+    end loop;
+  end if;
+  return nm;
+end $$;
+
 create or replace function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare code text; is_first boolean; nm text; base text;
+declare code text; is_first boolean; nm text;
 begin
   select value into code from public.app_secrets where key = 'invite_code';
   -- без учёта регистра и пробелов: телефон сам делает первую букву большой (проверка 10.12)
@@ -109,23 +126,31 @@ begin
     raise exception 'bad_email_domain';
   end if;
   select not exists(select 1 from public.profiles) into is_first;
-  nm := left(coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)), 64);
-  -- имя не подошло — регистрацию не ломаем: «имя (2)», без невидимых символов (часть почты не показываем другим)
-  if not public.name_ok(nm, new.id) then
-    base := btrim(regexp_replace(nm, '[\u0001-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'));
-    if regexp_replace(public.name_key(base), '[!-/:-@\[-`{-~]+', '', 'g') = '' then base := 'User'; end if;
-    for i in 2..99 loop
-      nm := left(base, 58) || ' (' || i || ')';
-      exit when public.name_ok(nm, new.id);
-    end loop;
-  end if;
-  insert into public.profiles(id, name, role)
-  values (new.id, nm, case when is_first then 'admin' else 'student' end);
+  nm := public.profile_name(new.raw_user_meta_data, new.email, new.id);
+  -- почта не подтверждена — профиль другим не виден (иначе чужой адрес «занимал» имя в списке людей, круг 3)
+  insert into public.profiles(id, name, role, confirmed)
+  values (new.id, nm, case when is_first then 'admin' else 'student' end, new.email_confirmed_at is not null);
   return new;
 end $$;
+-- уже существующие профили остаются видны (по умолчанию true): старые записи по почте не сверяем —
+-- в копии живых данных у всех email_confirmed_at пустой, сверка спрятала бы всех
+alter table public.profiles add column if not exists confirmed boolean not null default true;
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
+-- подтвердил почту — профиль виден; имя берём заново из данных регистрации (сверка с админами — на этот момент)
+create or replace function public.handle_user_confirmed() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if old.email_confirmed_at is null and new.email_confirmed_at is not null then
+    update public.profiles set confirmed = true, name = public.profile_name(new.raw_user_meta_data, new.email, new.id)
+     where id = new.id and not confirmed;
+  end if;
+  return new;
+end $$;
+drop trigger if exists on_auth_user_confirmed on auth.users;
+create trigger on_auth_user_confirmed after update of email_confirmed_at on auth.users
+  for each row execute function public.handle_user_confirmed();
 -- смена почты тоже только на разрешённую
 create or replace function public.check_email_change() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
@@ -214,14 +239,39 @@ create policy "issues: reporter sees own" on public.issues for select to authent
 drop policy if exists "issues: admin reads" on public.issues;
 create policy "issues: admin reads" on public.issues for select to authenticated
   using (exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
+-- список для админа: без картинок и html (было ~36 МБ за раз), одно сообщение — целиком (круг 3)
+create or replace function public.admin_issues(p_id bigint default null) returns json
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  if p_id is not null then
+    return (select row_to_json(x) from (select i.id, i.info, i.resolved, i.created_at, p.name as who
+      from public.issues i left join public.profiles p on p.id = i.user_id where i.id = p_id) x);
+  end if;
+  return (select coalesce(json_agg(x order by x.created_at desc, x.id desc), '[]'::json) from (
+    -- без html, картинок и любых полей длиннее 2 КБ (сообщение пишет кто угодно, поля любые); heavy — догрузить целиком
+    select i.id, l.info, i.resolved, i.created_at, p.name as who, l.info is distinct from i.info as heavy,
+      case when jsonb_typeof(i.info) = 'object' and i.info ? 'images' then case when jsonb_typeof(i.info->'images') = 'array' then jsonb_array_length(i.info->'images') else 0 end end as img_n
+    from public.issues i left join public.profiles p on p.id = i.user_id
+    cross join lateral (select case when jsonb_typeof(i.info) = 'object'
+        then (select coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) from jsonb_each(i.info) e where e.key not in ('html', 'images') and octet_length(e.value::text) <= 2000)
+        when octet_length(i.info::text) <= 2000 then i.info end as info) l
+    order by i.created_at desc, i.id desc limit 200) x);
+end $$;
+drop policy if exists "issues: admin deletes" on public.issues;
+create policy "issues: admin deletes" on public.issues for delete to authenticated
+  using (exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
 drop policy if exists "issues: admin updates" on public.issues;
 create policy "issues: admin updates" on public.issues for update to authenticated
   using (exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
 
 -- Аватарки: публичное чтение, запись только в свою папку <user_id>/...
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('avatars', 'avatars', true, 204800, array['image/jpeg','image/png','image/webp'])
-on conflict (id) do nothing;
+do $b$ begin
+  insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  values ('avatars', 'avatars', true, 204800, array['image/jpeg','image/png','image/webp'])
+  on conflict (id) do nothing;
+exception when others then raise notice 'avatars bucket: %', sqlerrm;
+end $b$;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
 -- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час.
 -- Это быстрая проверка; точный подсчёт (и одновременные загрузки) — в триггере storage_quota (social.sql).
@@ -339,7 +389,7 @@ create policy "push: own update" on public.push_subs for update to authenticated
 
 -- забаненный со старым токеном видит только себя (проверка 28.12, круг 2)
 drop policy if exists "profiles: read by members" on public.profiles;
-create policy "profiles: read by members" on public.profiles for select to authenticated using (id = auth.uid() or public.me_ok());
+create policy "profiles: read by members" on public.profiles for select to authenticated using (id = auth.uid() or (confirmed and public.me_ok()));
 
 -- ---------- что из профиля видят другие (проверка 28.12) ----------
 -- Другим видны только эти столбцы; last_seen (в сети ли) — только через sc_presence, где учтена блокировка.
@@ -555,8 +605,20 @@ begin
   if new.encrypted_password is distinct from old.encrypted_password
      and coalesce(old.encrypted_password, '') <> '' then
     select changed_at into last from public.pass_changes where user_id = new.id;
+    -- сброс по ссылке из письма («Забыл пароль?») не ждёт 24 часа: иначе после взлома хозяин сутки не мог вернуть
+    -- аккаунт (круг 3). Признак: письмо было (recovery_sent_at) в последний час, ссылку уже открыли (токен стёрт)
+    -- и после письма появился вход по ссылке (в auth.mfa_amr_claims это 'otp', в старых версиях 'recovery').
     if last is not null and last > now() - interval '24 hours' then
-      raise exception 'pass_cooldown';
+      begin
+        -- old.: при смене пароля Supabase в том же UPDATE стирает recovery_sent_at
+        if old.recovery_sent_at > now() - interval '1 hour' and coalesce(old.recovery_token, '') = ''
+           and exists(select 1 from auth.mfa_amr_claims c join auth.sessions s on s.id = c.session_id
+                      where s.user_id = new.id and c.authentication_method in ('otp', 'recovery') and c.created_at >= old.recovery_sent_at) then
+          last := null;
+        end if;
+      exception when others then null;   -- нет таблицы/прав — обычное правило
+      end;
+      if last is not null then raise exception 'pass_cooldown'; end if;
     end if;
     insert into public.pass_changes(user_id, changed_at) values (new.id, now())
       on conflict (user_id) do update set changed_at = excluded.changed_at;

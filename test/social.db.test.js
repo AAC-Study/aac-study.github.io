@@ -508,7 +508,7 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   const own = 'http://127.0.0.1:54321/storage/v1/object/public/avatars/' + P.p + '/avatar-1.jpg';
   fails(P.p, "update public.profiles set avatar_url = 'https://attacker.example/track.png' where id = " + q(P.p), 'sc_err_generic');
   fails(P.p, "update public.profiles set avatar_url = " + q(own) + " where id = " + q(P.p), 'sc_err_generic');   // файла нет
-  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.p + '/avatar-1.jpg') + ")");
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('avatars', " + q(P.p + '/avatar-1.jpg') + ", '{\"mimetype\":\"image/jpeg\",\"size\":1000}')");
   fails(P.p, "update public.profiles set avatar_url = " + q(own.replace(P.p + '/', P.r + '/')) + " where id = " + q(P.p), 'sc_err_generic');
   fails(P.p, "update public.profiles set avatar_url = 'data:image/png;base64,' || repeat('A', 1000) where id = " + q(P.p), 'sc_err_generic');
   // R4: адреса проекта нет (setup.html не запускали) — аватарку не принимаем вообще
@@ -518,7 +518,7 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   admin("insert into public.app_secrets(key, value) values ('api_url', 'https://proj.supabase.co') on conflict (key) do update set value = excluded.value");
   fails(P.p, "update public.profiles set avatar_url = " + q(own + '?x') + " where id = " + q(P.p), 'sc_err_generic');
   fails(P.p, "update public.profiles set avatar_url = " + q(own.replace('avatar-1', 'avatar-1x')) + " where id = " + q(P.p), 'sc_err_generic');
-  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.p + '/avatar-2.jpg') + ")");
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('avatars', " + q(P.p + '/avatar-2.jpg') + ", '{\"mimetype\":\"image/jpeg\",\"size\":1000}')");
   fails(P.p, "update public.profiles set avatar_url = " + q(own.replace('avatar-1', 'avatar-2')) + " where id = " + q(P.p), 'sc_err_generic');   // другой хост
   ok(P.p, "update public.profiles set avatar_url = 'https://proj.supabase.co/storage/v1/object/public/avatars/" + P.p + "/avatar-2.jpg' where id = " + q(P.p));
   admin("delete from public.app_secrets where key = 'api_url'");
@@ -729,7 +729,7 @@ step('R11 sweep lists avatars nobody uses (changed, removed, deleted account), o
   const x = newUser('S28 sweep');
   admin("insert into public.app_secrets(key, value) values ('api_url', 'http://127.0.0.1:54321') on conflict (key) do update set value = excluded.value");
   const cur = x + '/avatar-2.jpg', old = x + '/avatar-1.jpg', fresh = x + '/avatar-3.jpg', gone = '00000000-0000-0000-0000-00000000dead/avatar-1.jpg';
-  admin("insert into storage.objects(bucket_id, name, created_at) values ('avatars', " + q(cur) + ", now() - interval '2 hours'), ('avatars', " + q(old) + ", now() - interval '2 hours'), ('avatars', " + q(fresh) + ", now()), ('avatars', " + q(gone) + ", now() - interval '2 hours')");
+  admin("insert into storage.objects(bucket_id, name, created_at, metadata) values ('avatars', " + q(cur) + ", now() - interval '2 hours', '{\"mimetype\":\"image/jpeg\",\"size\":1000}'), ('avatars', " + q(old) + ", now() - interval '2 hours', null), ('avatars', " + q(fresh) + ", now(), null), ('avatars', " + q(gone) + ", now() - interval '2 hours', null)");
   admin("update public.profiles set avatar_url = 'http://127.0.0.1:54321/storage/v1/object/public/avatars/" + cur + "' where id = " + q(x));
   const list = admin("select string_agg(n, ',' order by n) from public.sc_orphan_avatars(1000) n where n like " + q(x + '/%') + " or n = " + q(gone)).split(',').sort();
   assert.deepStrictEqual(list, [gone, old].sort());
@@ -737,14 +737,174 @@ step('R11 sweep lists avatars nobody uses (changed, removed, deleted account), o
 });
 step('R12 email change: allowed-domain check for the site; a not-allowed new address is refused before any mail', function () {
   admin("update public.app_secrets set value = 'gmail.com' where key = 'email_domains'");
-  assert.strictEqual(ok(P.p, "select public.email_domain_allowed('x@evil.example')"), 'f');
-  assert.strictEqual(ok(P.p, "select public.email_domain_allowed('x@gmail.com')"), 't');
-  assert.strictEqual(ok('', "select public.email_domain_allowed('x@gmail.com')"), 'f', 'not for guests');
+  // F4: функция только внутренняя (её зовёт триггер), снаружи закрыта
+  assert.strictEqual(admin("select public.email_domain_ok('x@evil.example')"), 'f');
+  assert.strictEqual(admin("select public.email_domain_ok('x@gmail.com')"), 't');
+  fails(P.p, "select public.email_domain_allowed('x@gmail.com')", 'permission denied');
+  fails('', "select public.email_domain_allowed('x@gmail.com')", 'permission denied');
   try { admin("update auth.users set email_change = 'x@evil.example' where id = " + q(P.p)); assert.fail('allowed'); }
   catch (e) { assert.ok(/bad_email_domain/.test(String(e.stderr || e.message))); }
   admin("update auth.users set email_change = 'x@gmail.com' where id = " + q(P.p));
   admin("update auth.users set email_change = null where id = " + q(P.p));
   admin("update public.app_secrets set value = '' where key = 'email_domains'");
+});
+/* ---------- круг 3 (E/F) ---------- */
+const R3 = {};
+step('R3 setup', function () {
+  ['x', 'y', 'z', 'w', 'v'].forEach(function (n) { R3[n] = newUser('R3 ' + n); });
+  ['y', 'z', 'w', 'v'].forEach(function (n) { befriend(R3.x, R3[n]); });
+  R3.e = admin("select string_agg(id, ',' order by id) from (select id from public.sc_emoji where kind = 'reaction' order by id limit 2) e").split(',');
+  assert.strictEqual(R3.e.length, 2);
+});
+step('E2 avatar file: only jpeg/png/webp up to 200 KB; the profile takes only such a file', function () {
+  const x = R3.x, f = function (n) { return q(x + '/' + n); };
+  const ins = function (n, meta) { return "insert into storage.objects(bucket_id, name, metadata) values ('avatars', " + f(n) + ", " + (meta ? q(meta) : 'null') + ")"; };
+  fails(x, ins('big.jpg', '{"mimetype":"image/jpeg","size":300000}'), 'sc_err_generic');
+  fails(x, ins('a.gif', '{"mimetype":"image/gif","size":100}'), 'sc_err_generic');
+  fails(x, ins('a.svg', '{"mimetype":"image/svg+xml","size":100}'), 'sc_err_generic');
+  ok(x, ins('probe.jpg', null));   // проба прав в Storage идёт без metadata
+  try { admin("update storage.objects set metadata = '{\"mimetype\":\"text/html\",\"size\":10}' where name = " + f('probe.jpg')); assert.fail('allowed'); }
+  catch (e) { assert.ok(/sc_err_generic/.test(String(e.stderr || e.message)), String(e.message)); }
+  admin("insert into public.app_secrets(key, value) values ('api_url', 'http://127.0.0.1:54321') on conflict (key) do update set value = excluded.value");
+  const url = function (n) { return q('http://127.0.0.1:54321/storage/v1/object/public/avatars/' + x + '/' + n); };
+  fails(x, "update public.profiles set avatar_url = " + url('probe.jpg') + " where id = " + q(x), 'sc_err_generic');   // размер/тип неизвестны
+  admin("update storage.objects set metadata = '{\"mimetype\":\"image/webp\",\"size\":204800}' where name = " + f('probe.jpg'));
+  ok(x, "update public.profiles set avatar_url = " + url('probe.jpg') + " where id = " + q(x));
+  admin("delete from public.app_secrets where key = 'api_url'");
+});
+step('E4 promote keeps a restriction (promote + demote does not lift it)', function () {
+  const g = ok(R3.x, rpc('sc_create_group', "'r3e4', array[" + q(R3.y) + ", " + q(R3.z) + "]::uuid[]"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'restrict', null, '{}'"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'promote', null, '{\"pin\": true}'"));
+  assert.strictEqual(admin("select restricted_until is not null from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(R3.y)), 't');
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'demote', null, '{}'"));
+  fails(R3.y, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi')", 'sc_err_restricted');
+  R3.g = g;
+});
+step('E5 banned words: invisible characters inside the word do not help', function () {
+  ok(R3.x, rpc('sc_group_update', q(R3.g) + ", '{\"banned_words\": [\"spoiler\"]}'"));
+  ['spo\\u200biler', 'spo\\u00adiler', 's\\u2060poiler', 'spoi\\ufeffler', 'SPO\\u200dILER'].forEach(function (w) {
+    fails(R3.z, "insert into public.messages(chat_id, body) values (" + q(R3.g) + ", E'big " + w + " here')", 'sc_err_banned_word');
+  });
+  ok(R3.z, "insert into public.messages(chat_id, body) values (" + q(R3.g) + ", 'clean text')");
+  ok(R3.x, rpc('sc_group_update', q(R3.g) + ", '{\"banned_words\": []}'"));
+});
+step('E6/E7/F6 direct chat: pin and react only while friends and not blocked; removing own reaction always works', function () {
+  const x = R3.x, y = R3.v;
+  const dm = ok(x, rpc('sc_open_direct', q(y)));
+  const m = ok(y, "insert into public.messages(chat_id, body) values (" + q(dm) + ", 'hey') returning id");
+  assert.strictEqual(ok(x, rpc('sc_react', m + ", " + q(R3.e[0]))), 'added');
+  ok(x, rpc('sc_pin_message', q(dm) + ", " + m));
+  ok(x, rpc('sc_friend_remove', q(y)));
+  fails(x, rpc('sc_pin_message', q(dm) + ", null"), 'sc_err_not_friends');
+  fails(y, rpc('sc_pin_message', q(dm) + ", " + m), 'sc_err_not_friends');
+  fails(x, rpc('sc_react', m + ", " + q(R3.e[1])), 'sc_err_not_friends');
+  assert.strictEqual(ok(x, rpc('sc_react', m + ", " + q(R3.e[0]))), 'removed');
+  // старая нестандартная реакция (до набора сайта) — снять можно
+  admin("insert into public.reactions(message_id, user_id, emoji) values (" + m + ", " + q(y) + ", 'old!')");
+  assert.strictEqual(ok(y, rpc('sc_react', m + ", 'old!'")), 'removed');
+  fails(y, rpc('sc_react', m + ", 'old!'"), 'sc_err_generic');
+  ok(x, rpc('sc_friend_restore', q(y)));
+  ok(x, rpc('sc_pin_message', q(dm) + ", " + m));
+  ok(y, rpc('sc_block', q(x) + ', true'));
+  fails(x, rpc('sc_pin_message', q(dm) + ", null"), 'sc_err_');
+  fails(x, rpc('sc_react', m + ", " + q(R3.e[0])), 'sc_err_');
+  ok(y, rpc('sc_block', q(x) + ', false'));
+});
+step('E9 unconfirmed sign-up: profile hidden from others; at confirmation visible, name from the sign-up data', function () {
+  const u = admin("insert into auth.users(email, raw_user_meta_data, email_confirmed_at) values ('r3unc@x.y', '{\"name\":\"R3 Early\",\"invite\":\"TEST\"}', null) returning id");
+  assert.strictEqual(admin("select confirmed from public.profiles where id = " + q(u)), 'f');
+  assert.strictEqual(ok(R3.x, "select count(*) from public.profiles where id = " + q(u)), '0');
+  assert.strictEqual(ok(u, "select count(*) from public.profiles where id = " + q(u)), '1', 'own row');
+  fails(R3.x, rpc('sc_friend_request', q(u)), 'sc_err_generic');
+  assert.strictEqual(ok(R3.x, "select count(*) from public.sc_presence(array[" + q(u) + "]::uuid[])"), '0');
+  admin("update auth.users set raw_user_meta_data = '{\"name\":\"A\",\"invite\":\"TEST\"}', email_confirmed_at = now() where id = " + q(u));   // A — имя админа
+  assert.strictEqual(admin("select confirmed::text || ' ' || name from public.profiles where id = " + q(u)), 'true A (2)');
+  assert.strictEqual(ok(R3.x, "select count(*) from public.profiles where id = " + q(u)), '1');
+  admin("update auth.users set email_confirmed_at = now() where id = " + q(u));   // повторно — имя не трогаем
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(u)), 'A (2)');
+  assert.strictEqual(admin("select count(*) from public.profiles where not confirmed"), '0');
+});
+step('E10 admin issue list without heavy fields; one issue in full; admin may delete', function () {
+  const id = admin("insert into public.issues(user_id, info) values (" + q(R3.x) + ", '{\"type\":\"user\",\"text\":\"t\",\"html\":\"<b>t</b>\",\"images\":[\"data:image/png;base64,AA\",\"data:image/png;base64,BB\"]}') returning id");
+  const id2 = admin("insert into public.issues(user_id, info) values (null, '\"just a string\"') returning id");
+  const id3 = admin("insert into public.issues(user_id, info) values (null, jsonb_build_object('type', 'guest', 'text', 'pad', 'pad', repeat('p', 3000))) returning id");
+  const list = JSON.parse(ok(A, "select public.admin_issues()"));
+  const it3 = list.find(function (r) { return String(r.id) === id3; });
+  assert.ok(it3.heavy === true && !('pad' in it3.info) && it3.info.text === 'pad' && it3.img_n === null, JSON.stringify(it3));
+  const it = list.find(function (r) { return String(r.id) === id; });
+  assert.ok(it && it.heavy === true && it.img_n === 2 && !('html' in it.info) && !('images' in it.info) && it.info.text === 't' && it.who === 'R3 x', JSON.stringify(it));
+  assert.ok(list.some(function (r) { return String(r.id) === id2 && r.info === 'just a string' && r.heavy === false; }));
+  const full = JSON.parse(ok(A, "select public.admin_issues(" + id + ")"));
+  assert.ok(full.info.html === '<b>t</b>' && full.info.images.length === 2, JSON.stringify(full));
+  fails(R3.x, "select public.admin_issues()", 'not_admin');
+  fails(R3.x, "select public.admin_issues(" + id + ")", 'not_admin');
+  assert.strictEqual(ok(R3.x, "delete from public.issues where id = " + id + " returning id"), '');
+  assert.strictEqual(ok(A, "delete from public.issues where id in (" + id + ", " + id2 + ", " + id3 + ") returning id").split('\n').length, 3);
+});
+step('E11 password: 24 h cooldown, but not after a reset by the e-mail link', function () {
+  admin("create table if not exists auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid)");
+  admin("create table if not exists auth.mfa_amr_claims (id uuid primary key default gen_random_uuid(), session_id uuid, authentication_method text, created_at timestamptz default now())");
+  const u = R3.w;
+  admin("update auth.users set encrypted_password = 'h1' where id = " + q(u));
+  admin("update auth.users set encrypted_password = 'h2' where id = " + q(u));   // первая замена
+  try { admin("update auth.users set encrypted_password = 'h3' where id = " + q(u)); assert.fail('allowed'); }
+  catch (e) { assert.ok(/pass_cooldown/.test(String(e.stderr || e.message)), String(e.message)); }
+  const sid = admin("insert into auth.sessions(user_id) values (" + q(u) + ") returning id");
+  admin("insert into auth.mfa_amr_claims(session_id, authentication_method) values (" + q(sid) + ", 'password')");
+  try { admin("update auth.users set encrypted_password = 'h3' where id = " + q(u)); assert.fail('allowed'); }
+  catch (e) { assert.ok(/pass_cooldown/.test(String(e.stderr || e.message)), String(e.message)); }
+  const cool = function (what) {
+    try { admin("update auth.users set encrypted_password = 'h3', recovery_sent_at = null, recovery_token = '' where id = " + q(u)); assert.fail(what + ' allowed'); }
+    catch (e) { assert.ok(/pass_cooldown/.test(String(e.stderr || e.message)), String(e.message)); }
+  };
+  // письмо «Забыл пароль?» ушло (может и чужой нажать), ссылку ещё не открыли — правило обычное
+  admin("update auth.users set recovery_sent_at = now() - interval '1 minute', recovery_token = 'tok' where id = " + q(u));
+  admin("insert into auth.mfa_amr_claims(session_id, authentication_method) values (" + q(sid) + ", 'otp')");
+  cool('unused link');
+  // вход по ссылке был раньше письма — не то
+  admin("update auth.users set recovery_token = '' where id = " + q(u));
+  admin("update auth.mfa_amr_claims set created_at = now() - interval '2 minutes' where session_id = " + q(sid));
+  cool('older login');
+  // письмо больше часа назад
+  admin("update auth.users set recovery_sent_at = now() - interval '2 hours' where id = " + q(u));
+  admin("update auth.mfa_amr_claims set created_at = now() - interval '1 hour' where session_id = " + q(sid));
+  cool('old mail');
+  // как в настоящем Supabase: письмо, ссылку открыли (токен стёрт), вход 'otp' после письма
+  admin("update auth.users set recovery_sent_at = now() - interval '1 minute' where id = " + q(u));
+  admin("insert into auth.mfa_amr_claims(session_id, authentication_method) values (" + q(sid) + ", 'otp')");
+  admin("update auth.users set encrypted_password = 'h3', recovery_sent_at = null where id = " + q(u));   // Supabase стирает его тем же UPDATE
+  assert.strictEqual(admin("select changed_at > now() - interval '1 minute' from public.pass_changes where user_id = " + q(u)), 't');
+});
+step('E13 messages/reactions: members see them; banned, kicked and left members see nothing', function () {
+  const g = ok(R3.x, rpc('sc_create_group', "'r3e13', array[" + q(R3.y) + ", " + q(R3.z) + ", " + q(R3.w) + "]::uuid[]"));
+  const m = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'secret') returning id");
+  ok(R3.x, rpc('sc_react', m + ", " + q(R3.e[0])));
+  const see = function (u) { return ok(u, "select (select count(*) from public.messages where id = " + m + ") || '/' || (select count(*) from public.reactions where message_id = " + m + ")"); };
+  [R3.y, R3.z, R3.w].forEach(function (u) { assert.strictEqual(see(u), '1/1'); });
+  assert.strictEqual(see(P.t), '0/0', 'outsider');
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'kick', null, '{}'"));
+  ok(R3.z, rpc('sc_leave', q(g)));
+  admin("update public.profiles set banned = true where id = " + q(R3.w));
+  [R3.y, R3.z, R3.w].forEach(function (u) { assert.strictEqual(see(u), '0/0', u); });
+  fails(R3.y, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'back?')", 'sc_err_not_member');
+  admin("update public.profiles set banned = false where id = " + q(R3.w));
+  assert.strictEqual(see(R3.w), '1/1');
+  admin("select set_config('sc.internal', '1', false); update public.messages set expires_at = now() - interval '1 minute' where id = " + m);
+  assert.strictEqual(see(R3.w), '0/0', 'expired');
+  // политики — в виде «chat_id in (мои чаты)», без функции на каждую строку
+  const pol = admin("select string_agg(qual, ' ') from pg_policies where tablename in ('messages', 'reactions') and cmd = 'SELECT'");
+  assert.ok(/chat_members/.test(pol) && !/sc_is_member/.test(pol), pol);
+});
+step('F1 deleting a message someone replied to works (FK sets reply_to null): by script and by group delete', function () {
+  const g = ok(R3.x, rpc('sc_create_group', "'r3f1', array[" + q(R3.w) + "]::uuid[]"));
+  const m1 = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'first') returning id");
+  const m2 = ok(R3.w, "insert into public.messages(chat_id, body, reply_to) values (" + q(g) + ", 'reply', " + m1 + ") returning id");
+  admin("delete from public.messages where id = " + m1);   // как автоудаление по расписанию / Dashboard
+  assert.strictEqual(admin("select coalesce(reply_to::text, 'null') || ' ' || body from public.messages where id = " + m2), 'null reply');
+  ok(R3.w, "insert into public.messages(chat_id, body, reply_to) values (" + q(g) + ", 'again', " + m2 + ") returning id");
+  ok(R3.x, rpc('sc_group_delete', q(g)));
+  assert.strictEqual(admin("select count(*) from public.messages where chat_id = " + q(g)), '0');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

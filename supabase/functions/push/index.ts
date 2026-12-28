@@ -44,6 +44,12 @@ async function dbAll(path: string) {
     if (rows.length < 1000) return out;
   }
 }
+// Список id в адресе (in.(…)) — по 100: длиннее ~220 человек сервер отвечает 414 (круг 3)
+async function dbAllIn(ids: string[], path: (list: string) => string) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 100) out.push(...await dbAll(path(ids.slice(i, i + 100).join(","))));
+  return out;
+}
 // Бюджет на человека (жетоны, см. push_budget в social.sql): true = можно
 async function budget(uid: string, kind: string, burst: number, gap: number): Promise<boolean> {
   try { return (await db("rpc/push_budget", { method: "POST", body: JSON.stringify({ p_user: uid, p_kind: kind, p_burst: burst, p_gap: gap }) })) !== false; }
@@ -186,9 +192,9 @@ async function deliver(subs: Sub[], kind: string, x: X): Promise<number> {
 async function sendTo(userIds: string[], kind: string, x: X = {}, onlyEndpoint?: string) {
   if (!userIds.length) return 0;
   // забаненным не шлём (проверка 28.12)
-  let q = `push_subs?user_id=in.(${userIds.join(",")})&select=user_id,endpoint,p256dh,auth,lang,origin,profiles!inner(banned)&profiles.banned=is.false&order=endpoint`;
-  if (onlyEndpoint) q += `&endpoint=eq.${encodeURIComponent(onlyEndpoint)}`;
-  const [all] = await Promise.all([dbAll(q) as Promise<Sub[]>, appServer()]);
+  const q = (list: string) => `push_subs?user_id=in.(${list})&select=user_id,endpoint,p256dh,auth,lang,origin,profiles!inner(banned)&profiles.banned=is.false&order=endpoint` +
+    (onlyEndpoint ? `&endpoint=eq.${encodeURIComponent(onlyEndpoint)}` : "");
+  const [all] = await Promise.all([dbAllIn(userIds, q) as Promise<Sub[]>, appServer()]);
   const subs: Sub[] = [];
   for (const s of all) {
     if (!s.origin || SITES.includes(s.origin)) { subs.push(s); continue; }
@@ -240,8 +246,8 @@ async function hwTick() {
   const subs: { user_id: string }[] = await dbAll("push_subs?select=user_id&order=endpoint");
   const withPush = [...new Set(subs.map((x) => x.user_id))];
   if (!withPush.length) return { sent: 0, open: open.length };
-  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAll(`profiles?banned=is.false&id=in.(${withPush.join(",")})&select=id,prefs&order=id`);
-  const done: { user_id: string; hw_id: string }[] = await dbAll(`hw_done?user_id=in.(${withPush.join(",")})&select=user_id,hw_id&order=user_id,hw_id`);
+  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAllIn(withPush, (l) => `profiles?banned=is.false&id=in.(${l})&select=id,prefs&order=id`);
+  const done: { user_id: string; hw_id: string }[] = await dbAllIn(withPush, (l) => `hw_done?user_id=in.(${l})&select=user_id,hw_id&order=user_id,hw_id`);
   let sent = 0;
   for (const p of people) {
     const c: HwCfg = (p.prefs && p.prefs.hwRemind) || {};

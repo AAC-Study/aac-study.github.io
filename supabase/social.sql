@@ -90,7 +90,10 @@ begin
        or new.avatar_url !~ ('^https?://[^/?#]+/storage/v1/object/public/avatars/' || new.id::text || '/[A-Za-z0-9._-]{1,100}$')
        or coalesce(api, '') = '' or left(new.avatar_url, char_length(api) + 1) <> api || '/'   -- нет адреса — не пускаем (круг 2)
        or not exists(select 1 from storage.objects o where o.bucket_id = 'avatars'
-                     and o.name = new.id::text || '/' || substring(new.avatar_url from '[^/]+$')) then
+                     and o.name = new.id::text || '/' || substring(new.avatar_url from '[^/]+$')
+                     -- и это картинка до 200 КБ (копией из чата в avatars клали 10 МБ и PDF, круг 3)
+                     and o.metadata->>'mimetype' in ('image/jpeg', 'image/png', 'image/webp')
+                     and o.metadata->>'size' ~ '^[0-9]{1,9}$' and (o.metadata->>'size')::int <= 204800) then
       raise exception 'sc_err_generic';
     end if;
   end if;
@@ -228,7 +231,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_to = me then raise exception 'sc_err_self'; end if;
-  if not exists(select 1 from public.profiles where id = p_to) then raise exception 'sc_err_generic'; end if;
+  if not exists(select 1 from public.profiles where id = p_to and confirmed) then raise exception 'sc_err_generic'; end if;
   if public.sc_blocked_either(me, p_to) then raise exception 'sc_err_blocked'; end if;
   if public.sc_are_friends(me, p_to) then return 'friend'; end if;
   perform public.sc_rate_take('friend', 10, 60);   -- 10 заявок подряд, дальше 1 в минуту
@@ -439,11 +442,14 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select m.chat_id from public.messages m where m.id = p_msg and (m.expires_at is null or m.expires_at > now())
     and exists(select 1 from public.chat_members k where k.chat_id = m.chat_id and k.user_id = auth.uid());
 $$;
+-- невидимые символы (нулевой ширины, мягкий перенос…) не считаем: «пло\u200bхое» = «плохое» (круг 3)
 create or replace function public.sc_has_banned(p_words text[], p_text text) returns boolean
-language sql immutable as $$
+language sql immutable set search_path = public, pg_temp as $$
   select p_text is not null and exists(
     select 1 from unnest(coalesce(p_words, '{}')) w
-    where btrim(w) <> '' and position(lower(btrim(w)) in lower(p_text)) > 0);
+    where btrim(regexp_replace(w, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g')) <> ''
+      and position(lower(btrim(regexp_replace(w, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g')))
+                   in lower(regexp_replace(p_text, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'))) > 0);
 $$;
 create or replace function public.sc_has_link(p_text text) returns boolean
 language sql immutable as $$
@@ -500,18 +506,23 @@ create policy "members: members read" on public.chat_members for select to authe
 drop policy if exists "bans: members read" on public.chat_bans;
 create policy "bans: members read" on public.chat_bans for select to authenticated using (public.sc_is_member(chat_id));
 drop policy if exists "messages: members read" on public.messages;
+-- (select …) считается один раз на запрос, а не на каждую строку (круг 3); видимость та же, что у sc_is_member
 create policy "messages: members read" on public.messages for select to authenticated
-  using (public.sc_is_member(chat_id) and (expires_at is null or expires_at > now()));
+  using (chat_id in (select k.chat_id from public.chat_members k where k.user_id = (select auth.uid()))
+         and (select public.me_ok()) and (expires_at is null or expires_at > now()));
 drop policy if exists "messages: members write" on public.messages;
 create policy "messages: members write" on public.messages for insert to authenticated
-  with check (public.sc_is_member(chat_id) and sender_id = auth.uid());
+  with check (sender_id = (select auth.uid()) and (select public.me_ok())
+              and chat_id in (select k.chat_id from public.chat_members k where k.user_id = (select auth.uid())));
 drop policy if exists "messages: edit own" on public.messages;
 create policy "messages: edit own" on public.messages for update to authenticated
   using (sender_id = auth.uid() and not deleted and kind in ('text', 'photo', 'file'))
   with check (sender_id = auth.uid());
 drop policy if exists "reactions: members read" on public.reactions;
 create policy "reactions: members read" on public.reactions for select to authenticated
-  using (public.sc_is_member(public.sc_msg_chat(message_id)));
+  using ((select public.me_ok()) and exists(select 1 from public.messages m where m.id = message_id
+           and m.chat_id in (select k.chat_id from public.chat_members k where k.user_id = (select auth.uid()))
+           and (m.expires_at is null or m.expires_at > now())));
 
 revoke insert, update, delete on public.chats, public.chat_members, public.chat_bans, public.reactions from anon, authenticated;
 revoke update, delete on public.messages from anon, authenticated;
@@ -652,6 +663,9 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members;
 begin
   if coalesce(current_setting('sc.internal', true), '') = '1' then return new; end if;
+  -- удалили сообщение, на которое отвечали: внешний ключ сам обнуляет reply_to — это пропускаем (иначе падали
+  -- автоудаление по расписанию, удаление группы и правки в Dashboard, круг 3)
+  if old.reply_to is not null and new.reply_to is null and to_jsonb(new) - 'reply_to' = to_jsonb(old) - 'reply_to' then return new; end if;
   -- аккаунт удаляют (on delete set null): сообщение остаётся без автора, ничего не проверяем
   if new.sender_id is null and old.sender_id is not null
      and not exists(select 1 from public.profiles where id = old.sender_id) then return new; end if;
@@ -887,8 +901,8 @@ begin
       (coalesce((p_rights->>'pin')::boolean, false) and not a.r_pin) or
       (coalesce((p_rights->>'promote')::boolean, false) and not a.r_promote));
     if not ok then raise exception 'sc_err_no_rights'; end if;
+    -- ограничение не снимаем: иначе «повысить и сразу понизить» снимало его у того, у кого нет права ограничивать (круг 3)
     update public.chat_members set role = 'admin', promoted_by = case when t.role = 'admin' then t.promoted_by else me end,
-      restricted_until = null,
       r_info = coalesce((p_rights->>'info')::boolean, false), r_delete = coalesce((p_rights->>'delete')::boolean, false),
       r_ban = coalesce((p_rights->>'ban')::boolean, false), r_add = coalesce((p_rights->>'add')::boolean, false),
       r_pin = coalesce((p_rights->>'pin')::boolean, false), r_promote = coalesce((p_rights->>'promote')::boolean, false)
@@ -987,9 +1001,15 @@ end $$;
 
 create or replace function public.sc_pin_message(p_chat uuid, p_msg bigint) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare me uuid := public.sc_uid();
+declare me uuid := public.sc_uid(); other uuid;
 begin
   if not public.sc_can(p_chat, me, 'pin') then raise exception 'sc_err_no_rights'; end if;
+  -- в личке — только пока друзья и никто никого не заблокировал (круг 3)
+  if exists(select 1 from public.chats where id = p_chat and kind = 'direct') then
+    select user_id into other from public.chat_members where chat_id = p_chat and user_id <> me limit 1;
+    if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
+    if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
+  end if;
   if p_msg is not null and not exists(select 1 from public.messages where id = p_msg and chat_id = p_chat and not deleted) then
     raise exception 'sc_err_generic';
   end if;
@@ -1026,18 +1046,21 @@ begin
   select * into c from public.chats where id = mm.chat_id;
   select * into m from public.chat_members where chat_id = mm.chat_id and user_id = me;
   if m.user_id is null then raise exception 'sc_err_not_member'; end if;
-  if not exists(select 1 from public.sc_emoji e where e.kind = 'reaction' and e.id = p_emoji) then raise exception 'sc_err_generic'; end if;   -- только из набора сайта
-  perform public.sc_rate_take('react', 20, 1);
-  if c.kind = 'direct' then
-    select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
-    if other is not null and public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
-  elsif m.role = 'member' and (not c.p_reactions or (m.restricted_until is not null and m.restricted_until > now())) then
-    raise exception 'sc_err_no_reactions';
-  end if;
   select emoji into cur from public.reactions where message_id = p_msg and user_id = me;
+  -- снять свою реакцию можно всегда — и старую нестандартную, и когда уже не друзья (круг 3)
   if cur = p_emoji then
     delete from public.reactions where message_id = p_msg and user_id = me; res := 'removed';
   else
+    if not exists(select 1 from public.sc_emoji e where e.kind = 'reaction' and e.id = p_emoji) then raise exception 'sc_err_generic'; end if;   -- только из набора сайта
+    perform public.sc_rate_take('react', 20, 1);
+    if c.kind = 'direct' then
+      -- в личке — только пока друзья (как и писать), и без блокировки
+      select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
+      if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
+      if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
+    elsif m.role = 'member' and (not c.p_reactions or (m.restricted_until is not null and m.restricted_until > now())) then
+      raise exception 'sc_err_no_reactions';
+    end if;
     insert into public.reactions(message_id, user_id, emoji) values (p_msg, me, p_emoji)
       on conflict (message_id, user_id) do update set emoji = excluded.emoji, created_at = now();
     res := 'added';
@@ -1076,9 +1099,12 @@ revoke execute on function public.sc_check_prefs() from public, anon, authentica
 -- ФОТО И ФАЙЛЫ ЧАТА: закрытый бакет `chat`, путь <chat_id>/<user_id>/<файл>
 -- читать могут только участники чата, класть — только в свою папку.
 -- =====================================================================
-insert into storage.buckets (id, name, public, file_size_limit)
-values ('chat', 'chat', false, 10485760)
-on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit;
+do $b$ begin
+  insert into storage.buckets (id, name, public, file_size_limit)
+  values ('chat', 'chat', false, 10485760)
+  on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit;
+exception when others then raise notice 'chat bucket: %', sqlerrm;
+end $b$;
 -- без SVG/HTML: иначе такой файл открылся бы как страница на домене Supabase (проверка 28.12).
 -- Сайт кладёт фото как image/jpeg, остальные файлы — как application/octet-stream.
 do $b$ begin
@@ -1130,6 +1156,13 @@ create or replace function public.storage_quota() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid; sz bigint := case when new.metadata->>'size' ~ '^[0-9]+$' then (new.metadata->>'size')::bigint else 0 end;
 begin
+  -- в avatars — только картинка до 200 КБ: копирование/перенос из чата обходили настройки бакета (круг 3).
+  -- Пустые metadata — это проверка прав до загрузки; у настоящей записи они есть.
+  if new.bucket_id = 'avatars' and new.metadata is not null
+     and (sz > 204800 or coalesce(new.metadata->>'mimetype', '') not in ('image/jpeg', 'image/png', 'image/webp')) then
+    raise exception 'sc_err_generic';
+  end if;
+  if tg_op = 'UPDATE' then return new; end if;   -- лимиты считаем только для новых файлов
   if new.bucket_id = 'avatars' then
     u := public.sc_try_uuid((storage.foldername(new.name))[1]);
     if u is null then return new; end if;
@@ -1153,7 +1186,7 @@ end $$;
 -- если Storage не даёт вешать триггеры — остаются быстрые проверки в политиках (без точности при одновременных)
 do $t$ begin
   drop trigger if exists aac_storage_quota on storage.objects;
-  create trigger aac_storage_quota before insert on storage.objects for each row execute function public.storage_quota();
+  create trigger aac_storage_quota before insert or update of bucket_id, name, metadata on storage.objects for each row execute function public.storage_quota();
 exception when others then raise notice 'storage trigger: %', sqlerrm;
 end $t$;
 
@@ -1254,7 +1287,7 @@ grant execute on function public.sc_seen() to authenticated;
 create or replace function public.sc_presence(p_ids uuid[]) returns table(id uuid, last_seen timestamptz)
 language sql stable security definer set search_path = public, pg_temp as $$
   select p.id, p.last_seen from public.profiles p
-  where p.id = any(coalesce(p_ids, '{}')) and cardinality(coalesce(p_ids, '{}')) <= 200
+  where p.id = any(coalesce(p_ids, '{}')) and cardinality(coalesce(p_ids, '{}')) <= 200 and p.confirmed
     and exists(select 1 from public.profiles me where me.id = auth.uid() and not me.banned)
     and not public.sc_blocked_either(auth.uid(), p.id);
 $$;
@@ -1278,7 +1311,7 @@ begin
   end loop;
 end $$;
 revoke insert, update, delete on public.progress, public.app_secrets, public.award_keys from authenticated;
-revoke delete on public.issues from authenticated;
+grant delete on public.issues to authenticated;   -- удалить может только админ (политика «issues: admin deletes»)
 
 -- Функции (проверка 28.12, круг 2): снаружи можно звать только то, что зовёт сайт, и помощники политик
 -- (политики выполняются с правами вошедшего). Остальное — внутреннее: например, sc_has_banned на 200 КБ текста
@@ -1286,7 +1319,7 @@ revoke delete on public.issues from authenticated;
 do $$
 declare f text;
   site text[] := array['award(text,text,integer)', 'admin_invite_get()', 'admin_invite_set(text)', 'admin_ban(uuid,boolean)',
-    'admin_people()', 'me_profile()', 'email_domain_allowed(text)', 'report_issue_guest(jsonb)',
+    'admin_people()', 'admin_issues(bigint)', 'me_profile()', 'report_issue_guest(jsonb)',
     'sc_friend_request(uuid)', 'sc_friend_cancel(uuid)', 'sc_friend_accept(uuid)', 'sc_friend_decline(uuid)',
     'sc_friend_remove(uuid)', 'sc_friend_restore(uuid)', 'sc_block(uuid,boolean)', 'sc_pin_user(uuid,boolean)',
     'sc_public_stats(uuid)', 'sc_my_chats()', 'sc_mark_read(uuid)', 'sc_open_direct(uuid)', 'sc_create_group(text,uuid[])',
