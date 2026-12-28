@@ -416,7 +416,13 @@ create index if not exists messages_chat_id on public.messages(chat_id, id);
 create index if not exists messages_chat_upd on public.messages(chat_id, updated_at);
 create index if not exists messages_expires on public.messages(expires_at) where expires_at is not null;
 create index if not exists messages_sender_at on public.messages(sender_id, created_at);   -- суточный лимит
-create index if not exists messages_media on public.messages(media_path) where media_path is not null;   -- уборка файлов
+-- уборка файлов. hash, не btree: в старых строках media_path бывал длиннее 2,7 КБ — btree на таком падал и setup останавливался (круг 5)
+do $i$ begin
+  if exists(select 1 from pg_indexes where schemaname = 'public' and indexname = 'messages_media' and indexdef not like '%USING hash%') then
+    drop index public.messages_media;
+  end if;
+end $i$;
+create index if not exists messages_media on public.messages using hash (media_path) where media_path is not null;
 
 create table if not exists public.reactions (
   message_id bigint not null references public.messages(id) on delete cascade,
@@ -611,7 +617,8 @@ begin
     -- стикер — только из набора сайта (буквы в кружках и т. п. проходили мимо любого «запрета букв»)
     if new.kind = 'sticker' and not exists(select 1 from public.sc_emoji e where e.kind = 'sticker' and e.id = new.body) then raise exception 'sc_err_generic'; end if;
     if new.kind in ('photo', 'file') then
-      if new.media_path is null or new.media_path not like (new.chat_id::text || '/' || me::text || '/%') then raise exception 'sc_err_generic'; end if;
+      if new.media_path is null or char_length(new.media_path) > 1024   -- как и имя в Storage (круг 5)
+         or new.media_path not like (new.chat_id::text || '/' || me::text || '/%') then raise exception 'sc_err_generic'; end if;
       -- файл должен лежать в бакете; размер берём у Storage, а не у браузера (проверка 28.12)
       select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
       if not found then raise exception 'sc_err_generic'; end if;
@@ -828,6 +835,8 @@ create or replace function public.sc_group_add(p_chat uuid, p_users uuid[]) retu
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); x uuid; n int := 0; total int; b public.chat_bans;
 begin
+  -- размер — до любой работы: в группе всё равно не больше 50 (огромный список занимал базу на секунды, круг 5)
+  if coalesce(cardinality(p_users), 0) > 50 then raise exception 'sc_err_group_full'; end if;
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   if not public.sc_can(p_chat, me, 'add') then raise exception 'sc_err_no_rights'; end if;
   perform public.sc_rate_take('gadd', 10, 10);
@@ -910,7 +919,8 @@ begin
       (coalesce((p_rights->>'promote')::boolean, false) and not a.r_promote));
     if not ok then raise exception 'sc_err_no_rights'; end if;
     -- админ ограниченным не бывает: повысить ограниченного можно только с правом ограничивать — тогда оно снимается (круг 4)
-    update public.chat_members set role = 'admin', restricted_until = null, promoted_by = case when t.role = 'admin' then t.promoted_by else me end,
+    -- кто правит права админа, тот его и «назначил»: иначе младший админ снимал права, выданные владельцем (круг 5)
+    update public.chat_members set role = 'admin', restricted_until = null, promoted_by = me,
       r_info = coalesce((p_rights->>'info')::boolean, false), r_delete = coalesce((p_rights->>'delete')::boolean, false),
       r_ban = coalesce((p_rights->>'ban')::boolean, false), r_add = coalesce((p_rights->>'add')::boolean, false),
       r_pin = coalesce((p_rights->>'pin')::boolean, false), r_promote = coalesce((p_rights->>'promote')::boolean, false)
@@ -1018,7 +1028,9 @@ begin
     if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
     if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
   end if;
-  if p_msg is not null and not exists(select 1 from public.messages where id = p_msg and chat_id = p_chat and not deleted) then
+  -- закрепить можно только живое обычное сообщение: не удалённое, не служебное, не истёкшее (круг 5)
+  if p_msg is not null and not exists(select 1 from public.messages where id = p_msg and chat_id = p_chat and not deleted
+                                       and kind <> 'system' and (expires_at is null or expires_at > now())) then
     raise exception 'sc_err_generic';
   end if;
   update public.chats set pinned_msg_id = p_msg where id = p_chat;
@@ -1303,12 +1315,15 @@ $$;
 revoke execute on function public.sc_seen() from public, anon;
 grant execute on function public.sc_seen() to authenticated;
 create or replace function public.sc_presence(p_ids uuid[]) returns table(id uuid, last_seen timestamptz)
-language sql stable security definer set search_path = public, pg_temp as $$
-  select p.id, p.last_seen from public.profiles p
-  where p.id = any(coalesce(p_ids, '{}')) and cardinality(coalesce(p_ids, '{}')) <= 200 and p.confirmed
-    and exists(select 1 from public.profiles me where me.id = auth.uid() and not me.banned)
-    and not public.sc_blocked_either(auth.uid(), p.id);
-$$;
+language plpgsql security definer set search_path = public, pg_temp as $$
+#variable_conflict use_column
+begin
+  -- сначала размер (сайт шлёт не больше 200), потом лёгкий лимит частоты: огромный массив стоил секунды (круг 5)
+  if coalesce(cardinality(p_ids), 0) > 200 or not public.me_ok() then return; end if;
+  perform public.sc_rate_take('presence', 30, 1);
+  return query select p.id, p.last_seen from public.profiles p
+    where p.id = any(p_ids) and p.confirmed and not public.sc_blocked_either(auth.uid(), p.id);
+end $$;
 revoke execute on function public.sc_presence(uuid[]) from public, anon;
 grant execute on function public.sc_presence(uuid[]) to authenticated;
 
@@ -1322,7 +1337,11 @@ begin
   for t in select c.oid::regclass::text from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p') loop
     execute format('revoke truncate, references, trigger on %s from anon, authenticated', t);
     execute format('revoke all on %s from anon', t);
+    -- MAINTAIN (PostgreSQL 17: VACUUM/REINDEX/блокировки) — тоже не нужно; в старых версиях такого права нет (круг 5)
+    begin execute format('revoke maintain on %s from authenticated', t); exception when others then null; end;
   end loop;
+  -- счётчики id гостю не нужны (круг 5)
+  revoke all on all sequences in schema public from anon;
   -- функции-триггеры снаружи не нужны
   for t in select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'public'::regnamespace and p.prorettype = 'trigger'::regtype loop
     execute format('revoke execute on function %s from public, anon, authenticated', t);

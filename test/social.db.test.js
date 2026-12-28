@@ -737,17 +737,19 @@ step('R11 sweep lists avatars nobody uses (changed, removed, deleted account), o
   assert.deepStrictEqual(list, [gone, old].sort());
   fails(x, "select public.sc_orphan_avatars(10)", 'permission denied');
 });
-step('R12 email change: allowed-domain check for the site; a not-allowed new address is refused before any mail', function () {
+step('R12/I1 email change: a not-allowed new address is refused at confirmation (the request itself is left to GoTrue)', function () {
   admin("update public.app_secrets set value = 'gmail.com' where key = 'email_domains'");
   // F4: функция только внутренняя (её зовёт триггер), снаружи закрыта
   assert.strictEqual(admin("select public.email_domain_ok('x@evil.example')"), 'f');
   assert.strictEqual(admin("select public.email_domain_ok('x@gmail.com')"), 't');
   fails(P.p, "select public.email_domain_allowed('x@gmail.com')", 'permission denied');
   fails('', "select public.email_domain_allowed('x@gmail.com')", 'permission denied');
-  try { admin("update auth.users set email_change = 'x@evil.example' where id = " + q(P.p)); assert.fail('allowed'); }
-  catch (e) { assert.ok(/bad_email_domain/.test(String(e.stderr || e.message))); }
-  admin("update auth.users set email_change = 'x@gmail.com' where id = " + q(P.p));
+  // круг 5: запрос (email_change) не трогаем — у GoTrue свой частотный лимит; отказ — при подтверждении (смена email)
+  admin("update auth.users set email_change = 'x@evil.example' where id = " + q(P.p));
   admin("update auth.users set email_change = null where id = " + q(P.p));
+  try { admin("update auth.users set email = 'x@evil.example' where id = " + q(P.p)); assert.fail('allowed'); }
+  catch (e) { assert.ok(/bad_email_domain/.test(String(e.stderr || e.message))); }
+  assert.strictEqual(admin("select count(*) from pg_trigger where tgname = 'check_email_change_req'"), '0');
   admin("update public.app_secrets set value = '' where key = 'email_domains'");
 });
 /* ---------- круг 3 (E/F) ---------- */
@@ -964,6 +966,55 @@ step('H2 is_admin() and sc_msg_chat() are not callable from outside', function (
   fails(R3.x, "select public.is_admin()", 'permission denied');
   fails(A, "select public.is_admin()", 'permission denied');
   fails(R3.x, "select public.sc_msg_chat(1)", 'permission denied');
+});
+/* ---------- круг 5 (I/J) ---------- */
+step('I2 whoever edits an admin\'s rights becomes the one who appointed him', function () {
+  admin("delete from public.sc_rate where user_id = " + q(R3.x) + " and kind = 'group'");
+  const g = ok(R3.x, rpc('sc_create_group', "'r5i2', array[" + q(R3.y) + ", " + q(R3.z) + "]::uuid[]"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'promote', null, '{\"promote\": true}'"));
+  ok(R3.y, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, '{}'"));   // y назначил z
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, '{\"pin\": true}'"));   // владелец правит права z
+  assert.strictEqual(admin("select promoted_by from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(R3.z)), R3.x);
+  fails(R3.y, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'demote', null, '{}'"), 'sc_err_no_rights');
+  fails(R3.y, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, '{}'"), 'sc_err_no_rights');
+  R3.g5 = g;
+});
+step('I3 huge id lists are refused before any work; presence has a light rate limit', function () {
+  const big = "(select array_agg(gen_random_uuid()) from generate_series(1, 5000))";
+  const t0 = Date.now();
+  fails(R3.x, rpc('sc_group_add', q(R3.g5) + ", " + big), 'sc_err_group_full');
+  assert.strictEqual(ok(R3.x, "select count(*) from public.sc_presence(" + big + ")"), '0');
+  assert.ok(Date.now() - t0 < 3000, 'fast');
+  admin("delete from public.sc_rate where user_id = " + q(R3.x) + " and kind = 'presence'");
+  assert.strictEqual(ok(R3.x, "select count(*) from public.sc_presence(array[" + q(R3.y) + "]::uuid[])"), '1');
+  admin("update public.sc_rate set tokens = 0, at = now() where user_id = " + q(R3.x) + " and kind = 'presence'");
+  fails(R3.x, "select count(*) from public.sc_presence(array[" + q(R3.y) + "]::uuid[])", 'sc_err_rate');
+  admin("delete from public.sc_rate where user_id = " + q(R3.x) + " and kind = 'presence'");
+});
+step('I6 pin only a live normal message: not deleted, not system, not expired', function () {
+  const g = R3.g5;
+  const sys = admin("select id from public.messages where chat_id = " + q(g) + " and kind = 'system' limit 1");
+  fails(R3.x, rpc('sc_pin_message', q(g) + ", " + sys), 'sc_err_generic');
+  const m = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'pin me') returning id");
+  ok(R3.x, rpc('sc_pin_message', q(g) + ", " + m));
+  admin("select set_config('sc.internal', '1', false); update public.messages set expires_at = now() - interval '1 minute' where id = " + m);
+  fails(R3.x, rpc('sc_pin_message', q(g) + ", " + m), 'sc_err_generic');
+  const d = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'gone') returning id");
+  ok(R3.x, rpc('sc_delete_message', d));
+  fails(R3.x, rpc('sc_pin_message', q(g) + ", " + d), 'sc_err_generic');
+  ok(R3.x, rpc('sc_pin_message', q(g) + ", null"));
+});
+step('J1 an old row with a 3.9 KB media_path does not stop setup; new media_path over 1024 chars refused', function () {
+  const g = R3.g5, long = g + '/' + R3.x + '/' + 'a'.repeat(3900);
+  admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(g) + ", " + q(R3.x) + ", 'file', " + q(long) + ")");
+  admin("drop index if exists public.messages_media; create index messages_media on public.messages(chat_id) where false");   // как старый btree
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.ok(/USING hash/.test(admin("select indexdef from pg_indexes where indexname = 'messages_media'")));
+  fails(R3.x, "insert into public.messages(chat_id, kind, media_path) values (" + q(g) + ", 'file', " + q(g + '/' + R3.x + '/' + 'b'.repeat(1100)) + ")", 'sc_err_generic');
+});
+step('J3 no MAINTAIN for site roles; anon has no sequence rights', function () {
+  assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and has_table_privilege('authenticated', c.oid, 'MAINTAIN')"), '0');
+  assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'S' and (has_sequence_privilege('anon', c.oid, 'USAGE') or has_sequence_privilege('anon', c.oid, 'SELECT') or has_sequence_privilege('anon', c.oid, 'UPDATE'))"), '0');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

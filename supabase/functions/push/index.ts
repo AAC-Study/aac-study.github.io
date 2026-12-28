@@ -323,17 +323,27 @@ Deno.serve(async (req) => {
     if (action === "key") { await appServer(); return json({ key: publicKey }); }
 
     if (action === "save") {   // сохранить подписку этого устройства
-      const s = body.sub || {};
-      if (!okEndpoint(s.endpoint) || !s.keys?.p256dh || !s.keys?.auth || String(s.keys.p256dh).length > 200 || String(s.keys.auth).length > 100) {
+      const s = body.sub && typeof body.sub === "object" ? body.sub : {};
+      const str = (v: unknown, max: number) => typeof v === "string" && v.length > 0 && v.length <= max;
+      // только строки нужной длины (как проверяет база): иначе база отказывала и функция отвечала 500 (круг 5)
+      if (!str(s.endpoint, 1000) || !okEndpoint(s.endpoint) || !str(s.keys?.p256dh, 200) || !str(s.keys?.auth, 100)
+          || (body.ua != null && typeof body.ua !== "string") || (body.lang != null && typeof body.lang !== "string")) {
         return json({ error: "bad subscription" }, 400);
       }
       const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
         lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
         origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
       // новый адрес — добавляем; существующий обновляем, только если он уже этого человека (иначе чужой адрес можно было «забрать», проверка 28.12)
-      await db("push_subs?on_conflict=endpoint", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify(row) });
-      const mine = await db(`push_subs?endpoint=eq.${encodeURIComponent(s.endpoint)}&user_id=eq.${uid}`, {
-        method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify(row) });
+      let mine;
+      try {
+        await db("push_subs?on_conflict=endpoint", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify(row) });
+        mine = await db(`push_subs?endpoint=eq.${encodeURIComponent(s.endpoint)}&user_id=eq.${uid}`, {
+          method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify(row) });
+      } catch (e) {
+        // проверка базы (check/длина/not null) — это плохая подписка, а не сбой
+        if (/"code":"(23514|22001|23502|22P02)"/.test(String(e))) return json({ error: "bad subscription" }, 400);
+        throw e;
+      }
       if (!mine?.length) return json({ error: "endpoint taken" }, 409);
       return json({ ok: true });
     }
@@ -399,7 +409,8 @@ Deno.serve(async (req) => {
     }
     if (action === "message") {   // новое сообщение в чате → всем остальным участникам
       if (badId) return json({ error: "bad id" }, 400);
-      const rows = await db(`messages?id=eq.${id}&sender_id=eq.${uid}&deleted=is.false&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
+      // служебные строки («вышел», «добавил») пушем не шлём (круг 5)
+      const rows = await db(`messages?id=eq.${id}&sender_id=eq.${uid}&deleted=is.false&kind=neq.system&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
       if (!rows.length) return json({ sent: 0 });
       const m = rows[0];
       // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее

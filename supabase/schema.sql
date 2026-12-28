@@ -163,19 +163,10 @@ end $$;
 drop trigger if exists check_email_change on auth.users;
 create trigger check_email_change before update of email on auth.users
   for each row execute function public.check_email_change();
--- а ещё раньше: новый адрес сначала пишется в email_change — отказ сразу, письмо не уходит (проверка 28.12, круг 2)
-create or replace function public.check_email_change_req() returns trigger
-language plpgsql security definer set search_path = public, pg_temp as $$
-begin
-  if coalesce(new.email_change, '') <> '' and new.email_change is distinct from old.email_change
-     and not public.email_domain_ok(new.email_change) then
-    raise exception 'bad_email_domain';
-  end if;
-  return new;
-end $$;
+-- отказ уже при запросе (круг 2) убран: ошибка базы сбрасывала частотный лимит GoTrue и письма уходили каждый раз (круг 5).
+-- Отказ остаётся при подтверждении (check_email_change выше).
 drop trigger if exists check_email_change_req on auth.users;
-create trigger check_email_change_req before update of email_change on auth.users
-  for each row execute function public.check_email_change_req();
+drop function if exists public.check_email_change_req();
 
 -- Очки: за каждый ключ один раз. Сколько очков — решает база, не браузер.
 create table if not exists public.progress (

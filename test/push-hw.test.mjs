@@ -34,6 +34,11 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.pathname === '/auth/v1/user') return (init.headers || {}).Authorization === 'Bearer u1' ? J({ id: 'u1' }) : J({}, 401);
   if (p === 'app_secrets') { const key = q.get('key').slice(3); if (key === 'cron_key') return J([{ value: W.cron }]); if (key === 'vapid') return J([{ value: '{}' }]); return J([]); }
   if (p === 'hw_items') return J(W.items);
+  W.urls && W.urls.push(m + ' ' + p + '?' + q.toString());
+  if (p === 'push_subs' && m !== 'GET') {
+    if (/dbrefuse/.test(init.body || '')) return J({ code: '23514', message: 'violates check constraint' }, 400);   // как отказ проверки базы
+    return J(m === 'PATCH' ? [JSON.parse(init.body)] : []);
+  }
   if (p === 'push_subs') {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
     return J(page(W.subs.filter((s) => !ids.length || ids.includes(s.user_id)), q));
@@ -136,6 +141,25 @@ await step('round 4: bad input (null body, id not a number) → 400, not 500', a
   assert.strictEqual(await call(JSON.stringify({ action: 'issue', id: null }), 'u1'), 400);
   assert.strictEqual(await call(JSON.stringify({ action: 'issue_guest', id: '1e400' })), 400);
   assert.strictEqual(await call('null'), 401);
+});
+await step('round 5: push save — only strings of the right length; a DB check refusal is 400, not 500', async () => {
+  const save = async (sub, extra = {}) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' },
+    body: JSON.stringify({ action: 'save', sub, lang: 'ru', ua: 'x', ...extra }) }))).status;
+  const ep = 'https://fcm.googleapis.com/fcm/send/abc', keys = { p256dh: 'p', auth: 'a' };
+  assert.strictEqual(await save({ endpoint: ep, keys }), 200);
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: ['p'], auth: 'a' } }), 400);
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: 'p', auth: { x: 1 } } }), 400);
+  assert.strictEqual(await save({ endpoint: ep, keys }, { ua: { a: 1 } }), 400);
+  assert.strictEqual(await save({ endpoint: ep, keys }, { lang: ['ru'] }), 400);
+  assert.strictEqual(await save({ endpoint: ep + 'x'.repeat(1000), keys }), 400);
+  assert.strictEqual(await save({ endpoint: ep + 'dbrefuse', keys }), 400);
+  assert.strictEqual(await save('x'), 400);
+});
+await step('round 5: message push never for system lines (left/added)', async () => {
+  W.urls = [];
+  await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'message', id: 7 }) }));
+  const u = W.urls.find((x) => / messages\?/.test(x)); W.urls = null;
+  assert.ok(u && /kind=neq\.system/.test(u), u);
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
