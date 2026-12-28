@@ -69,6 +69,7 @@ create or replace function public.sc_check_prefs() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare r record; v text; need int; lvl int := public.sc_level(new.xp); api text;
 begin
+  if public.is_service() then return new; end if;   -- правка из Dashboard/SQL — без проверок «за человека» (круг 4)
   if new.prefs is distinct from old.prefs then
     for r in select * from (values ('nickStyle', 'nick'), ('bubbleStyle', 'bubble'), ('chatBg', 'bg'), ('title', 'title')) as x(k, kind) loop
       v := new.prefs ->> r.k;
@@ -381,6 +382,10 @@ create index if not exists chat_members_user on public.chat_members(user_id);
 alter table public.chat_members add column if not exists muted boolean not null default false;
 -- «я сейчас в этом чате» (умный пуш): ставится раз в 15 с, снимается при выходе из чата
 alter table public.chat_members add column if not exists here_at timestamptz;
+-- ограниченный админ (мог остаться после круга 3): ограничение главнее — снова участник, как после «ограничить» (круг 4)
+update public.chat_members set role = 'member', promoted_by = null,
+  r_info = false, r_delete = false, r_ban = false, r_add = false, r_pin = false, r_promote = false
+  where role = 'admin' and restricted_until is not null and restricted_until > now();
 
 create table if not exists public.chat_bans (
   chat_id uuid not null references public.chats(id) on delete cascade,
@@ -577,6 +582,7 @@ create or replace function public.sc_msg_before_insert() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb;
 begin
+  if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
   select * into c from public.chats where id = new.chat_id;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
   new.created_at := now(); new.updated_at := now(); new.deleted := false; new.edited_at := null; new.expires_at := null;
@@ -662,7 +668,7 @@ create or replace function public.sc_msg_before_update() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members;
 begin
-  if coalesce(current_setting('sc.internal', true), '') = '1' then return new; end if;
+  if coalesce(current_setting('sc.internal', true), '') = '1' or public.is_service() then return new; end if;   -- круг 4: и Dashboard/SQL
   -- удалили сообщение, на которое отвечали: внешний ключ сам обнуляет reply_to — это пропускаем (иначе падали
   -- автоудаление по расписанию, удаление группы и правки в Dashboard, круг 3)
   if old.reply_to is not null and new.reply_to is null and to_jsonb(new) - 'reply_to' = to_jsonb(old) - 'reply_to' then return new; end if;
@@ -891,6 +897,8 @@ begin
     if t.user_id is null then raise exception 'sc_err_not_member'; end if;
     if not public.sc_can(p_chat, me, 'promote') then raise exception 'sc_err_no_rights'; end if;
     if t.role = 'admin' and not (a.role = 'owner' or t.promoted_by = me) then raise exception 'sc_err_no_rights'; end if;
+    -- ограниченного повышает только тот, кто может снять ограничение (иначе он писал бы как админ, круг 4)
+    if t.restricted_until is not null and t.restricted_until > now() and not public.sc_can(p_chat, me, 'ban') then raise exception 'sc_err_no_rights'; end if;
     p_rights := coalesce(p_rights, '{}'::jsonb);
     -- нельзя дать право, которого нет у себя
     ok := a.role = 'owner' or not (
@@ -901,8 +909,8 @@ begin
       (coalesce((p_rights->>'pin')::boolean, false) and not a.r_pin) or
       (coalesce((p_rights->>'promote')::boolean, false) and not a.r_promote));
     if not ok then raise exception 'sc_err_no_rights'; end if;
-    -- ограничение не снимаем: иначе «повысить и сразу понизить» снимало его у того, у кого нет права ограничивать (круг 3)
-    update public.chat_members set role = 'admin', promoted_by = case when t.role = 'admin' then t.promoted_by else me end,
+    -- админ ограниченным не бывает: повысить ограниченного можно только с правом ограничивать — тогда оно снимается (круг 4)
+    update public.chat_members set role = 'admin', restricted_until = null, promoted_by = case when t.role = 'admin' then t.promoted_by else me end,
       r_info = coalesce((p_rights->>'info')::boolean, false), r_delete = coalesce((p_rights->>'delete')::boolean, false),
       r_ban = coalesce((p_rights->>'ban')::boolean, false), r_add = coalesce((p_rights->>'add')::boolean, false),
       r_pin = coalesce((p_rights->>'pin')::boolean, false), r_promote = coalesce((p_rights->>'promote')::boolean, false)
@@ -1155,12 +1163,22 @@ grant execute on function public.sc_orphan_files(int) to service_role;
 create or replace function public.storage_quota() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid; sz bigint := case when new.metadata->>'size' ~ '^[0-9]+$' then (new.metadata->>'size')::bigint else 0 end;
+  b record; mt text := lower(btrim(split_part(coalesce(new.metadata->>'mimetype', ''), ';', 1)));
 begin
-  -- в avatars — только картинка до 200 КБ: копирование/перенос из чата обходили настройки бакета (круг 3).
+  -- Тип и размер — по настройкам бакета, для любой записи: загрузка, замена, копия, перенос, правка metadata.
+  -- Storage сам проверяет их только при загрузке (копией клали text/html в chat и PDF в avatars, круги 3–4).
   -- Пустые metadata — это проверка прав до загрузки; у настоящей записи они есть.
-  if new.bucket_id = 'avatars' and new.metadata is not null
-     and (sz > 204800 or coalesce(new.metadata->>'mimetype', '') not in ('image/jpeg', 'image/png', 'image/webp')) then
-    raise exception 'sc_err_generic';
+  if new.metadata is not null then
+    select bk.allowed_mime_types, bk.file_size_limit into b from storage.buckets bk where bk.id = new.bucket_id;
+    if (b.file_size_limit is not null and sz > b.file_size_limit)
+       or (coalesce(cardinality(b.allowed_mime_types), 0) > 0 and not exists(select 1 from unnest(b.allowed_mime_types) a
+             where lower(a) = mt or (a like '%/*' and starts_with(mt, lower(left(a, -1)))))) then
+      raise exception 'sc_err_generic';
+    end if;
+    -- в avatars — только картинка до 200 КБ, даже если настройки бакета поменяют
+    if new.bucket_id = 'avatars' and (sz > 204800 or mt not in ('image/jpeg', 'image/png', 'image/webp')) then
+      raise exception 'sc_err_generic';
+    end if;
   end if;
   if tg_op = 'UPDATE' then return new; end if;   -- лимиты считаем только для новых файлов
   if new.bucket_id = 'avatars' then
@@ -1328,7 +1346,7 @@ declare f text;
     'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
     'sc_seen()', 'sc_presence(uuid[])',
     -- в политиках и в вычисляемом столбце pub_prefs
-    'me_ok()', 'is_admin()', 'sc_is_member(uuid)', 'sc_msg_chat(bigint)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
+    'me_ok()', 'sc_is_member(uuid)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
     'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)'];
 begin
   for f in select p.oid::regprocedure::text from pg_proc p

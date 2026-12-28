@@ -290,7 +290,7 @@ step('security 03.11: drafts total size, prefs size, message chat id hidden from
     const cid = admin("select chat_id from public.messages where id = " + mid);
     const members = admin("select string_agg(user_id::text, ',') from public.chat_members where chat_id = '" + cid + "'");
     const outsider = [A, B, C].filter(u => members.indexOf(u) < 0)[0];
-    if (outsider) assert.strictEqual(ok(outsider, "select coalesce(public.sc_msg_chat(" + mid + ")::text, 'none')"), 'none');
+    if (outsider) fails(outsider, "select public.sc_msg_chat(" + mid + ")", 'permission denied');   // круг 4: снаружи закрыта совсем
   }
 });
 step('presence: sc_seen marks me, sc_presence shows others, not to blocked people, not to anon', function () {
@@ -399,7 +399,7 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/x.jpg') + ")", 'row-level security');
   ok(A, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + A + '/x.jpg') + ")");
   // chat files: ~300 MB total
-  admin("update storage.objects set created_at = now() - interval '2 hours', metadata = '{\"size\":6000000}' where name like " + q(cid + '/' + C + '/f%'));
+  admin("update storage.objects set created_at = now() - interval '2 hours', metadata = '{\"size\":6000000,\"mimetype\":\"application/pdf\"}' where name like " + q(cid + '/' + C + '/f%'));
   fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/y.jpg') + ")", 'sc_err_storage_full');   // триггер раньше политики
   // avatars: at most 5 files in own folder
   for (let i = 0; i < 5; i++) ok(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-' + i + '.jpg') + ")");
@@ -638,7 +638,9 @@ step('P18 + P24 bucket types: no SVG/HTML in chat, only images in avatars', func
 });
 step('P23 file message: the file must exist; its size comes from Storage and must be 0..10 MB', function () {
   fails(P.r, "insert into public.messages(chat_id, kind, media_path, file_name, file_size) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/none.pdf') + ", 'a.pdf', 5)", 'sc_err_generic');
-  admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(P.g + '/' + P.r + '/real.pdf') + ", '{\"size\": 1234}'), ('chat', " + q(P.g + '/' + P.r + '/big.pdf') + ", '{\"size\": 20000000}')");
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(P.g + '/' + P.r + '/real.pdf') + ", '{\"size\": 1234, \"mimetype\": \"application/pdf\"}')");
+  // 20 МБ в бакет уже не попадёт (круг 4: лимит бакета для любой записи); проверяем и сообщение — как уже лежащий файл
+  admin("set session_replication_role = replica; insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(P.g + '/' + P.r + '/big.pdf') + ", '{\"size\": 20000000, \"mimetype\": \"application/pdf\"}')");
   const id = ok(P.r, "insert into public.messages(chat_id, kind, media_path, file_name, file_size) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/real.pdf') + ", 'a.pdf', -5) returning id");
   assert.strictEqual(admin("select file_size from public.messages where id = " + id), '1234');
   fails(P.r, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/big.pdf') + ", 'b.pdf')", 'sc_err_generic');
@@ -683,7 +685,7 @@ step('R6 limits hold under real concurrency: 40 parallel reports → 10, paralle
 step('R6/R10 files: 80 parallel chat uploads → 60; avatar uploads counted even when deleted', function () {
   const x = newUser('S28 up'); befriend(P.p, x);
   const dm = ok(P.p, rpc('sc_open_direct', q(x)));
-  const n = parallel(x, 80, function (i) { return "insert into storage.objects(bucket_id, name, metadata) values ('chat', '" + dm + "/" + x + "/r" + i + ".bin', '{\"size\": 10}')"; });
+  const n = parallel(x, 80, function (i) { return "insert into storage.objects(bucket_id, name, metadata) values ('chat', '" + dm + "/" + x + "/r" + i + ".bin', '{\"size\": 10, \"mimetype\": \"application/pdf\"}')"; });
   assert.strictEqual(n, 60, 'chat uploads passed: ' + n);
   for (let i = 0; i < 20; i++) {
     ok(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a' + i + '.jpg') + ")");
@@ -772,12 +774,20 @@ step('E2 avatar file: only jpeg/png/webp up to 200 KB; the profile takes only su
   ok(x, "update public.profiles set avatar_url = " + url('probe.jpg') + " where id = " + q(x));
   admin("delete from public.app_secrets where key = 'api_url'");
 });
-step('E4 promote keeps a restriction (promote + demote does not lift it)', function () {
+step('E4/G1 a restricted member: a promote-only admin cannot promote or lift it; owner (restrict right) promotes and lifts', function () {
   const g = ok(R3.x, rpc('sc_create_group', "'r3e4', array[" + q(R3.y) + ", " + q(R3.z) + "]::uuid[]"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, '{\"promote\": true}'"));   // z — только «назначать»
   ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'restrict', null, '{}'"));
+  fails(R3.z, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'promote', null, '{}'"), 'sc_err_no_rights');
+  fails(R3.y, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi')", 'sc_err_restricted');
   ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'promote', null, '{\"pin\": true}'"));
-  assert.strictEqual(admin("select restricted_until is not null from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(R3.y)), 't');
+  assert.strictEqual(admin("select role || ' ' || (restricted_until is null) from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(R3.y)), 'admin true');
   ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.y) + ", 'demote', null, '{}'"));
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'demote', null, '{}'"));
+  // старый «ограниченный админ» после setup снова участник
+  admin("update public.chat_members set role = 'admin', restricted_until = 'infinity' where chat_id = " + q(g) + " and user_id = " + q(R3.y));
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select role || ' ' || (restricted_until is not null) from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(R3.y)), 'member true');
   fails(R3.y, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi')", 'sc_err_restricted');
   R3.g = g;
 });
@@ -905,6 +915,55 @@ step('F1 deleting a message someone replied to works (FK sets reply_to null): by
   ok(R3.w, "insert into public.messages(chat_id, body, reply_to) values (" + q(g) + ", 'again', " + m2 + ") returning id");
   ok(R3.x, rpc('sc_group_delete', q(g)));
   assert.strictEqual(admin("select count(*) from public.messages where chat_id = " + q(g)), '0');
+});
+/* ---------- круг 4 (G/H) ---------- */
+step('G2 every write into a bucket follows the bucket type/size list: copy, move, metadata change', function () {
+  const x = R3.x, g = R3.g, f = function (n) { return q(g + '/' + x + '/' + n); };
+  const ins = function (n, meta) { return "insert into storage.objects(bucket_id, name, metadata) values ('chat', " + f(n) + ", " + q(meta) + ")"; };
+  fails(x, ins('a.html', '{"mimetype":"text/html","size":10}'), 'sc_err_generic');   // как копия с чужим типом
+  fails(x, ins('a.svg', '{"mimetype":"image/svg+xml","size":10}'), 'sc_err_generic');
+  fails(x, ins('big.pdf', '{"mimetype":"application/pdf","size":10485761}'), 'sc_err_generic');
+  fails(x, ins('none.bin', '{"size":10}'), 'sc_err_generic');   // без типа
+  ok(x, ins('ok.txt', '{"mimetype":"text/plain; charset=utf-8","size":10}'));
+  ok(x, ins('ok.pdf', '{"mimetype":"application/pdf","size":1000}'));
+  const upd = function (set) { try { admin("update storage.objects set " + set + " where name = " + f('ok.pdf')); return 'ok'; } catch (e) { return String(e.stderr || e.message); } };
+  assert.ok(/sc_err_generic/.test(upd("metadata = '{\"mimetype\":\"text/html\",\"size\":10}'")), 'metadata → html');
+  assert.ok(/sc_err_generic/.test(upd("bucket_id = 'avatars', name = " + q(x + '/moved.png'))), 'move pdf into avatars');
+  assert.strictEqual(upd("name = " + f('renamed.pdf')), 'ok', 'rename inside chat');
+  // список с «image/*» и свой лимит — как настроит владелец в Dashboard
+  admin("insert into storage.buckets(id, name, public, file_size_limit, allowed_mime_types) values ('r4', 'r4', false, 100, array['image/*']) on conflict (id) do nothing");
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('r4', 'a.gif', '{\"mimetype\":\"image/gif\",\"size\":100}')");
+  assert.ok(/sc_err_generic/.test((function () { try { admin("insert into storage.objects(bucket_id, name, metadata) values ('r4', 'b.gif', '{\"mimetype\":\"image/gif\",\"size\":101}')"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } })()));
+  assert.ok(/sc_err_generic/.test((function () { try { admin("insert into storage.objects(bucket_id, name, metadata) values ('r4', 'c.txt', '{\"mimetype\":\"text/plain\",\"size\":1}')"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } })()));
+  admin("delete from storage.objects where bucket_id = 'r4'; delete from storage.buckets where id = 'r4'");
+});
+step('H1 Dashboard/SQL (no user) can edit messages and profiles; a browser role without a user still cannot', function () {
+  const g = R3.g, m = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'orig') returning id");
+  admin("update public.messages set body = 'fixed by admin' where id = " + m);
+  assert.strictEqual(admin("select body from public.messages where id = " + m), 'fixed by admin');
+  admin("insert into public.messages(chat_id, sender_id, body) values (" + q(g) + ", " + q(R3.x) + ", 'from SQL editor')");
+  admin("update public.profiles set frame = 'celestial' where id = " + q(R3.z));   // закрытая рамка — владелец может выдать
+  admin("update public.profiles set frame = 'none' where id = " + q(R3.z));
+  admin("grant select, update on public.messages to service_role");   // в Supabase у service_role все права
+  admin("set role service_role; update public.messages set body = 'by service' where id = " + m);
+  assert.strictEqual(admin("select body from public.messages where id = " + m), 'by service');
+  const iss = admin("insert into public.issues(user_id, info, resolved) values (null, '{\"type\":\"error\",\"text\":\"x\"}', true) returning id");
+  assert.strictEqual(admin("select resolved from public.issues where id = " + iss), 't');
+  admin("delete from public.issues where id = " + iss);
+  // роль браузера без пользователя — не «служебная»
+  ['authenticated', 'anon'].forEach(function (role) {
+    const r = as('', "set role " + role + "; select public.is_service()");
+    assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);
+  });
+  const r = as('', "update public.messages set body = 'x' where id = " + m + " returning id");
+  assert.ok(!r.ok || r.out === '', r.out);
+  assert.strictEqual(admin("select public.is_service()"), 't');
+  assert.strictEqual(admin("set role authenticated; select (select auth.uid()) is null and coalesce(current_setting('role', true), 'none') not in ('anon', 'authenticated')"), 'f');
+});
+step('H2 is_admin() and sc_msg_chat() are not callable from outside', function () {
+  fails(R3.x, "select public.is_admin()", 'permission denied');
+  fails(A, "select public.is_admin()", 'permission denied');
+  fails(R3.x, "select public.sc_msg_chat(1)", 'permission denied');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

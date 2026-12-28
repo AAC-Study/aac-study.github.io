@@ -31,7 +31,7 @@ globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url), m = init.method || 'GET', q = u.searchParams;
   const p = u.pathname.replace('/rest/v1/', '');
   if (String(url).length > 8000) return J({ message: 'URI Too Long' }, 414);   // как сервер перед PostgREST (~220 id в in.(…))
-  if (u.pathname === '/auth/v1/user') return J({}, 401);
+  if (u.pathname === '/auth/v1/user') return (init.headers || {}).Authorization === 'Bearer u1' ? J({ id: 'u1' }) : J({}, 401);
   if (p === 'app_secrets') { const key = q.get('key').slice(3); if (key === 'cron_key') return J([{ value: W.cron }]); if (key === 'vapid') return J([{ value: '{}' }]); return J([]); }
   if (p === 'hw_items') return J(W.items);
   if (p === 'push_subs') {
@@ -126,6 +126,16 @@ await step('28.12: more than 1000 people with push — everyone is reached (list
   W.now = new RealDate('2026-11-04T09:05:00Z');
   const r = await tick();
   assert.strictEqual(r.body.sent, 1500);
+});
+await step('round 4: bad input (null body, id not a number) → 400, not 500', async () => {
+  const call = async (body, tok) => (await handler(new Request('https://f/push', { method: 'POST', body, headers: tok ? { Authorization: 'Bearer ' + tok } : {} }))).status;
+  assert.strictEqual(await call('null', 'u1'), 400);
+  assert.strictEqual(await call('[1]', 'u1'), 400);
+  assert.strictEqual(await call(JSON.stringify({ action: 'message', id: 'abc' }), 'u1'), 400);
+  assert.strictEqual(await call(JSON.stringify({ action: 'message', id: 1.5 }), 'u1'), 400);
+  assert.strictEqual(await call(JSON.stringify({ action: 'issue', id: null }), 'u1'), 400);
+  assert.strictEqual(await call(JSON.stringify({ action: 'issue_guest', id: '1e400' })), 400);
+  assert.strictEqual(await call('null'), 401);
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

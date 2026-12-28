@@ -289,11 +289,13 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   try {
     const t0 = Date.now();
-    const [uid, body] = await Promise.all([currentUser(req), req.json().catch(() => ({}))]);
+    const [uid, raw] = await Promise.all([currentUser(req), req.json().catch(() => ({}))]);
+    // кривой ввод (null, строка, id не число) — 400, а не 500 (круг 4)
+    const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const id = Number(body.id), badId = !Number.isSafeInteger(id) || id <= 0;
     // гость (ещё без аккаунта) сообщил о проблеме на экране входа/регистрации → пуш админам, один раз и только свежее сообщение
     if (!uid && body.action === "issue_guest") {
-      const id = Number(body.id);
-      if (!Number.isFinite(id) || id <= 0) return json({ error: "bad id" }, 400);
+      if (badId) return json({ error: "bad id" }, 400);
       const rows = await db(`issues?id=eq.${id}&user_id=is.null&created_at=gt.${ago(2 * 60e3)}&select=info`);
       if (!rows.length || rows[0].info?.type !== "guest") return json({ error: "not found" }, 404);
       if (!(await claim([`i:${id}`])).size) return json({ sent: 0 });
@@ -358,17 +360,17 @@ Deno.serve(async (req) => {
     if (action === "lesson") {   // админ: «вышел новый урок» → всем, у кого включён этот предмет (один раз на урок)
       const meRow = (await db(`profiles?id=eq.${uid}&select=role,banned`))[0];
       if (!meRow || meRow.role !== "admin" || meRow.banned) return json({ error: "not admin" }, 403);
-      const id = String(body.id || ""), subject = String(body.subject || "");
-      if (!/^[a-z0-9-]{1,80}$/i.test(id) || !/^[a-z0-9-]{1,40}$/i.test(subject)) return json({ error: "bad lesson" }, 400);
-      if (!(await claim([`l:${id}`])).size) return json({ sent: 0, again: true });
+      const lid = String(body.id || ""), subject = String(body.subject || "");
+      if (!/^[a-z0-9-]{1,80}$/i.test(lid) || !/^[a-z0-9-]{1,40}$/i.test(subject)) return json({ error: "bad lesson" }, 400);
+      if (!(await claim([`l:${lid}`])).size) return json({ sent: 0, again: true });
       const people = await dbAll(`profiles?banned=is.false&select=id,prefs&order=id`);
       const ids = people.filter((p: { prefs?: { pushTopics?: Record<string, boolean> } }) => !(p.prefs?.pushTopics && p.prefs.pushTopics[subject] === false))
         .map((p: { id: string }) => p.id);
-      const sent = await sendTo(ids, "lesson", { ls: pickLangs(body.title, 120), sjn: pickLangs(body.subjectName, 40), url: `#/lesson/${id}` });
+      const sent = await sendTo(ids, "lesson", { ls: pickLangs(body.title, 120), sjn: pickLangs(body.subjectName, 40), url: `#/lesson/${lid}` });
       return json({ sent });
     }
     if (action === "issue") {   // друг сообщил о проблеме → пуш всем админам (один раз)
-      const id = Number(body.id);
+      if (badId) return json({ error: "bad id" }, 400);
       const rows = await db(`issues?id=eq.${id}&user_id=eq.${uid}&created_at=gt.${ago(10 * 60e3)}&select=info,profiles(name)`);
       if (!rows.length) return json({ error: "not found" }, 404);
       if (!(await claim([`i:${id}`])).size) return json({ sent: 0 });
@@ -396,7 +398,8 @@ Deno.serve(async (req) => {
       return json({ sent: counts.reduce((a, b) => a + b, 0) });
     }
     if (action === "message") {   // новое сообщение в чате → всем остальным участникам
-      const rows = await db(`messages?id=eq.${Number(body.id)}&sender_id=eq.${uid}&deleted=is.false&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
+      if (badId) return json({ error: "bad id" }, 400);
+      const rows = await db(`messages?id=eq.${id}&sender_id=eq.${uid}&deleted=is.false&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
       if (!rows.length) return json({ sent: 0 });
       const m = rows[0];
       // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее

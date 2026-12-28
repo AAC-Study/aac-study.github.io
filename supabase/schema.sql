@@ -335,6 +335,13 @@ create or replace function public.me_ok() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.profiles where id = auth.uid() and not banned);
 $$;
+-- запись без пользователя: SQL Editor, Dashboard, pg_cron, функция push (service_role). Тогда проверки «за человека»
+-- в триггерах не делаем (иначе правка в Dashboard падала, круг 4). Браузер сюда не попадает: у него роль anon/authenticated.
+create or replace function public.is_service() returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select auth.uid() is null and coalesce(current_setting('role', true), 'none') not in ('anon', 'authenticated');
+$$;
+revoke execute on function public.is_service() from public, anon, authenticated;
 create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin' and not banned);
@@ -418,7 +425,9 @@ revoke execute on function public.me_profile(), public.admin_people() from publi
 grant execute on function public.me_profile(), public.admin_people() to authenticated;
 
 revoke execute on function public.me_ok(), public.is_admin(), public.admin_invite_get(), public.admin_invite_set(text), public.admin_ban(uuid, boolean) from public, anon;
-grant execute on function public.me_ok(), public.is_admin(), public.admin_invite_get(), public.admin_invite_set(text), public.admin_ban(uuid, boolean) to authenticated;
+-- is_admin() сайт не зовёт (круг 4): только внутри функций
+revoke execute on function public.is_admin() from authenticated;
+grant execute on function public.me_ok(), public.admin_invite_get(), public.admin_invite_set(text), public.admin_ban(uuid, boolean) to authenticated;
 
 -- ---------- черновики задач: перенос между устройствами ----------
 -- Каждый видит и меняет только свои черновики. Не больше 500 черновиков и ~400 КБ на один.
@@ -497,7 +506,7 @@ declare manual boolean := coalesce(new.info->>'type', '') = 'user';
 begin
   -- время, «решено» и src ставит база, не браузер; «гость» — только через report_issue_guest (проверка 28.12)
   new.created_at := now();
-  if not public.is_admin() then new.resolved := false; end if;
+  if not (public.is_admin() or public.is_service()) then new.resolved := false; end if;
   if new.user_id is not null then
     new.src := null;
     if coalesce(new.info->>'type', '') = 'guest' then raise exception 'bad_report'; end if;
