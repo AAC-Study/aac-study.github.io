@@ -537,11 +537,9 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   ok(P.p, "update public.profiles set name = 'Анна' where id = " + q(P.p));
   ok(P.p, "update public.profiles set name = E'\\u05E9\\u05C1\\u05B8\\u05DC\\u05D5\\u05B9\\u05DD' where id = " + q(P.p));   // иврит с огласовками
   fails(P.p, "insert into public.push_subs(endpoint, user_id, p256dh, auth, ua) values ('https://fcm.googleapis.com/fcm/send/ua28', " + q(P.p) + ", 'k', 'a', repeat('u', 1000))", 'push_subs_lang_ok');
-  // регистрация с именем админа — не падает: «имя (2)» (часть почты другим не показываем)
-  const imp = newUser('A');
-  assert.strictEqual(admin("select name from public.profiles where id = " + q(imp)), 'A (2)');
-  const inv = newUser('\\u200b\\u3164');
-  assert.strictEqual(admin("select name from public.profiles where id = " + q(inv)), 'User (2)');
+  // регистрация с именем админа или из невидимых символов — отказ bad_name (круг 11, W5; раньше было «имя (2)»)
+  for (const nm of ['A', '\\u200b\\u3164'])
+    try { newUser(nm); assert.fail('allowed: ' + nm); } catch (e) { assert.ok(/bad_name/.test(String(e.stderr || e.message)), String(e.message)); }
 });
 step('P8 issues: time, resolved and src set by the database; signed-in cannot fake a guest report', function () {
   const id = ok(P.p, "insert into public.issues(info, created_at, resolved, src) values ('{\"type\":\"user\",\"text\":\"t\"}', '2000-01-01', true, 'fake') returning id");
@@ -1163,21 +1161,29 @@ step('S12 direct chat: no file uploads after block (either way) or unfriend, lik
   const sup = ok(x, rpc('sc_support_open', ''));
   assert.strictEqual(can(x, sup), 'true', 'support chat unchanged');
 });
-step('U1 address taken earlier by another sign-up: on confirmation the old password is wiped (marker for the site), normal sign-up keeps it', function () {
-  const mk = function (em) { return admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, created_at, confirmation_sent_at) values ('" + em + "', '{\"name\":\"U1\",\"invite\":\"TEST\"}', 'hashA', null, now() - interval '1 hour', now() - interval '1 hour') returning id"); };
-  const conf = function (id) { admin("update auth.users set email_confirmed_at = now() where id = " + q(id)); return admin("select coalesce(encrypted_password, 'NULL') || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(id)); };
-  const one = mk('u1one@x.y'); assert.strictEqual(conf(one), 'hashA|-', 'single sign-up: password kept');
-  const two = mk('u1two@x.y'); admin("update auth.users set confirmation_sent_at = now() where id = " + q(two));   // повторное письмо
-  assert.strictEqual(conf(two), '|true', 'repeated sign-up / resend: password wiped, marker set');
-  admin("update auth.users set raw_app_meta_data = '{\"provider\":\"email\"}' where id = " + q(two));
-  assert.strictEqual(admin("select raw_app_meta_data ->> 'aac_set_pass' from auth.users where id = " + q(two)), 'true', 'marker survives the app_metadata rewrite');
-  admin("update auth.users set encrypted_password = 'hashV' where id = " + q(two));   // первый свой пароль: без 24 ч ожидания
-  assert.strictEqual(admin("select encrypted_password || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(two)), 'hashV|-');
-  const slow = admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at) values ('u1slow@x.y', '{\"name\":\"U1s\",\"invite\":\"TEST\"}', 'hashS', null) returning id");
-  admin("update auth.users set confirmation_sent_at = now() + interval '30 seconds' where id = " + q(slow));   // первое письмо, даже медленное
-  assert.strictEqual(conf(slow), 'hashS|-', 'first mail (null → time) does not count as a repeat');
-  const three = mk('u1three@x.y'); admin("update auth.users set recovery_sent_at = now() where id = " + q(three));
-  assert.strictEqual(conf(three), '|true', '"forgot password" before confirming counts too');
+step('W1/W2 on confirmation the password typed before it is always wiped (marker for the site); a new password removes push devices', function () {
+  const mk = function (em) { return admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at) values ('" + em + "', '{\"name\":\"W1 " + em.slice(0, 3) + "\",\"invite\":\"TEST\"}', 'hashA', null) returning id"); };
+  const st = function (id) { return admin("select coalesce(encrypted_password, 'NULL') || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(id)); };
+  const u = mk('w1one@x.y');
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1a', 'p', 'a', 'ru')");
+  admin("update auth.users set email_confirmed_at = now() where id = " + q(u));
+  assert.strictEqual(st(u), '|true', 'single sign-up, single mail: wiped anyway');
+  assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(u)), '0');
+  admin("update auth.users set raw_app_meta_data = '{\"provider\":\"email\"}' where id = " + q(u));
+  assert.strictEqual(admin("select raw_app_meta_data ->> 'aac_set_pass' from auth.users where id = " + q(u)), 'true', 'marker survives the app_metadata rewrite');
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1b', 'p', 'a', 'ru')");
+  admin("update auth.users set encrypted_password = 'hashV' where id = " + q(u));   // первый свой пароль: без 24 ч ожидания
+  assert.strictEqual(st(u), 'hashV|-');
+  assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(u)), '0', 'password set: push devices removed');
+  admin("update auth.users set email = 'w1two@x.y' where id = " + q(u));
+  assert.strictEqual(st(u), 'hashV|-', 'other updates (here: e-mail) keep the password');
+});
+step('W5 sign-up name: over 64 characters, empty or admin look-alike → refused (PT400 bad_name), no account', function () {
+  for (const nm of ['x'.repeat(65), '', ' ', 'A'])   // A — имя админа (первый пользователь)
+    try { psql(['-d', DB], "\\set VERBOSITY verbose\ninsert into auth.users(email, raw_user_meta_data) values ('w5@x.y', '{\"name\":" + JSON.stringify(nm) + ",\"invite\":\"TEST\"}')"); assert.fail('allowed: ' + JSON.stringify(nm)); }
+    catch (e) { assert.ok(/PT400/.test(String(e.stderr || e.message)) && /bad_name/.test(String(e.stderr || e.message)), String(e.stderr || e.message)); }
+  assert.strictEqual(admin("select count(*) from auth.users where email = 'w5@x.y'"), '0');
+  assert.strictEqual(admin("select to_regclass('public.signup_repeat') is null"), 't', 'W7: table dropped');
 });
 step('U4 a normal upload whose path has a folder named s3 or upload/resumable is allowed; the routes are still refused', function () {
   const x = newUser('U4 x');

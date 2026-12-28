@@ -242,6 +242,7 @@
       var m = (String((e && e.message) || '') + ' ' + String((e && e.data && e.data.error_code) || '')).toLowerCase().replace(/_/g, ' ');
       var code = 'err_login';
       if (m.indexOf('bad email domain') >= 0) code = 'err_email_domain';   // m уже без «_» (круг 7)
+      else if (m.indexOf('bad name') >= 0) code = 'sc_err_bad_name';   // имя при регистрации — по правилам профиля (круг 11)
       else if (m.indexOf('database error') >= 0 || m.indexOf('invalid invite') >= 0) code = 'err_invite';
       else if (m.indexOf('banned') >= 0) code = 'err_banned';
       else if (m.indexOf('not confirmed') >= 0) code = 'err_not_confirmed';
@@ -280,9 +281,9 @@
           /* Защита (проверка 03.11): чужая ссылка «сменить пароль» не должна тихо входить в чужой аккаунт.
              Сразу входим, только если «Забыл пароль?» (или регистрацию) для этой почты нажимали в этом браузере (за последние 3 часа). */
           var asked = U.storage.get('rec_req', null);
-          var mine = asked && String(asked.email || '').toLowerCase() === String(u.email || '').toLowerCase() && Date.now() - (asked.at || 0) < 3 * 3600 * 1000;
-          // почту раньше занимала другая регистрация — база стёрла старый пароль: сразу «новый пароль» (круг 10)
-          var setPass = mine && q.type !== 'recovery' && u.app_metadata && u.app_metadata.aac_set_pass;
+          var mine = asked && String(asked.email || '').toLowerCase() === String(u.email || '').toLowerCase() && Date.now() - (asked.at || 0) < (asked.su ? 24 : 3) * 3600 * 1000;
+          // при подтверждении база стирает пароль, введённый до него (его мог ввести не хозяин почты): сразу «новый пароль» (круги 10–11)
+          var setPass = q.type !== 'recovery' && u.app_metadata && u.app_metadata.aac_set_pass;
           if (q.type !== 'recovery' && !setPass) {
             // почта подтверждена — входить человек будет сам; вход из ссылки отзываем
             Store.linkNote = 'auth_confirmed'; Store.loginEmail = u.email;
@@ -290,8 +291,9 @@
           }
           var linkSess = { access_token: q.access_token, refresh_token: q.refresh_token,
             expires_at: Number(q.expires_at) || Math.floor(Date.now() / 1000) + (Number(q.expires_in) || 3600), user: { id: u.id, email: u.email } };
-          Store.linkNote = null;
+          Store.linkNote = null; Store.linkKind = setPass ? 'signup' : 'recovery';
           if (!mine) { Store.pendingLink = linkSess; Store.pendingReset = true; return; }
+          if (setPass && asked.su && asked.name) Store.signupName = asked.name;   // имя, введённое здесь при регистрации (W4)
           U.storage.set('rec_req', null);
           saveSess(linkSess);
           Store.pendingReset = true; Policy.start(false);   // ссылка «сменить пароль»: короткий вход
@@ -307,8 +309,20 @@
     }
     /* Быстрое открытие: человек уже входил на этом устройстве — сразу показываем сайт по сохранённому профилю,
        а свежий профиль подгружаем следом. Если сервер скажет «вход недействителен» — покажем экран входа. */
+    /* после подтверждения почты пароля ещё нет (метка в токене): экран «придумай пароль» при каждом открытии, пока не задан (круг 11) */
+    function jwtSetPass() {
+      try { var a = JSON.parse(atob(sess.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).app_metadata; return !!(a && a.aac_set_pass); } catch (e) { return false; }
+    }
+    function checkSetPass(x) {
+      if (!sess || Store.pendingReset || !jwtSetPass()) return x;
+      // токен мог остаться старым после смены пароля: спрашиваем сервер; нет сети — не мешаем
+      return fresh().then(function () { return http('GET', '/auth/v1/user'); }).then(function (u) {
+        if (u && u.app_metadata && u.app_metadata.aac_set_pass) { Store.pendingReset = true; Store.linkKind = 'signup'; }
+        return x;
+      }, function () { return x; });
+    }
     function fastStart() {
-      if (!sess || Policy.expired()) return false;
+      if (!sess || Policy.expired() || jwtSetPass()) return false;
       if (/(access_token|error_code|error)=/.test(location.hash || '')) return false;
       var c = U.storage.get('sb_me_cache', null);
       if (!c || !c.me || c.id !== sess.user.id) return false;
@@ -320,7 +334,7 @@
       Store.ready = Promise.resolve(me);
       loadMe().then(function () { setTimeout(flushAwards, 2000); emit(); }, function () { if (!sess || !me) emit(); });
     } else {
-      Store.ready = expireAtStart().then(fromLink).then(loadMe).then(function (x) { setTimeout(flushAwards, 2000); return x; })
+      Store.ready = expireAtStart().then(fromLink).then(loadMe).then(checkSetPass).then(function (x) { setTimeout(flushAwards, 2000); return x; })
         .catch(function () { /* нет сети или сессия истекла */ });
     }
 
@@ -347,7 +361,7 @@
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
         // если в Supabase включено подтверждение почты: ссылка из письма вернёт человека сюда же
         var back = location.origin + location.pathname;
-        U.storage.set('rec_req', { email: email, at: Date.now() });   // ссылка «подтверди почту» может вести к «новому паролю» (круг 10)
+        U.storage.set('rec_req', { email: email, at: Date.now(), su: true, name: String(p.name).trim() });   // ссылка «подтверди почту» ведёт к «новому паролю» здесь же (круги 10–11)
         return http('POST', '/auth/v1/signup?redirect_to=' + encodeURIComponent(back), body, { auth: false })
           .then(function (r) {
             // почта уже занята: при включённом подтверждении Supabase не пишет ошибку, а отдаёт «пустого» пользователя без identities
@@ -396,7 +410,8 @@
         var email = String(p.email || '').trim().toLowerCase();
         if (!email) return err('err_fields');
         var body = { type: 'signup', email: email };
-        U.storage.set('rec_req', { email: email, at: Date.now() });
+        var was = U.storage.get('rec_req', null);
+        U.storage.set('rec_req', { email: email, at: Date.now(), su: true, name: was && was.email === email ? was.name : '' });
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
         return http('POST', '/auth/v1/resend?redirect_to=' + encodeURIComponent(location.origin + location.pathname), body, { auth: false })
           .then(function () {}, function (e) {
@@ -415,7 +430,12 @@
       setPassword: function (pw) {
         if (!sess) return err('no_session');
         if (String(pw || '').length < 6) return err('err_short_pass');
-        return fresh().then(function () { return http('PUT', '/auth/v1/user', { password: pw }); }).then(function () { Store.pendingReset = false; }, function (e) {
+        return fresh().then(function () { return http('PUT', '/auth/v1/user', { password: pw }); }).then(function () {
+          Store.pendingReset = false;
+          try { document.dispatchEvent(new Event('passchange')); } catch (x) { /* */ }   // база удалила пуш-устройства: это устройство записывается снова
+          var nm = Store.signupName; Store.signupName = null;
+          if (nm) return Store.profile.update({ name: nm }).catch(function () {});   // имя из своей регистрации, а не из чужой (W4)
+        }, function (e) {
           var m = String((e && e.message) || '').toLowerCase() + ' ' + String((e && e.data && e.data.error_code) || '');
           var code = 'err_pass_save';
           if (/pass_cooldown|database error|unexpected/.test(m) || (e && e.status >= 500)) code = 'err_pass_cooldown';

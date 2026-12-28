@@ -125,6 +125,10 @@ begin
   if not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
+  -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
+  if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 or not public.name_ok(btrim(coalesce(new.raw_user_meta_data->>'name', '')), new.id) then
+    raise exception 'bad_name' using errcode = 'PT400';
+  end if;
   select not exists(select 1 from public.profiles) into is_first;
   nm := public.profile_name(new.raw_user_meta_data, new.email, new.id);
   -- почта не подтверждена — профиль другим не виден (иначе чужой адрес «занимал» имя в списке людей, круг 3)
@@ -151,36 +155,19 @@ end $$;
 drop trigger if exists on_auth_user_confirmed on auth.users;
 create trigger on_auth_user_confirmed after update of email_confirmed_at on auth.users
   for each row execute function public.handle_user_confirmed();
--- Чужая почта, занятая заранее (круг 10, U1): злоумышленник с кодом регистрируется на почту жертвы (пароль A),
--- жертва позже регистрируется сама — Supabase шлёт новое письмо, но пароль и имя оставляет первые.
--- База не отличает повторную регистрацию от «Отправить письмо ещё раз» (обе только меняют confirmation_sent_at),
--- поэтому: второе письмо до подтверждения (confirmation_sent_at меняется с непустого; первое письмо ставит его
--- из пустого) или «Забыл пароль?» до подтверждения — отмечаем в signup_repeat, а при подтверждении старый пароль
--- стираем и чужие входы отзываем. Метка aac_set_pass: сайт после ссылки сразу открывает «новый пароль»; снимается, когда пароль задан.
-create table if not exists public.signup_repeat (
-  user_id uuid primary key references auth.users(id) on delete cascade,
-  at timestamptz not null default now()
-);
-alter table public.signup_repeat enable row level security;
-revoke all on public.signup_repeat from public, anon, authenticated;
--- до этой версии повторные письма не отмечались: все ещё не подтверждённые при установке ставят пароль заново (круг 10)
-do $$ begin
-  insert into public.signup_repeat(user_id) select id from auth.users
-    where email_confirmed_at is null and confirmation_sent_at is not null on conflict (user_id) do nothing;
-exception when others then raise notice 'signup_repeat: %', sqlerrm;
-end $$;
+-- Пароль, введённый до подтверждения почты, не принадлежит владельцу почты (круги 10–11, U1/W1): злоумышленник с кодом
+-- регистрируется на чужую почту первым, хозяин почты подтверждает — и аккаунт оставался с паролем злоумышленника.
+-- Поэтому при подтверждении пароль всегда стираем, входы отзываем и ставим метку aac_set_pass: сайт после ссылки
+-- сразу просит придумать пароль. Метка снимается, когда пароль задан. Новый пароль (смена, сброс) — пуш-устройства
+-- аккаунта удаляем: иначе после «взлом → сброс пароля» уведомления продолжали идти на чужое устройство (W2).
+drop table if exists public.signup_repeat;
 create or replace function public.signup_guard() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if old.email_confirmed_at is null and new.email_confirmed_at is null
-     and ((old.confirmation_sent_at is not null and new.confirmation_sent_at is distinct from old.confirmation_sent_at)
-          or (new.recovery_sent_at is not null and new.recovery_sent_at is distinct from old.recovery_sent_at)) then
-    insert into public.signup_repeat(user_id) values (new.id) on conflict (user_id) do nothing;
-  elsif old.email_confirmed_at is null and new.email_confirmed_at is not null
-     and coalesce(old.encrypted_password, '') <> '' and exists(select 1 from public.signup_repeat where user_id = new.id) then
-    delete from public.signup_repeat where user_id = new.id;
+  if old.email_confirmed_at is null and new.email_confirmed_at is not null then
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
+    delete from public.push_subs where user_id = new.id;
     begin
       delete from auth.refresh_tokens where user_id = new.id::text;
       delete from auth.sessions where user_id = new.id;
@@ -188,6 +175,7 @@ begin
     end;
   elsif coalesce(new.encrypted_password, '') <> '' and new.encrypted_password is distinct from old.encrypted_password then
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) - 'aac_set_pass';
+    delete from public.push_subs where user_id = new.id;
   elsif old.raw_app_meta_data ? 'aac_set_pass' and not coalesce(new.raw_app_meta_data ? 'aac_set_pass', false) then
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';   -- Supabase переписывает app_metadata следом
   end if;

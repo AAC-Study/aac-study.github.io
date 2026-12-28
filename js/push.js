@@ -183,6 +183,7 @@
   }
   document.addEventListener('langchange', syncLang);
   document.addEventListener('userchange', syncLang);
+  document.addEventListener('passchange', function () { synced = null; syncLang(); });   // новый пароль — база удалила пуш-устройства (круг 11)
   if (Store.ready && Store.ready.then) Store.ready.then(syncLang, function () {});
   /* при каждом открытии сайта проверяем, нет ли новой версии «обработчика уведомлений» (sw.js) —
      иначе телефон может ещё долго показывать уведомления по-старому */

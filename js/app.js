@@ -507,16 +507,19 @@
         el('h1', { style: 'font-size:24px' }, t('pw_link_h')),
         el('p', null, t('pw_link_1')),
         el('p', { class: 'auth-link-email', dir: 'ltr' }, [el('strong', null, Store.pendingLink.user.email || '')]),
-        el('p', { class: 'muted' }, t('pw_link_2')),
+        el('p', { class: 'muted' }, t(Store.linkKind === 'signup' ? 'pw_link_2s' : 'pw_link_2')),   // ссылка «подтверди почту» (круг 11)
         el('div', { class: 'auth-link-btns' }, [yes, no])
       ]);
       return;
     }
+    // после подтверждения почты пароля ещё нет (база стёрла введённый до подтверждения): «Позже» не даём (круг 11)
+    var must = Store.linkKind === 'signup';
     authShell(app, [
       el('h1', { style: 'font-size:24px' }, t('pw_new_title')),
+      must ? el('p', { class: 'muted' }, t('pw_need')) : null,
       newPassForm(function () { Store.pendingReset = false; App.go('/'); render(); }),
-      el('div', { class: 'auth__switch' }, [el('button', { type: 'button', onclick: function () { Store.pendingReset = false; App.go('/'); render(); } }, t('pw_later'))])
-    ]);
+      must ? null : el('div', { class: 'auth__switch' }, [el('button', { type: 'button', onclick: function () { Store.pendingReset = false; App.go('/'); render(); } }, t('pw_later'))])
+    ].filter(Boolean));
   }
   App.changePassword = function () {
     var m = App.modal({ title: t('pw_change'), content: newPassForm(function () { m.close(); }) });
