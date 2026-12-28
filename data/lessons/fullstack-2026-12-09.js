@@ -56,9 +56,9 @@ window.LESSONS["fullstack-2026-12-09"] = {
         "el.innerText = \"...\";"
       ],
       "why": {
-        "he": "`id` חייב להיות יחיד, כי `getElementById` מחזיר אלמנט אחד. בשביל כמה אלמנטים עם אותו עיצוב יש `class`.",
-        "ru": "id должен быть единственным, потому что getElementById возвращает один элемент. Для нескольких элементов с одним стилем есть class.",
-        "en": "id must be unique because getElementById returns one element. For several elements with one style there is class."
+        "he": "`id` חייב להיות יחיד, כי `getElementById` מחזיר אלמנט אחד. בשביל כמה אלמנטים עם אותו עיצוב יש `class`. יש גם `innerHTML`, וההבדל בינו לבין `innerText` יילמד בהמשך.",
+        "ru": "id должен быть единственным, потому что getElementById возвращает один элемент. Для нескольких элементов с одним стилем есть class. Есть ещё innerHTML, разницу с innerText разберут позже.",
+        "en": "id must be unique because getElementById returns one element. For several elements with one style there is class. There is also innerHTML; the difference from innerText comes later."
       }
     },
     {
@@ -174,16 +174,16 @@ window.LESSONS["fullstack-2026-12-09"] = {
         "en": "Exercises 1–2: a car and a click counter"
       },
       "text": {
-        "he": "1. אתר על רכב עם 3 כפתורים (\"פרטים\", \"תיקונים\", \"מחיר\"). כל כפתור משנה אותה פסקה.\n2. ליד הכפתורים מונה לחיצות שגדל בכל לחיצה. אחרי 50 לחיצות קופצת התראה.\nהטעות שפתרו בשיעור: השורה `innerText = counter` מחוץ לפונקציה רצה רק פעם אחת, בטעינה. צריך לעדכן בתוך הפונקציה, אחרי `counter++`.",
-        "ru": "1. Сайт про машину с 3 кнопками («Детали», «Ремонты», «Цена»). Каждая кнопка меняет один и тот же абзац.\n2. Рядом счётчик кликов, который растёт с каждым кликом. После 50 кликов выскакивает сообщение.\nОшибка, которую разобрали на уроке: строка innerText = counter вне функции выполняется только один раз, при загрузке. Обновлять надо внутри функции, после counter++.",
-        "en": "1. A site about a car with 3 buttons (\"Details\", \"Repairs\", \"Price\"). Each button changes the same paragraph.\n2. Next to them a click counter that grows with each click. After 50 clicks an alert pops up.\nThe mistake fixed in class: the line innerText = counter outside the function runs only once, on load. It must be updated inside the function, after counter++."
+        "he": "1. אתר על רכב עם 3 כפתורים (\"פרטים\", \"תיקונים\", \"מחיר\"). כל כפתור משנה אותה פסקה.\n2. ליד הכפתורים מונה לחיצות שגדל בכל לחיצה. אחרי 50 לחיצות קופצת התראה.\nהטעות שפתרו בשיעור: השורה `innerText = counter` מחוץ לפונקציה רצה רק פעם אחת, בטעינה. צריך לעדכן בתוך הפונקציה, אחרי `counter++`.\nבשיעור בדקו עם `10` במקום `50`, כדי לא ללחוץ 50 פעמים. כל אחד משלושת הכפתורים מעלה את אותו מונה.",
+        "ru": "1. Сайт про машину с 3 кнопками («Детали», «Ремонты», «Цена»). Каждая кнопка меняет один и тот же абзац.\n2. Рядом счётчик кликов, который растёт с каждым кликом. После 50 кликов выскакивает сообщение.\nОшибка, которую разобрали на уроке: строка innerText = counter вне функции выполняется только один раз, при загрузке. Обновлять надо внутри функции, после counter++.\nНа уроке проверяли с 10 вместо 50, чтобы не нажимать 50 раз. Каждая из трёх кнопок увеличивает один и тот же счётчик.",
+        "en": "1. A site about a car with 3 buttons (\"Details\", \"Repairs\", \"Price\"). Each button changes the same paragraph.\n2. Next to them a click counter that grows with each click. After 50 clicks an alert pops up.\nThe mistake fixed in class: the line innerText = counter outside the function runs only once, on load. It must be updated inside the function, after counter++.\nIn class it was tested with 10 instead of 50, so as not to click 50 times. Each of the three buttons raises the same counter."
       },
       "math": [
         "let counter = 0;",
         "function details() {",
         "    counter++;",
         "    document.getElementById(\"count\").innerText = counter;",
-        "    if (counter == 50) {",
+        "    if (counter == 10) {",
         "        alert(\"surprise!\");",
         "    }",
         "}"
@@ -202,13 +202,16 @@ window.LESSONS["fullstack-2026-12-09"] = {
         "en": "input and .value"
       },
       "text": {
-        "he": "`.value` הוא הערך שנמצא עכשיו בשדה. עובד לשני הכיוונים: אפשר לכתוב לשדה ולקרוא ממנו.\nתרגיל 3: שדה וכפתור. בלחיצה קופצת התראה `hello` עם השם שהוקלד.",
-        "ru": ".value это значение, которое сейчас в поле. Работает в обе стороны: можно записать в поле и прочитать из него.\nЗадание 3: поле и кнопка. По клику выскакивает сообщение hello с введённым именем.",
-        "en": ".value is the value currently in the field. It works both ways: you can write into the field and read from it.\nExercise 3: a field and a button. On click an alert hello with the typed name pops up."
+        "he": "`.value` הוא הערך שנמצא כרגע בשדה. זה עובד לשני הכיוונים: בשיעור כתבו לשדה מהקוד `.value = \"hello class\"` והטקסט הופיע בו, ואחר כך קראו ממנו לתוך משתנה.\nתרגיל 3: שדה וכפתור. בלחיצה קופצת התראה `hello` עם השם שהוקלד.",
+        "ru": ".value это значение, которое сейчас в поле. Это работает в обе стороны: на уроке из кода записали в поле .value = \"hello class\", и текст появился в нём, а потом прочитали его в переменную.\nЗадание 3: поле и кнопка. По клику выскакивает сообщение hello с введённым именем.",
+        "en": ".value is the value currently in the field. It works both ways: in class the code wrote .value = \"hello class\" into the field and the text appeared in it, then it was read back into a variable.\nExercise 3: a field and a button. On click an alert hello with the typed name pops up."
       },
       "math": [
         "<input type=\"text\" id=\"myText\">",
         "<button onclick=\"sayHello()\">Say hello</button>",
+        "",
+        "document.getElementById(\"myText\").value = \"hello class\";   // write",
+        "let x = document.getElementById(\"myText\").value;           // read",
         "",
         "function sayHello() {",
         "    let name = document.getElementById(\"myText\").value;",
@@ -591,6 +594,112 @@ window.LESSONS["fullstack-2026-12-09"] = {
             "he": "תשובה: רק `b2`",
             "ru": "Ответ: только b2",
             "en": "Answer: only b2"
+          }
+        ]
+      },
+      {
+        "id": "t7",
+        "group": "dom",
+        "label": {
+          "he": "ערך לשני הכיוונים",
+          "ru": "value в обе стороны",
+          "en": "value both ways"
+        },
+        "kind": "text",
+        "text": {
+          "he": "בדף יש `<input type=\"text\" id=\"myText\">`. מה יודפס בקונסול?\n```\ndocument.getElementById(\"myText\").value = \"hello class\";\nlet x = document.getElementById(\"myText\").value;\nconsole.log(x);\n```",
+          "ru": "На странице есть <input type=\"text\" id=\"myText\">. Что напечатается в консоли?\n```\ndocument.getElementById(\"myText\").value = \"hello class\";\nlet x = document.getElementById(\"myText\").value;\nconsole.log(x);\n```",
+          "en": "The page has <input type=\"text\" id=\"myText\">. What is printed in the console?\n```\ndocument.getElementById(\"myText\").value = \"hello class\";\nlet x = document.getElementById(\"myText\").value;\nconsole.log(x);\n```"
+        },
+        "example": {
+          "he": "אם כותבים לשדה `\"good morning\"`, אז `x` הוא `good morning`.",
+          "ru": "Если записать в поле \"good morning\", то x будет good morning.",
+          "en": "If you write \"good morning\" into the field, x is good morning."
+        },
+        "answer": {
+          "accept": [
+            "hello class"
+          ]
+        },
+        "hints": [
+          {
+            "he": "השורה הראשונה כותבת לשדה, השנייה קוראת ממנו.",
+            "ru": "Первая строка пишет в поле, вторая читает из него.",
+            "en": "The first line writes into the field, the second reads from it."
+          }
+        ],
+        "solution": [
+          {
+            "he": "`.value = \"hello class\"` שם את הטקסט בשדה",
+            "ru": ".value = \"hello class\" кладёт текст в поле",
+            "en": ".value = \"hello class\" puts the text in the field"
+          },
+          {
+            "he": "`x` מקבל את מה שבשדה",
+            "ru": "x получает то, что в поле",
+            "en": "x gets what is in the field"
+          },
+          {
+            "he": "תשובה: `hello class`",
+            "ru": "Ответ: hello class",
+            "en": "Answer: hello class"
+          }
+        ]
+      },
+      {
+        "id": "t8",
+        "group": "dom",
+        "label": {
+          "he": "כמה הפתעות",
+          "ru": "Сколько сюрпризов",
+          "en": "How many surprises"
+        },
+        "kind": "number",
+        "text": {
+          "he": "הכפתור שקורא ל־`details()` נלחץ 12 פעמים. כמה פעמים יקפוץ `alert`?\n```\nlet counter = 0;\nfunction details() {\n    counter++;\n    document.getElementById(\"count\").innerText = counter;\n    if (counter == 10) {\n        alert(\"surprise!\");\n    }\n}\n```",
+          "ru": "Кнопку, которая вызывает details(), нажали 12 раз. Сколько раз выскочит alert?\n```\nlet counter = 0;\nfunction details() {\n    counter++;\n    document.getElementById(\"count\").innerText = counter;\n    if (counter == 10) {\n        alert(\"surprise!\");\n    }\n}\n```",
+          "en": "The button that calls details() is clicked 12 times. How many times does the alert pop up?\n```\nlet counter = 0;\nfunction details() {\n    counter++;\n    document.getElementById(\"count\").innerText = counter;\n    if (counter == 10) {\n        alert(\"surprise!\");\n    }\n}\n```"
+        },
+        "example": {
+          "he": "אם התנאי `counter == 5` ולוחצים 4 פעמים, `alert` לא קופץ בכלל.",
+          "ru": "Если условие counter == 5 и нажать 4 раза, alert не выскочит ни разу.",
+          "en": "If the condition is counter == 5 and you click 4 times, the alert never pops up."
+        },
+        "answer": {
+          "value": "1"
+        },
+        "hints": [
+          {
+            "he": "התנאי הוא `==`, לא `>=`.",
+            "ru": "Условие ==, а не >=.",
+            "en": "The condition is ==, not >=."
+          },
+          {
+            "he": "באיזו לחיצה `counter` שווה בדיוק 10?",
+            "ru": "На каком нажатии counter ровно 10?",
+            "en": "On which click is counter exactly 10?"
+          }
+        ],
+        "solution": [
+          {
+            "he": "לחיצות 1–9: `counter` עד 9, אין `alert`",
+            "ru": "Нажатия 1–9: counter до 9, alert нет",
+            "en": "Clicks 1–9: counter up to 9, no alert"
+          },
+          {
+            "he": "לחיצה 10: `counter == 10`, `alert`",
+            "ru": "Нажатие 10: counter == 10, alert",
+            "en": "Click 10: counter == 10, alert"
+          },
+          {
+            "he": "לחיצות 11–12: 11 ו־12, אין `alert`",
+            "ru": "Нажатия 11–12: 11 и 12, alert нет",
+            "en": "Clicks 11–12: 11 and 12, no alert"
+          },
+          {
+            "he": "תשובה: 1",
+            "ru": "Ответ: 1",
+            "en": "Answer: 1"
           }
         ]
       }

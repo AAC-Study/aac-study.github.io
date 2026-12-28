@@ -95,9 +95,9 @@ window.LESSONS["fullstack-2026-12-02"] = {
         "myFirstFunc();      // temp is even, ping lalala"
       ],
       "why": {
-        "he": "כך לא כותבים אותו קוד שוב ושוב. אם צריך לתקן, מתקנים במקום אחד.",
-        "ru": "Так не нужно писать один и тот же код снова и снова. Если надо исправить, правишь в одном месте.",
-        "en": "This way you do not write the same code again and again. If something must be fixed, you fix it in one place."
+        "he": "כך לא כותבים אותו קוד שוב ושוב. אם צריך לתקן, מתקנים במקום אחד. לזה קוראים `DRY`: אל תחזור על עצמך. למשל, אם משנים את ההודעה בתוך הפונקציה, היא משתנה מיד בכל הקריאות.",
+        "ru": "Так не нужно писать один и тот же код снова и снова. Если надо исправить, правишь в одном месте. Это называют DRY: не повторяйся. Например, если поменять текст внутри функции, он сразу меняется во всех вызовах.",
+        "en": "This way you do not write the same code again and again. If something must be fixed, you fix it in one place. This is called DRY: do not repeat yourself. For example, if you change the message inside the function, it changes at once in all the calls."
       }
     },
     {
@@ -155,6 +155,32 @@ window.LESSONS["fullstack-2026-12-02"] = {
         "he": "הערכים נכנסים לפי המקום, לא לפי השם. `\"Mouse\" % 2` זה לא מספר (`NaN`), ולכן `temp is even` לא מודפס, ו־`JavaScript` לא נותן שגיאה. ב־`Java` זה לא היה מתקמפל.",
         "ru": "Значения попадают по месту, а не по имени. \"Mouse\" % 2 не число (NaN), поэтому temp is even не печатается, и JavaScript ошибку не даёт. В Java это бы не скомпилировалось.",
         "en": "Values go in by position, not by name. \"Mouse\" % 2 is not a number (NaN), so temp is even is not printed, and JavaScript gives no error. In Java it would not compile."
+      }
+    },
+    {
+      "kind": "tip",
+      "title": {
+        "he": "משתנה בתוך פונקציה חי רק בתוכה",
+        "ru": "Переменная внутри функции живёт только в ней",
+        "en": "A variable inside a function lives only inside it"
+      },
+      "text": {
+        "he": "משתנה שנוצר בתוך פונקציה (או בתוך בלוק `{ }`) קיים רק שם. כשהפונקציה נגמרת, הוא נעלם.\nאם מנסים להשתמש בו מחוץ לפונקציה, מקבלים שגיאה: `num is not defined`.",
+        "ru": "Переменная, созданная внутри функции (или внутри блока { }), существует только там. Когда функция закончилась, она пропадает.\nЕсли попробовать использовать её снаружи, будет ошибка: num is not defined.",
+        "en": "A variable created inside a function (or inside a block { }) exists only there. When the function ends, it is gone.\nIf you try to use it outside the function, you get an error: num is not defined."
+      },
+      "math": [
+        "function test(x) {",
+        "    let num = x * 2;",
+        "    console.log(\"num = \" + num);",
+        "}",
+        "test(5);",
+        "console.log(num);        // ReferenceError: num is not defined"
+      ],
+      "why": {
+        "he": "לכן מוציאים תוצאה מפונקציה עם `return`, ולא מנסים לקרוא את המשתנה שלה מבחוץ. גם הפרמטרים, כמו `x`, קיימים רק בתוך הפונקציה.",
+        "ru": "Поэтому результат из функции выносят через return, а не пытаются прочитать её переменную снаружи. Параметры, как x, тоже существуют только внутри функции.",
+        "en": "That is why a result leaves a function with return, and you do not try to read its variable from outside. Parameters like x also exist only inside the function."
       }
     },
     {
@@ -686,6 +712,80 @@ window.LESSONS["fullstack-2026-12-02"] = {
             "he": "תשובה: 4",
             "ru": "Ответ: 4",
             "en": "Answer: 4"
+          }
+        ]
+      },
+      {
+        "id": "t10",
+        "group": "func",
+        "label": {
+          "he": "משתנה מחוץ לפונקציה",
+          "ru": "Переменная снаружи функции",
+          "en": "A variable outside the function"
+        },
+        "kind": "choice",
+        "text": {
+          "he": "מה יקרה כשמריצים?\n```\nfunction test(x) {\n    let num = x * 2;\n    console.log(\"num = \" + num);\n}\ntest(5);\nconsole.log(num);\n```",
+          "ru": "Что будет при запуске?\n```\nfunction test(x) {\n    let num = x * 2;\n    console.log(\"num = \" + num);\n}\ntest(5);\nconsole.log(num);\n```",
+          "en": "What happens when it runs?\n```\nfunction test(x) {\n    let num = x * 2;\n    console.log(\"num = \" + num);\n}\ntest(5);\nconsole.log(num);\n```"
+        },
+        "options": [
+          {
+            "he": "`num = 10` ואז `10`",
+            "ru": "num = 10, потом 10",
+            "en": "num = 10, then 10"
+          },
+          {
+            "he": "`num = 10` ואז שגיאה",
+            "ru": "num = 10, потом ошибка",
+            "en": "num = 10, then an error"
+          },
+          {
+            "he": "רק שגיאה, בלי הדפסה",
+            "ru": "Только ошибка, без печати",
+            "en": "Only an error, nothing printed"
+          }
+        ],
+        "example": {
+          "he": "אם בפונקציה `let num = x + 1` וקוראים `test(3)`, מודפס `num = 4`, ואחריו אותה שגיאה מחוץ לפונקציה.",
+          "ru": "Если в функции let num = x + 1 и вызвать test(3), напечатается num = 4, а потом та же ошибка снаружи.",
+          "en": "If the function has let num = x + 1 and you call test(3), num = 4 is printed, then the same error outside."
+        },
+        "answer": {
+          "index": 1
+        },
+        "hints": [
+          {
+            "he": "מה מדפיסה הקריאה `test(5)`?",
+            "ru": "Что печатает вызов test(5)?",
+            "en": "What does the call test(5) print?"
+          },
+          {
+            "he": "איפה נוצר `num`, ואיפה מנסים להדפיס אותו?",
+            "ru": "Где создан num и где его пытаются напечатать?",
+            "en": "Where is num created, and where do we try to print it?"
+          }
+        ],
+        "solution": [
+          {
+            "he": "`test(5)` מדפיס `num = 10`",
+            "ru": "test(5) печатает num = 10",
+            "en": "test(5) prints num = 10"
+          },
+          {
+            "he": "`num` נוצר בתוך הפונקציה ונעלם בסופה",
+            "ru": "num создан внутри функции и пропал в её конце",
+            "en": "num was created inside the function and is gone at its end"
+          },
+          {
+            "he": "`console.log(num)` בחוץ: שגיאה `num is not defined`",
+            "ru": "console.log(num) снаружи: ошибка num is not defined",
+            "en": "console.log(num) outside: error num is not defined"
+          },
+          {
+            "he": "תשובה: `num = 10` ואז שגיאה",
+            "ru": "Ответ: num = 10, потом ошибка",
+            "en": "Answer: num = 10, then an error"
           }
         ]
       }
