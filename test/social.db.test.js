@@ -400,10 +400,10 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   ok(A, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + A + '/x.jpg') + ")");
   // chat files: ~300 MB total
   admin("update storage.objects set created_at = now() - interval '2 hours', metadata = '{\"size\":6000000,\"mimetype\":\"application/pdf\"}' where name like " + q(cid + '/' + C + '/f%'));
-  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/y.jpg') + ")", 'sc_err_storage_full');   // триггер раньше политики
+  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/y.jpg') + ")", 'sc_err_upload_full');   // триггер раньше политики
   // avatars: at most 5 files in own folder
   for (let i = 0; i < 5; i++) ok(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-' + i + '.jpg') + ")");
-  fails(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-9.jpg') + ")", 'sc_err_rate');
+  fails(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-9.jpg') + ")", 'sc_err_upload_rate');
 });
 step('account can be deleted even with messages (text, system, deleted); messages stay without author', function () {
   const E = admin("insert into auth.users(email, raw_user_meta_data) values ('del1@gmail.com', '{\"name\":\"E\",\"invite\":\"TEST\"}') returning id");
@@ -691,7 +691,7 @@ step('R6/R10 files: 80 parallel chat uploads → 60; avatar uploads counted even
     ok(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a' + i + '.jpg') + ")");
     admin("delete from storage.objects where name = " + q(x + '/a' + i + '.jpg'));
   }
-  fails(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a20.jpg') + ")", 'sc_err_rate');
+  fails(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a20.jpg') + ")", 'sc_err_upload_rate');
   const y = newUser('S28 ava');
   const a = parallel(y, 20, function (i) { return "insert into storage.objects(bucket_id, name) values ('avatars', '" + y + "/p" + i + ".jpg')"; });
   assert.strictEqual(a, 5, 'parallel avatars passed: ' + a);
@@ -1048,7 +1048,7 @@ step('N1 setup removes values outside the site sets (reaction "constructor", tit
   ok(R3.y, rpc('sc_react', m + ", '👍'"));
   admin("insert into public.reactions(message_id, user_id, emoji) values (" + m + ", " + q(R3.x) + ", 'constructor'), (" + m + ", " + q(R3.z) + ", '__proto__')");
   admin("update public.profiles set frame = 'constructor', prefs = '{\"title\":\"__proto__\",\"nickStyle\":\"constructor\",\"bubbleStyle\":\"soft\",\"chatBg\":{\"x\":1},\"lang\":\"ru\",\"hwRemind\":{\"on\":false}}' where id = " + q(u));
-  admin("update public.profiles set prefs = '{\"title\":\"newbie\",\"nickStyle\":\"ocean\"}', frame = 'classic' where id = " + q(R3.w));
+  admin("update public.profiles set xp = 1000, prefs = '{\"title\":\"newbie\",\"nickStyle\":\"ocean\"}', frame = 'classic' where id = " + q(R3.w));   // уровень 7: ocean (2) открыт
   admin("update public.chats set bg = 'toString' where id = " + q(g));
   const before = admin("select md5(string_agg(t::text, '' order by id)) from public.messages t");
   for (let i = 0; i < 2; i++) execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
@@ -1057,6 +1057,47 @@ step('N1 setup removes values outside the site sets (reaction "constructor", tit
   assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(R3.w)), 'classic|{"title": "newbie", "nickStyle": "ocean"}', 'valid choices untouched');
   assert.strictEqual(admin("select coalesce(bg, 'null') from public.chats where id = " + q(g)), 'null');
   assert.strictEqual(admin("select md5(string_agg(t::text, '' order by id)) from public.messages t"), before, 'messages untouched');
+});
+const setup = () => require('child_process').spawnSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql'), '-f', path.join(ROOT, 'supabase/social.sql')]),
+  { encoding: 'utf8', env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=notice' }) });
+step('O3 app_secrets: no table rights for site roles at all', function () {
+  assert.strictEqual(admin("select count(*) from (values ('anon'), ('authenticated')) r(x), (values ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) p(y) where has_table_privilege(r.x, 'public.app_secrets', p.y)"), '0');
+  fails(A, "select count(*) from public.app_secrets", 'permission denied');
+});
+step('O4 rights / group patch must be a JSON object with the right value types', function () {
+  const g = R3.g5;
+  for (const bad of ["'5'", "'[true]'", "'\"x\"'", "'{\"info\": \"true\"}'", "'{\"pin\": 1}'"]) fails(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, " + bad), 'sc_err_generic');
+  ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.z) + ", 'promote', null, '{\"pin\": true, \"info\": null}'"));
+  for (const bad of ["'5'", "'[1]'", "'{\"slow_sec\": \"5\"}'", "'{\"banned_words\": [1]}'", "'{\"banned_words\": \"x\"}'", "'{\"title\": {\"a\": 1}}'", "'{\"p_text\": \"no\"}'"])
+    fails(R3.x, rpc('sc_group_update', q(g) + ", " + bad), 'sc_err_generic');
+  ok(R3.x, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0, \"banned_words\": [\"a\"], \"about\": null, \"p_text\": true}'"));
+});
+step('P2/P5 setup cleanup never fails: >8 KB prefs trimmed to known keys or skipped with NOTICE; locked items above the level reset', function () {
+  const big = newUser('P2 big'), huge = newUser('P2 huge'), low = newUser('P5 low'), high = newUser('P5 high');
+  admin("alter table public.profiles drop constraint profiles_prefs_size");
+  admin("update public.profiles set frame = 'bogus', prefs = jsonb_build_object('title', '__proto__', 'hintOpen', false, 'junk', repeat('x', 9000)) where id = " + q(big));
+  admin("update public.profiles set frame = 'bogus', prefs = jsonb_build_object('title', '__proto__', 'pushTopics', jsonb_build_object('x', repeat('y', 9000))) where id = " + q(huge));
+  admin("update public.profiles set xp = 0, frame = 'golden', prefs = '{\"title\":\"legend\",\"nickStyle\":\"celestial\",\"bubbleStyle\":\"classic\",\"chatBg\":\"petals\",\"lang\":\"ru\"}' where id = " + q(low));
+  admin("update public.profiles set xp = 1000000, frame = 'golden', prefs = '{\"title\":\"legend\",\"nickStyle\":\"celestial\"}' where id = " + q(high));
+  admin("alter table public.profiles add constraint profiles_prefs_size check (octet_length(prefs::text) <= 8000) not valid");
+  const gl = ok(R3.x, rpc('sc_create_group', "'p5 low', array[" + q(R3.y) + "]::uuid[]"));
+  admin("update public.profiles set xp = 0 where id = " + q(R3.x));
+  admin("update public.chats set bg = 'petals' where id = " + q(gl));
+  admin("update public.chats set bg = 'petals' where id = " + q(R3.g5));
+  admin("update public.chat_members set role = 'admin' where chat_id = " + q(R3.g5) + " and user_id = " + q(high));
+  admin("insert into public.chat_members(chat_id, user_id, role) values (" + q(R3.g5) + ", " + q(high) + ", 'admin') on conflict do nothing");
+  for (let i = 0; i < 2; i++) {
+    const r = setup();
+    assert.strictEqual(r.status, 0, 'setup run ' + (i + 1) + ' failed: ' + (r.stderr || '').split('\n').filter((l) => /ERROR/.test(l)).join(' '));
+    assert.ok(new RegExp('пропустила профили.*' + huge).test(r.stderr), 'NOTICE names the skipped row');
+  }
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(big)), 'none|{"hintOpen": false}', 'trimmed to the keys the site uses');
+  assert.strictEqual(admin("select frame || '|' || (prefs->>'title') from public.profiles where id = " + q(huge)), 'bogus|__proto__', 'too big even trimmed: left as is');
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(low)), 'none|{"lang": "ru", "bubbleStyle": "classic"}', 'locked items reset, open ones kept');
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(high)), 'golden|{"title": "legend", "nickStyle": "celestial"}', 'honest high level keeps everything');
+  assert.strictEqual(admin("select coalesce(bg, 'null') from public.chats where id = " + q(gl)), 'null', 'group bg above every admin level removed');
+  assert.strictEqual(admin("select bg from public.chats where id = " + q(R3.g5)), 'petals', 'a high-level admin could set it: kept');
+  admin("update public.profiles set prefs = '{}' where id = " + q(huge));
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

@@ -80,7 +80,7 @@ async function step(name, fn) {
     fails(A, "insert into public.hw_items(id) values ('x')");
     fails(A, "delete from public.hw_items");
     assert.strictEqual(ok(A, 'select count(*) from public.hw_items'), HW_N);
-    assert.strictEqual(ok(A, 'select count(*) from public.app_secrets'), '0');
+    assert.ok(/permission denied/.test(fails(A, 'select count(*) from public.app_secrets')), 'no table rights at all (round 7)');
   });
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

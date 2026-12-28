@@ -24,7 +24,7 @@
   function pub(u) {
     if (!u) return null;
     return { id: u.id, email: u.email, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none',
-             xp: u.xp || 0, role: u.role || 'student', done: u.done || {}, prefs: u.prefs || {} };
+             xp: u.xp || 0, role: u.role || 'student', done: u.done || {}, prefs: U.prefs(u.prefs) };
   }
   function err(code) { var e = new Error(code); e.code = code; return Promise.reject(e); }
 
@@ -200,7 +200,7 @@
     function toPub(p) {
       if (!p) return null;
       return { id: p.id, email: sess && sess.user.email, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none',
-               xp: p.xp || 0, role: p.role || 'student', done: done, prefs: p.prefs || {} };
+               xp: p.xp || 0, role: p.role || 'student', done: done, prefs: U.prefs(p.prefs) };
     }
     /* сайт выкладывают раньше, чем перезапускают setup.html: на старой базе нет новых функций и столбцов.
        Запоминаем, какая база, до конца сессии; если старое чтение вдруг запрещено — базу уже обновили */
@@ -241,7 +241,8 @@
     function mapAuthErr(e) {
       var m = (String((e && e.message) || '') + ' ' + String((e && e.data && e.data.error_code) || '')).toLowerCase().replace(/_/g, ' ');
       var code = 'err_login';
-      if (m.indexOf('database error') >= 0 || m.indexOf('invalid_invite') >= 0) code = 'err_invite';
+      if (m.indexOf('bad email domain') >= 0) code = 'err_email_domain';   // m уже без «_» (круг 7)
+      else if (m.indexOf('database error') >= 0 || m.indexOf('invalid invite') >= 0) code = 'err_invite';
       else if (m.indexOf('banned') >= 0) code = 'err_banned';
       else if (m.indexOf('not confirmed') >= 0) code = 'err_not_confirmed';
       else if (m.indexOf('captcha') >= 0) code = 'err_captcha';

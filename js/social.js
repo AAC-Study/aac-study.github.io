@@ -223,7 +223,7 @@
   }
   function mockUsersRaw() { return U.storage.get('mock_users', {}) || {}; }
   function pubUser(u) {
-    return { id: u.id, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none', xp: u.xp || 0, role: u.role || 'student', prefs: u.prefs || {} };
+    return { id: u.id, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none', xp: u.xp || 0, role: u.role || 'student', prefs: U.prefs(u.prefs) };
   }
   function MU() {
     var raw = mockUsersRaw(), out = Object.create(null);
@@ -727,7 +727,7 @@
   function rpc(name, args) { return sb().rpc(name, args || {}); }
   var profCache = null, profAt = 0;
   function sbUser(p) {
-    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: p.pub_prefs || p.prefs || {} };
+    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: U.prefs(p.pub_prefs || p.prefs) };
   }
   function profiles(force) {
     if (!force && profCache && Date.now() - profAt < 30000) return Promise.resolve(profCache);
@@ -1373,7 +1373,7 @@
       sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה',
       sc_err_group_full: 'בקבוצה יכולים להיות עד 50 משתתפים', sc_err_user_banned: 'המשתמש חסום בקבוצה', sc_err_owner: 'אי אפשר עם יוצר הקבוצה',
       sc_err_title: 'צריך שם לקבוצה (עד 64 תווים)', sc_err_empty: 'ההודעה ריקה', sc_err_too_long: 'ההודעה ארוכה מדי',
-      sc_err_locked: 'הסגנון עוד נעול', sc_err_storage_full: 'אין מקום בדפדפן (מצב ניסיון). מחקו תמונות ישנות.',
+      sc_err_locked: 'הסגנון עוד נעול', sc_err_upload_rate: 'יותר מדי קבצים בשעה האחרונה. נסו שוב מאוחר יותר', sc_err_upload_full: 'נגמר המקום לקבצים שלך (300 MB). מחקו קבצים ישנים בצ׳אטים', sc_err_storage_full: 'אין מקום בדפדפן (מצב ניסיון). מחקו תמונות ישנות.',
       sc_support: 'תמיכה', sc_support_from: 'תמיכה · {name}', sc_support_sub: 'מנהלי האתר רואים את ההודעות כאן',
       sc_err_not_image: 'זו לא תמונה', sc_err_file_big: 'הקובץ גדול מדי (עד {n} MB)',
       sc_err_day_limit: 'הגעת למגבלת ההודעות להיום. אפשר לכתוב שוב מחר', sc_err_restore_late: 'עבר הזמן להחזרה. שלחו בקשת חברות', sc_err_bad_name: 'אי אפשר להשתמש בכינוי הזה'
@@ -1393,7 +1393,7 @@
       sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово',
       sc_err_group_full: 'В группе может быть до 50 участников', sc_err_user_banned: 'Пользователь заблокирован в группе', sc_err_owner: 'Нельзя с создателем группы',
       sc_err_title: 'Нужно название группы (до 64 символов)', sc_err_empty: 'Пустое сообщение', sc_err_too_long: 'Слишком длинное сообщение',
-      sc_err_locked: 'Этот стиль ещё закрыт', sc_err_storage_full: 'В браузере нет места (пробный режим). Удали старые фото.',
+      sc_err_locked: 'Этот стиль ещё закрыт', sc_err_upload_rate: 'Слишком много файлов за последний час. Попробуй позже', sc_err_upload_full: 'Место для твоих файлов закончилось (300 МБ). Удали старые файлы в чатах', sc_err_storage_full: 'В браузере нет места (пробный режим). Удали старые фото.',
       sc_support: 'Поддержка', sc_support_from: 'Поддержка · {name}', sc_support_sub: 'Здесь сообщения видят админы сайта',
       sc_err_not_image: 'Это не картинка', sc_err_file_big: 'Файл слишком большой (до {n} МБ)',
       sc_err_day_limit: 'На сегодня лимит сообщений исчерпан. Можно снова завтра', sc_err_restore_late: 'Вернуть уже нельзя. Отправь заявку в друзья', sc_err_bad_name: 'Такой ник нельзя'
@@ -1413,7 +1413,7 @@
       sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group',
       sc_err_group_full: 'A group can have up to 50 members', sc_err_user_banned: 'This user is banned from the group', sc_err_owner: 'Not possible with the group owner',
       sc_err_title: 'The group needs a name (up to 64 characters)', sc_err_empty: 'The message is empty', sc_err_too_long: 'The message is too long',
-      sc_err_locked: 'This style is still locked', sc_err_storage_full: 'Browser storage is full (demo mode). Delete old photos.',
+      sc_err_locked: 'This style is still locked', sc_err_upload_rate: 'Too many files in the last hour. Try again later', sc_err_upload_full: 'Your file space is full (300 MB). Delete old files in your chats', sc_err_storage_full: 'Browser storage is full (demo mode). Delete old photos.',
       sc_support: 'Support', sc_support_from: 'Support · {name}', sc_support_sub: 'Site admins see messages here',
       sc_err_not_image: 'That is not an image', sc_err_file_big: 'The file is too big (up to {n} MB)',
       sc_err_day_limit: 'You reached today’s message limit. You can write again tomorrow', sc_err_restore_late: 'Too late to restore. Send a friend request', sc_err_bad_name: 'This nickname is not allowed'

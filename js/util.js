@@ -35,6 +35,13 @@
     },
     set: function (k, v) { try { window.localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
   };
+  /* prefs из базы бывают чем угодно (старые записи, консоль): не объект — {}, и то же для вложенных объектов (круг 7) */
+  U.prefs = function (p) {
+    var obj = function (v) { return !!v && typeof v === 'object' && !Array.isArray(v); };
+    if (!obj(p)) return {};
+    ['pushTopics', 'hwRemind'].forEach(function (k) { if (p[k] != null && !obj(p[k])) { p = Object.assign({}, p); delete p[k]; } });
+    return p;
+  };
   /* Текст на выбранном языке из объекта {he, ru, en}; если перевода нет — иврит, потом русский. */
   U.tr = function (obj) {
     if (obj == null) return '';

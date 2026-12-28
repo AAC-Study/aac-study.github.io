@@ -146,7 +146,7 @@
   }
 
   /* ---------- настройки напоминания ---------- */
-  function cfg() { var u = me(); var c = (u && u.prefs && u.prefs.hwRemind) || {}; return { on: c.on !== false, zone: c.zone || 'default', time: /^\d\d:\d\d$/.test(c.time || '') ? c.time : DEF_TIME, tz: c.tz || '' }; }
+  function cfg() { var u = me(); var c = (u && u.prefs && u.prefs.hwRemind) || {}; return { on: c.on !== false, zone: typeof c.zone === 'string' && c.zone || 'default', time: /^\d\d:\d\d$/.test(c.time || '') ? c.time : DEF_TIME, tz: typeof c.tz === 'string' ? c.tz : '' }; }
   function tzOf(zone) { return zone === 'auto' ? deviceTz() : (ZBY[zone] ? ZBY[zone].tz : DEF_TZ); }
   /* надпись на кнопке и в списке: «🌍 По умолчанию (Израиль)», «📱 Как на телефоне (Jerusalem)», страны — флажок и код */
   function zoneHtml(zone) {

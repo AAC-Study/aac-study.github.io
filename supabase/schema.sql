@@ -120,10 +120,10 @@ begin
   select value into code from public.app_secrets where key = 'invite_code';
   -- без учёта регистра и пробелов: телефон сам делает первую букву большой (проверка 10.12)
   if upper(btrim(coalesce(new.raw_user_meta_data->>'invite', ''))) is distinct from upper(btrim(code)) then
-    raise exception 'invalid_invite';
+    raise exception 'invalid_invite' using errcode = 'PT400';   -- PTxxx: сервер входа отвечает этим кодом (400), а не 500 (круг 7)
   end if;
   if not public.email_domain_ok(new.email) then
-    raise exception 'bad_email_domain';
+    raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
   select not exists(select 1 from public.profiles) into is_first;
   nm := public.profile_name(new.raw_user_meta_data, new.email, new.id);
@@ -156,7 +156,7 @@ create or replace function public.check_email_change() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if new.email is distinct from old.email and not public.email_domain_ok(new.email) then
-    raise exception 'bad_email_domain';
+    raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
   return new;
 end $$;
