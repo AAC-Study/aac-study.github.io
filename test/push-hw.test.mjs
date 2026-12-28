@@ -14,7 +14,7 @@ const tmp = path.join(SP, 'push-under-test.ts');
 fs.writeFileSync(tmp, src);
 
 /* ---- fake world ---- */
-const W = { now: null, items: [], subs: [], profiles: [], done: [], log: new Set(), sent: [], cron: 'k'.repeat(64) };
+const W = { logAt: {}, now: null, items: [], subs: [], profiles: [], done: [], log: new Set(), sent: [], cron: 'k'.repeat(64) };
 const RealDate = Date, realNow = RealDate.now.bind(RealDate);
 class FakeDate extends RealDate { constructor(...a) { super(...(a.length ? a : [FakeDate.now()])); } static now() { return W.now ? W.now.getTime() : realNow(); } }
 globalThis.Date = FakeDate;
@@ -45,7 +45,12 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
-  if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => W.log.add(r.key)); return J(rows); }
+  if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => { W.log.add(r.key); W.logAt[r.key] = Date.now(); }); return J(rows); }
+  if (p === 'push_log' && m === 'DELETE') {
+    const keys = q.get('key').replace(/^in\.\(|\)$/g, '').split(',').map((k) => k.replace(/^"|"$/g, '')), before = new RealDate(q.get('at').slice(3)).getTime();
+    keys.forEach((k) => { if (W.logAt[k] < before) W.log.delete(k); }); return J([]);
+  }
+  if (p === 'sc_notifications') return J(W.notes || []);
   if (p === 'rpc/push_take') return J(0);
   return J([]);
 };
@@ -160,6 +165,31 @@ await step('round 5: message push never for system lines (left/added)', async ()
   await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'message', id: 7 }) }));
   const u = W.urls.find((x) => / messages\?/.test(x)); W.urls = null;
   assert.ok(u && /kind=neq\.system/.test(u), u);
+});
+await step('round 6: every body field that is read must have its type → 400', async () => {
+  const call = async (body) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify(body) }))).status;
+  assert.strictEqual(await call({ action: 'remove', endpoint: { a: 1 } }), 400);
+  assert.strictEqual(await call({ action: 'remove', endpoint: ['x'] }), 400);
+  assert.strictEqual(await call({ action: 'remove', endpoint: 'https://fcm.googleapis.com/x' }), 200);
+  assert.strictEqual(await call({ action: 'test', endpoint: 5 }), 400);
+  assert.strictEqual(await call({ action: 'test', delay: '5' }), 400);
+  assert.strictEqual(await call({ action: ['remove'] }), 400);
+  assert.strictEqual(await call({ action: 'lesson', id: ['x'], subject: 'db' }), 400);
+  assert.strictEqual(await call({ action: 'lesson', id: 'x', subject: 'db', title: 'str' }), 400);
+  assert.strictEqual(await call({ action: 'lesson', id: 'x', subject: 'db', subjectName: [1] }), 400);
+});
+await step('round 6: "added to group" push — at most once per hour for the same adder, person and group', async () => {
+  reset(); W.subs = [sub('f1', 'ru')]; W.now = new RealDate('2026-11-04T09:00:00Z');
+  const social = () => handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'social' }) }));
+  W.notes = [{ id: 1, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
+  assert.strictEqual(W.sent.length, 1);
+  W.now = new RealDate('2026-11-04T09:10:00Z'); W.notes = [{ id: 2, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
+  assert.strictEqual(W.sent.length, 1, 'kicked and added again within the hour: no second push');
+  W.notes = [{ id: 3, user_id: 'f1', kind: 'added', chat_id: 'g2' }]; await social();
+  assert.strictEqual(W.sent.length, 2, 'another group is a new push');
+  W.now = new RealDate('2026-11-04T10:20:00Z'); W.notes = [{ id: 4, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
+  assert.strictEqual(W.sent.length, 3, 'after an hour it may come again');
+  W.notes = null; W.now = null;
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

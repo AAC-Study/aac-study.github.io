@@ -1016,6 +1016,48 @@ step('J3 no MAINTAIN for site roles; anon has no sequence rights', function () {
   assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and has_table_privilege('authenticated', c.oid, 'MAINTAIN')"), '0');
   assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'S' and (has_sequence_privilege('anon', c.oid, 'USAGE') or has_sequence_privilege('anon', c.oid, 'SELECT') or has_sequence_privilege('anon', c.oid, 'UPDATE'))"), '0');
 });
+step('M1 support chats follow the site role: demoted admin leaves them (keeps his own), new admin joins all; setup fixes old state', function () {
+  const st = newUser('M1 st'), ex = newUser('M1 ex'), old = newUser('M1 old');
+  const sid = ok(st, rpc('sc_support_open', '')), own = ok(ex, rpc('sc_support_open', ''));
+  const mem = (c, u) => admin("select count(*) from public.chat_members where chat_id = " + q(c) + " and user_id = " + q(u));
+  admin("update public.profiles set role = 'admin' where id = " + q(ex));
+  assert.strictEqual(mem(sid, ex), '1', 'new admin is in an existing support chat');
+  ok(st, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'help')");
+  admin("update public.profiles set role = 'student' where id = " + q(ex));
+  assert.strictEqual(mem(sid, ex), '0', 'demoted: out of others\' support');
+  assert.strictEqual(mem(own, ex), '1', 'but keeps his own support chat');
+  assert.strictEqual(ok(ex, "select count(*) from public.messages where chat_id = " + q(sid)), '0', 'cannot read it');
+  fails(ex, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'still here')");
+  // как на живой базе до круга 6: бывший админ остался в чужом чате поддержки
+  admin("insert into public.chat_members(chat_id, user_id) values (" + q(sid) + ", " + q(old) + ")");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(mem(sid, old), '0', 'setup removed the leftover');
+  assert.strictEqual(mem(sid, st) + mem(sid, A), '11', 'owner and the real admin stay');
+});
+step('M2 add/kick loop: one "added" notification per person and group', function () {
+  const g = ok(R3.x, rpc('sc_create_group', "'m2', array[" + q(R3.z) + "]::uuid[]"));
+  for (let i = 0; i < 3; i++) {
+    ok(R3.x, rpc('sc_group_add', q(g) + ", array[" + q(R3.w) + "]::uuid[]"));
+    ok(R3.x, rpc('sc_member_action', q(g) + ", " + q(R3.w) + ", 'kick', null, '{}'"));
+  }
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(R3.w) + " and kind = 'added' and chat_id = " + q(g)), '1');
+});
+step('N1 setup removes values outside the site sets (reaction "constructor", title "__proto__", frame, chat bg); the rest stays', function () {
+  const u = newUser('N1 u'), g = R3.g5;
+  const m = ok(R3.x, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'n1') returning id");
+  ok(R3.y, rpc('sc_react', m + ", '👍'"));
+  admin("insert into public.reactions(message_id, user_id, emoji) values (" + m + ", " + q(R3.x) + ", 'constructor'), (" + m + ", " + q(R3.z) + ", '__proto__')");
+  admin("update public.profiles set frame = 'constructor', prefs = '{\"title\":\"__proto__\",\"nickStyle\":\"constructor\",\"bubbleStyle\":\"soft\",\"chatBg\":{\"x\":1},\"lang\":\"ru\",\"hwRemind\":{\"on\":false}}' where id = " + q(u));
+  admin("update public.profiles set prefs = '{\"title\":\"newbie\",\"nickStyle\":\"ocean\"}', frame = 'classic' where id = " + q(R3.w));
+  admin("update public.chats set bg = 'toString' where id = " + q(g));
+  const before = admin("select md5(string_agg(t::text, '' order by id)) from public.messages t");
+  for (let i = 0; i < 2; i++) execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select string_agg(emoji, ',') from public.reactions where message_id = " + m), '👍');
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(u)), 'none|{"lang": "ru", "hwRemind": {"on": false}, "bubbleStyle": "soft"}');
+  assert.strictEqual(admin("select frame || '|' || prefs::text from public.profiles where id = " + q(R3.w)), 'classic|{"title": "newbie", "nickStyle": "ocean"}', 'valid choices untouched');
+  assert.strictEqual(admin("select coalesce(bg, 'null') from public.chats where id = " + q(g)), 'null');
+  assert.strictEqual(admin("select md5(string_agg(t::text, '' order by id)) from public.messages t"), before, 'messages untouched');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

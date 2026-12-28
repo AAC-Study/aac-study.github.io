@@ -25,7 +25,7 @@
     { id: 'th', code: 'TH', f: 'th', tz: 'Asia/Bangkok', name: { he: 'תאילנד', ru: 'Таиланд', en: 'Thailand' } },
     { id: 'ae', code: 'AE', f: 'ae', tz: 'Asia/Dubai', name: { he: 'איחוד האמירויות', ru: 'ОАЭ (Дубай)', en: 'UAE (Dubai)' } }
   ];
-  var ZBY = {}; ZONES.forEach(function (z) { ZBY[z.id] = z; });
+  var ZBY = Object.create(null); ZONES.forEach(function (z) { ZBY[z.id] = z; });
 
   /* флажки рисуем сами (SVG): на Windows эмодзи-флаги показываются буквами «IL», «RU» */
   function bands(cols, vertical) {

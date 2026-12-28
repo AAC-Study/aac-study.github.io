@@ -557,6 +557,20 @@ insert into public.sc_emoji(kind, id) values
   ('reaction','👍'),('reaction','❤️'),('reaction','😂'),('reaction','😮'),('reaction','🔥'),('reaction','🎉'),('reaction','🙏'),('reaction','👀')
 on conflict do nothing;
 
+-- Старые значения не из набора сайта (реакция «constructor», титул «__proto__») ломали чат и список людей.
+-- Сайт их и так не показывает (берёт обычный стиль), поэтому чистка ничего видимого не меняет; повторный запуск ничего не трогает (круг 6)
+delete from public.reactions r where not exists(select 1 from public.sc_emoji e where e.kind = 'reaction' and e.id = r.emoji);
+update public.profiles p set prefs = p.prefs - array(
+    select x.k from (values ('nickStyle', 'nick'), ('bubbleStyle', 'bubble'), ('chatBg', 'bg'), ('title', 'title')) x(k, kind)
+    where p.prefs ? x.k and not exists(select 1 from public.sc_style_levels s where s.kind = x.kind and s.id = p.prefs ->> x.k))
+  where jsonb_typeof(p.prefs) = 'object' and exists(
+    select 1 from (values ('nickStyle', 'nick'), ('bubbleStyle', 'bubble'), ('chatBg', 'bg'), ('title', 'title')) x(k, kind)
+    where p.prefs ? x.k and not exists(select 1 from public.sc_style_levels s where s.kind = x.kind and s.id = p.prefs ->> x.k));
+update public.profiles p set frame = 'none'
+  where not exists(select 1 from public.sc_style_levels s where s.kind = 'frame' and s.id = p.frame);
+update public.chats c set bg = null
+  where c.bg is not null and not exists(select 1 from public.sc_style_levels s where s.kind = 'bg' and s.id = c.bg);
+
 -- ---------- триггер: каждое новое сообщение проходит все правила ----------
 -- ---------- защита от спама (04.11): «ведро жетонов» на человека и действие ----------
 -- p_burst действий можно сразу, дальше одно в p_gap секунд. Иначе ошибка sc_err_rate (hint = сколько секунд ждать).
@@ -805,6 +819,30 @@ begin
   return cid;
 end $$;
 
+-- Поддержку видят только админы сайта (и сам автор): сняли с человека админа — он уходит из всех чатов поддержки,
+-- назначили — входит во все (раньше бывший админ читал и писал туда дальше, а новый видел старые только после ответа, круг 6)
+create or replace function public.sc_profiles_role() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if old.role = 'admin' and new.role is distinct from 'admin' then
+    delete from public.chat_members k using public.chats c
+      where c.id = k.chat_id and c.kind = 'support' and k.user_id = new.id
+        and c.owner_id is distinct from new.id and c.direct_key is distinct from 'support:' || new.id::text;
+  elsif new.role = 'admin' and old.role is distinct from 'admin' then
+    insert into public.chat_members(chat_id, user_id) select c.id, new.id from public.chats c where c.kind = 'support' on conflict do nothing;
+  end if;
+  return null;
+end $$;
+drop trigger if exists sc_profiles_role on public.profiles;
+create trigger sc_profiles_role after update of role on public.profiles for each row execute function public.sc_profiles_role();
+-- и один раз для того, что уже есть: в поддержке — её автор и нынешние админы
+delete from public.chat_members k using public.chats c
+  where c.id = k.chat_id and c.kind = 'support' and k.user_id is distinct from c.owner_id
+    and c.direct_key is distinct from 'support:' || k.user_id::text   -- автор чата (и в старых строках без owner_id)
+    and not exists(select 1 from public.profiles p where p.id = k.user_id and p.role = 'admin');
+insert into public.chat_members(chat_id, user_id)
+  select c.id, p.id from public.chats c cross join public.profiles p where c.kind = 'support' and p.role = 'admin' on conflict do nothing;
+
 -- группа из друзей, максимум 50 человек
 create or replace function public.sc_create_group(p_title text, p_members uuid[]) returns uuid
 language plpgsql security definer set search_path = public, pg_temp as $$
@@ -857,6 +895,8 @@ begin
     select count(*) into total from public.chat_members where chat_id = p_chat;
     if total >= 50 then raise exception 'sc_err_group_full'; end if;
     insert into public.chat_members(chat_id, user_id) values (p_chat, x);
+    -- одно «добавил в группу» на человека и группу: «добавить–выгнать» по кругу заваливало уведомлениями (круг 6)
+    delete from public.sc_notifications where user_id = x and kind = 'added' and chat_id = p_chat;
     insert into public.sc_notifications(user_id, kind, actor_id, chat_id) values (x, 'added', me, p_chat);
     perform public.sc_system(p_chat, me, 'added', x);
     n := n + 1;

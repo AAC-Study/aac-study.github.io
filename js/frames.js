@@ -283,7 +283,7 @@
     { id: 'snowfall', season: 'christmas', name: { he: 'שלג', ru: 'Снегопад', en: 'Snowfall' }, animated: true, unlockLevel: 20, svg: snowSvg, svg2: snowSvg2 }
   ];
 
-  var byId = {};
+  var byId = Object.create(null);   // без прототипа: id из данных вроде «constructor»/«__proto__» не находит чужое (круг 6)
   list.forEach(function (fr) { byId[fr.id] = fr; });
   var svgCache = {};
   function decoHtml(fr, key) {

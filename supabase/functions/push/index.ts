@@ -319,6 +319,11 @@ Deno.serve(async (req) => {
     // «разогрев»: сайт зовёт это, когда человек начинает печатать, чтобы пуш потом ушёл без задержки на запуск функции
     if (body.action === "warm") { await appServer(); return json({ ok: true }); }
     const action = String(body.action || "");
+    // каждое читаемое поле — своего типа, иначе 400, а не «[object Object]» дальше (круг 6)
+    const strOk = (v: unknown) => v == null || typeof v === "string", objOk = (v: unknown) => v == null || (typeof v === "object" && !Array.isArray(v));
+    if (typeof body.action !== "string" || !strOk(body.endpoint) || !(body.delay == null || typeof body.delay === "number")
+        || !objOk(body.title) || !objOk(body.subjectName)
+        || (action === "lesson" && (typeof body.id !== "string" || typeof body.subject !== "string"))) return json({ error: "bad input" }, 400);
 
     if (action === "key") { await appServer(); return json({ key: publicKey }); }
 
@@ -394,8 +399,12 @@ Deno.serve(async (req) => {
     if (action === "social") {   // заявка в друзья, принятая заявка, добавление в группу
       const rows: { id: number; user_id: string; kind: string; chat_id: string | null }[] =
         await db(`sc_notifications?actor_id=eq.${uid}&created_at=gt.${ago(5 * 60e3)}&select=id,user_id,kind,chat_id`);
-      const got = await claim(rows.map((r) => `n:${r.id}`));
-      const todo = rows.filter((r) => got.has(`n:${r.id}`));
+      // «добавил в группу» — не чаще раза в час на пару человек и группу: «добавить–выгнать» по кругу слало пуш каждый раз (круг 6)
+      const pair = (r: { user_id: string; chat_id: string | null }) => `a:${uid}:${r.user_id}:${r.chat_id}`;
+      const added = rows.filter((r) => r.kind === "added");
+      if (added.length) await db(`push_log?key=in.(${added.map((r) => `"${pair(r)}"`).join(",")})&at=lt.${ago(3600e3)}`, { method: "DELETE" });
+      const got = await claim(rows.map((r) => `n:${r.id}`).concat(added.map(pair)));
+      const todo = rows.filter((r) => got.has(`n:${r.id}`) && (r.kind !== "added" || got.has(pair(r))));
       if (!todo.length) return json({ sent: 0 });
       const name = await nameOf(uid);
       const chatIds = [...new Set(todo.map((r) => r.chat_id).filter(Boolean))];

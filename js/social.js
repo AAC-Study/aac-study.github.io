@@ -55,7 +55,7 @@
     ]
   };
   var STYLE_BY = {};
-  Object.keys(STYLES).forEach(function (k) { STYLE_BY[k] = {}; STYLES[k].forEach(function (s) { STYLE_BY[k][s.id] = s; }); });
+  Object.keys(STYLES).forEach(function (k) { STYLE_BY[k] = Object.create(null); STYLES[k].forEach(function (s) { STYLE_BY[k][s.id] = s; }); });
   var DEF_STYLE = { nick: 'plain', bubble: 'classic', bg: 'plain' };
   function styleOf(kind, id) { return STYLE_BY[kind][id] ? id : DEF_STYLE[kind]; }
 
@@ -226,7 +226,7 @@
     return { id: u.id, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none', xp: u.xp || 0, role: u.role || 'student', prefs: u.prefs || {} };
   }
   function MU() {
-    var raw = mockUsersRaw(), out = {};
+    var raw = mockUsersRaw(), out = Object.create(null);
     Object.keys(raw).forEach(function (e) { var u = raw[e]; if (u && u.id) out[u.id] = pubUser(u); });
     return out;
   }
@@ -288,7 +288,7 @@
   }
   function mVisible(m) { return !m.expires_at || tms(m.expires_at) > Date.now(); }
   function mMsgOut(d, m) {
-    var r = d.reacts[m.id] || {}, agg = {};
+    var r = d.reacts[m.id] || {}, agg = Object.create(null);   // эмодзи — данные: «constructor» не должен ломать чат (круг 6)
     Object.keys(r).forEach(function (uid) { var e = r[uid]; if (!agg[e]) agg[e] = []; agg[e].push(uid); });
     var o = JSON.parse(JSON.stringify(m));
     o.reactions = Object.keys(agg).map(function (e) { return { emoji: e, users: agg[e] }; });
@@ -735,7 +735,7 @@
     var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}&order=created_at.asc';
     return sb().compat(function () { return api('GET', q.replace('{p}', 'pub_prefs')); },
       function () { return api('GET', q.replace('{p}', 'prefs')); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
-      var m = {}; (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
+      var m = Object.create(null); (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
       profCache = m; profAt = Date.now(); return m;
     });
   }
@@ -767,7 +767,7 @@
     return c;
   }
   function sbMsg(m, reacts) {
-    var agg = {};
+    var agg = Object.create(null);   // эмодзи — данные: «constructor» не должен ломать чат (круг 6)
     (reacts || []).forEach(function (r) { if (r.message_id === m.id) { if (!agg[r.emoji]) agg[r.emoji] = []; agg[r.emoji].push(r.user_id); } });
     return { id: m.id, chat_id: m.chat_id, sender_id: m.sender_id, kind: m.kind, body: m.body, media: m.media_path, file_name: m.file_name,
       file_size: m.file_size, reply_to: m.reply_to, deleted: m.deleted, edited_at: m.edited_at, expires_at: m.expires_at,
@@ -789,7 +789,7 @@
   }
   function rnd() { return Math.random().toString(36).slice(2, 10); }
   function extOf(name) { var m = String(name || '').match(/\.([a-z0-9]{1,8})$/i); return m ? m[1].toLowerCase() : 'bin'; }
-  var mediaCache = {};
+  var mediaCache = Object.create(null);
 
   var SB = {
     users: function () { return profiles(); },

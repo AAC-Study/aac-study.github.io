@@ -51,7 +51,7 @@
     { id: 'sakura', icon: '🌸', layers: [{ k: 'fall', n: 18, e: ['🌸', '🌸', '💮'], size: [14, 24] }] },
     { id: 'aurora', icon: '✨', layers: [{ k: 'aurora', n: 3, e: [''] }, { k: 'star', n: 24, e: [''], size: [1, 2.5] }] }
   ];
-  var BY = {}; THEMES.forEach(function (x) { BY[x.id] = x; });
+  var BY = Object.create(null); THEMES.forEach(function (x) { BY[x.id] = x; });
 
   function rnd(seed) { var s = seed; return function () { s = (s * 9301 + 49297) % 233280; return s / 233280; }; }
   function current() { var v = U.storage.get('site_theme', 'none'); return BY[v] ? v : 'none'; }

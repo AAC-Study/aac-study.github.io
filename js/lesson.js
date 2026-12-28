@@ -304,8 +304,10 @@
     view.innerHTML = '';
 
     if (!/^[a-z0-9-]+$/.test(id)) { notFound(view); return function () {}; }
+    // id из ссылки: «#/lesson/constructor» не должен находить Object (круг 6)
+    function got() { return window.LESSONS && Object.prototype.hasOwnProperty.call(window.LESSONS, id) ? window.LESSONS[id] : null; }
 
-    function onLang() { if (ctl.alive && window.LESSONS[id]) draw(true); }
+    function onLang() { if (ctl.alive && got()) draw(true); }
     document.addEventListener('langchange', onLang);
 
     function draw(keepScroll) {
@@ -313,7 +315,7 @@
       var y = se.scrollTop;
       teardown();
       view.innerHTML = '';
-      renderLesson(window.LESSONS[id], view, ctl);
+      renderLesson(got(), view, ctl);
       if (keepScroll) se.scrollTop = y;
     }
     function teardown() {
@@ -346,14 +348,14 @@
     var who = Store.auth.current();
     if (who) U.storage.set('ls_last:' + who.id, { id: id, at: Date.now() });
 
-    if (window.LESSONS && window.LESSONS[id]) draw();
+    if (got()) draw();
     else {
       view.appendChild(el('div', { class: 'ls-loading' }, [el('span', { class: 'ls-spinner' }), t('ls_loading')]));
       var known = (window.LESSON_INDEX || []).some(function (x) { return x.id === id; });
       if (!known) { view.innerHTML = ''; notFound(view); }
       else App.loadScript('data/lessons/' + id + '.js').then(function () {
         if (!ctl.alive) return;
-        if (window.LESSONS[id]) draw(); else { view.innerHTML = ''; notFound(view); }
+        if (got()) draw(); else { view.innerHTML = ''; notFound(view); }
       }, function () { if (ctl.alive) { view.innerHTML = ''; notFound(view); } });
     }
 

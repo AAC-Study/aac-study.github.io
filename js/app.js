@@ -786,13 +786,13 @@
         } });
         var ok = el('button', { class: 'btn btn--ghost', type: 'button', disabled: !!it.resolved, html: Icons.get('check') + '<span>' + U.esc(t('admin_resolve')) + '</span>',
           onclick: function () { Store.resolveIssue(it.at, it.id).then(App.render); } });
-        var info = it.info && typeof it.info === 'object' ? it.info : {};
+        var info = it.info && typeof it.info === 'object' ? it.info : {};   // info — строка или число: показываем само значение, а не «{}» (круг 6)
         var S = function (v) { return v == null ? '' : (typeof v === 'string' ? v : JSON.stringify(v)); };   // поле от гостя может быть чем угодно
         var imgs = Array.isArray(info.images) ? info.images.filter(function (x) { return typeof x === 'string' && /^data:image\//.test(x); }) : [];
         return el('div', { class: 'card issue' + (it.resolved ? ' issue--done' : '') }, [
           el('div', { class: 'issue__meta' }, [el('span', { class: 'chip' }, info.type === 'user' ? t('admin_kind_user') : info.type === 'guest' ? t('admin_kind_guest') : t('admin_kind_error')), el('span', { class: 'muted' }, new Date(it.at).toLocaleString() + (it.who ? ' · ' + it.who : '') + (info.type === 'guest' && info.email ? ' · ' + S(info.email) : ''))]),
           info.type === 'guest' && info.err ? el('div', { class: 'issue__err', dir: 'ltr' }, [el('b', null, S(info.where)), ' ', el('code', null, S(info.err))]) : null,
-          typeof info.html === 'string' && info.html && window.RichText ? el('div', { class: 'issue__text', dir: 'auto', html: RichText.sanitize(info.html) }) : el('div', { class: 'issue__text', dir: 'auto' }, S(info.text || info.error || info.input) || JSON.stringify(info)),
+          typeof info.html === 'string' && info.html && window.RichText ? el('div', { class: 'issue__text', dir: 'auto', html: RichText.sanitize(info.html) }) : el('div', { class: 'issue__text', dir: 'auto' }, S(info.text || info.error || info.input) || (it.info != null && info !== it.info ? S(it.info) : JSON.stringify(info))),
           imgs.length ? el('div', { class: 'issue__imgs' }, imgs.map(function (src) {
             return el('button', { type: 'button', class: 'issue__img', 'aria-label': 'image', onclick: function () { RichText.view(src); } }, el('img', { src: src, alt: '' }));
           })) : null,
