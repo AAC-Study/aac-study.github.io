@@ -7,7 +7,8 @@ do $$ begin
 end $$;
 grant usage on schema public to anon, authenticated;
 create schema auth; grant usage on schema auth to anon, authenticated;
-create table auth.users (id uuid primary key default gen_random_uuid(), email text, email_change text, raw_user_meta_data jsonb, banned_until timestamptz, encrypted_password text, email_confirmed_at timestamptz default now(), recovery_sent_at timestamptz, recovery_token text);
+create table auth.users (id uuid primary key default gen_random_uuid(), email text, email_change text, raw_user_meta_data jsonb, banned_until timestamptz, encrypted_password text, email_confirmed_at timestamptz default now(), recovery_sent_at timestamptz, recovery_token text,
+  created_at timestamptz default now(), confirmation_sent_at timestamptz, raw_app_meta_data jsonb);
 create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid);
 create function auth.uid() returns uuid language sql stable as $$
   select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;

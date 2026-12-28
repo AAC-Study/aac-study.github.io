@@ -1163,6 +1163,31 @@ step('S12 direct chat: no file uploads after block (either way) or unfriend, lik
   const sup = ok(x, rpc('sc_support_open', ''));
   assert.strictEqual(can(x, sup), 'true', 'support chat unchanged');
 });
+step('U1 address taken earlier by another sign-up: on confirmation the old password is wiped (marker for the site), normal sign-up keeps it', function () {
+  const mk = function (em) { return admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, created_at, confirmation_sent_at) values ('" + em + "', '{\"name\":\"U1\",\"invite\":\"TEST\"}', 'hashA', null, now() - interval '1 hour', now() - interval '1 hour') returning id"); };
+  const conf = function (id) { admin("update auth.users set email_confirmed_at = now() where id = " + q(id)); return admin("select coalesce(encrypted_password, 'NULL') || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(id)); };
+  const one = mk('u1one@x.y'); assert.strictEqual(conf(one), 'hashA|-', 'single sign-up: password kept');
+  const two = mk('u1two@x.y'); admin("update auth.users set confirmation_sent_at = now() where id = " + q(two));   // повторное письмо
+  assert.strictEqual(conf(two), '|true', 'repeated sign-up / resend: password wiped, marker set');
+  admin("update auth.users set raw_app_meta_data = '{\"provider\":\"email\"}' where id = " + q(two));
+  assert.strictEqual(admin("select raw_app_meta_data ->> 'aac_set_pass' from auth.users where id = " + q(two)), 'true', 'marker survives the app_metadata rewrite');
+  admin("update auth.users set encrypted_password = 'hashV' where id = " + q(two));   // первый свой пароль: без 24 ч ожидания
+  assert.strictEqual(admin("select encrypted_password || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(two)), 'hashV|-');
+  const slow = admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at) values ('u1slow@x.y', '{\"name\":\"U1s\",\"invite\":\"TEST\"}', 'hashS', null) returning id");
+  admin("update auth.users set confirmation_sent_at = now() + interval '30 seconds' where id = " + q(slow));   // первое письмо, даже медленное
+  assert.strictEqual(conf(slow), 'hashS|-', 'first mail (null → time) does not count as a repeat');
+  const three = mk('u1three@x.y'); admin("update auth.users set recovery_sent_at = now() where id = " + q(three));
+  assert.strictEqual(conf(three), '|true', '"forgot password" before confirming counts too');
+});
+step('U4 a normal upload whose path has a folder named s3 or upload/resumable is allowed; the routes are still refused', function () {
+  const x = newUser('U4 x');
+  const ctx = function (op, pth) { return "select set_config('request.jwt.claim.role', 'authenticated', false), set_config('storage.operation', '" + op + "', false), set_config('request.path', '" + pth + "', false) \\g /dev/null\n"; };
+  const ins = function (n) { return "insert into storage.objects(bucket_id, name, metadata) values ('avatars', " + q(n) + ", '{\"size\": 10, \"mimetype\": \"image/jpeg\"}')"; };
+  ok(x, ctx('storage.object.upload', '/object/avatars/' + x + '/s3/a.jpg') + ins(x + '/s3/a.jpg'));
+  ok(x, ctx('', '/object/avatars/' + x + '/upload/resumable/b.jpg') + ins(x + '/upload/resumable/b.jpg'));
+  fails(x, ctx('', '/upload/resumable/abc') + ins(x + '/c.jpg'), 'sc_err_generic');
+  fails(x, ctx('', '/storage/v1/s3/avatars/x') + ins(x + '/d.jpg'), 'sc_err_generic');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

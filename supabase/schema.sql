@@ -151,6 +151,51 @@ end $$;
 drop trigger if exists on_auth_user_confirmed on auth.users;
 create trigger on_auth_user_confirmed after update of email_confirmed_at on auth.users
   for each row execute function public.handle_user_confirmed();
+-- Чужая почта, занятая заранее (круг 10, U1): злоумышленник с кодом регистрируется на почту жертвы (пароль A),
+-- жертва позже регистрируется сама — Supabase шлёт новое письмо, но пароль и имя оставляет первые.
+-- База не отличает повторную регистрацию от «Отправить письмо ещё раз» (обе только меняют confirmation_sent_at),
+-- поэтому: второе письмо до подтверждения (confirmation_sent_at меняется с непустого; первое письмо ставит его
+-- из пустого) или «Забыл пароль?» до подтверждения — отмечаем в signup_repeat, а при подтверждении старый пароль
+-- стираем и чужие входы отзываем. Метка aac_set_pass: сайт после ссылки сразу открывает «новый пароль»; снимается, когда пароль задан.
+create table if not exists public.signup_repeat (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  at timestamptz not null default now()
+);
+alter table public.signup_repeat enable row level security;
+revoke all on public.signup_repeat from public, anon, authenticated;
+-- до этой версии повторные письма не отмечались: все ещё не подтверждённые при установке ставят пароль заново (круг 10)
+do $$ begin
+  insert into public.signup_repeat(user_id) select id from auth.users
+    where email_confirmed_at is null and confirmation_sent_at is not null on conflict (user_id) do nothing;
+exception when others then raise notice 'signup_repeat: %', sqlerrm;
+end $$;
+create or replace function public.signup_guard() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if old.email_confirmed_at is null and new.email_confirmed_at is null
+     and ((old.confirmation_sent_at is not null and new.confirmation_sent_at is distinct from old.confirmation_sent_at)
+          or (new.recovery_sent_at is not null and new.recovery_sent_at is distinct from old.recovery_sent_at)) then
+    insert into public.signup_repeat(user_id) values (new.id) on conflict (user_id) do nothing;
+  elsif old.email_confirmed_at is null and new.email_confirmed_at is not null
+     and coalesce(old.encrypted_password, '') <> '' and exists(select 1 from public.signup_repeat where user_id = new.id) then
+    delete from public.signup_repeat where user_id = new.id;
+    new.encrypted_password := '';
+    new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
+    begin
+      delete from auth.refresh_tokens where user_id = new.id::text;
+      delete from auth.sessions where user_id = new.id;
+    exception when others then null;   -- нет таблиц/прав: до подтверждения входов и так нет
+    end;
+  elsif coalesce(new.encrypted_password, '') <> '' and new.encrypted_password is distinct from old.encrypted_password then
+    new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) - 'aac_set_pass';
+  elsif old.raw_app_meta_data ? 'aac_set_pass' and not coalesce(new.raw_app_meta_data ? 'aac_set_pass', false) then
+    new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';   -- Supabase переписывает app_metadata следом
+  end if;
+  return new;
+end $$;
+revoke execute on function public.signup_guard() from public, anon, authenticated;
+drop trigger if exists signup_guard on auth.users;
+create trigger signup_guard before update on auth.users for each row execute function public.signup_guard();
 -- смена почты тоже только на разрешённую
 create or replace function public.check_email_change() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
@@ -272,7 +317,7 @@ create or replace function public.sc_upload_route_ok() returns boolean
 language sql stable set search_path = public, pg_temp as $$
   select coalesce(auth.role(), '') not in ('authenticated', 'anon')
       or not (coalesce(current_setting('storage.operation', true), '') ~ '^storage\.(tus|s3)\.'
-              or coalesce(current_setting('request.path', true), '') ~ '(^|/)(upload/resumable|s3)(/|$)');
+              or coalesce(current_setting('request.path', true), '') ~ '^(/storage/v1)?/(upload/resumable|s3)(/|$)');   -- только начало пути, не папки в имени файла (круг 10)
 $$;
 -- plpgsql: me_ok и banned появляются ниже по файлу
 create or replace function public.avatar_upload_ok() returns boolean

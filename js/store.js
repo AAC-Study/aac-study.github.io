@@ -277,17 +277,19 @@
       return fetch(URL + '/auth/v1/user', { headers: { apikey: KEY, Authorization: 'Bearer ' + q.access_token } })
         .then(function (r) { if (!r.ok) throw new Error('bad'); return r.json(); })
         .then(function (u) {
-          if (q.type !== 'recovery') {
+          /* Защита (проверка 03.11): чужая ссылка «сменить пароль» не должна тихо входить в чужой аккаунт.
+             Сразу входим, только если «Забыл пароль?» (или регистрацию) для этой почты нажимали в этом браузере (за последние 3 часа). */
+          var asked = U.storage.get('rec_req', null);
+          var mine = asked && String(asked.email || '').toLowerCase() === String(u.email || '').toLowerCase() && Date.now() - (asked.at || 0) < 3 * 3600 * 1000;
+          // почту раньше занимала другая регистрация — база стёрла старый пароль: сразу «новый пароль» (круг 10)
+          var setPass = mine && q.type !== 'recovery' && u.app_metadata && u.app_metadata.aac_set_pass;
+          if (q.type !== 'recovery' && !setPass) {
             // почта подтверждена — входить человек будет сам; вход из ссылки отзываем
             Store.linkNote = 'auth_confirmed'; Store.loginEmail = u.email;
             return fetch(URL + '/auth/v1/logout?scope=local', { method: 'POST', headers: { apikey: KEY, Authorization: 'Bearer ' + q.access_token } }).catch(function () {});
           }
           var linkSess = { access_token: q.access_token, refresh_token: q.refresh_token,
             expires_at: Number(q.expires_at) || Math.floor(Date.now() / 1000) + (Number(q.expires_in) || 3600), user: { id: u.id, email: u.email } };
-          /* Защита (проверка 03.11): чужая ссылка «сменить пароль» не должна тихо входить в чужой аккаунт.
-             Сразу входим, только если «Забыл пароль?» для этой почты нажимали в этом браузере (за последние 3 часа). */
-          var asked = U.storage.get('rec_req', null);
-          var mine = asked && String(asked.email || '').toLowerCase() === String(u.email || '').toLowerCase() && Date.now() - (asked.at || 0) < 3 * 3600 * 1000;
           Store.linkNote = null;
           if (!mine) { Store.pendingLink = linkSess; Store.pendingReset = true; return; }
           U.storage.set('rec_req', null);
@@ -345,6 +347,7 @@
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
         // если в Supabase включено подтверждение почты: ссылка из письма вернёт человека сюда же
         var back = location.origin + location.pathname;
+        U.storage.set('rec_req', { email: email, at: Date.now() });   // ссылка «подтверди почту» может вести к «новому паролю» (круг 10)
         return http('POST', '/auth/v1/signup?redirect_to=' + encodeURIComponent(back), body, { auth: false })
           .then(function (r) {
             // почта уже занята: при включённом подтверждении Supabase не пишет ошибку, а отдаёт «пустого» пользователя без identities
@@ -393,6 +396,7 @@
         var email = String(p.email || '').trim().toLowerCase();
         if (!email) return err('err_fields');
         var body = { type: 'signup', email: email };
+        U.storage.set('rec_req', { email: email, at: Date.now() });
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
         return http('POST', '/auth/v1/resend?redirect_to=' + encodeURIComponent(location.origin + location.pathname), body, { auth: false })
           .then(function () {}, function (e) {
