@@ -42,7 +42,7 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await ctx.route(SB + '/**', async r => {
       const u = new URL(r.request().url()); const j = (s, o) => r.fulfill({ status: s, contentType: 'application/json', body: JSON.stringify(o) });
       if (u.pathname === '/rest/v1/rpc/award') { const bd = JSON.parse(r.request().postData()); awards.push(bd.p_key + (fail ? ':fail' : ':ok')); return fail ? r.abort('failed') : j(200, { added: 10, xp: 10 }); }
-      if (u.pathname === '/rest/v1/profiles') return j(200, [{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }]);
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(200, { id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(200, null);
       if (u.pathname.startsWith('/rest/v1/')) return j(200, []);
       return j(200, {});

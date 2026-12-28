@@ -35,6 +35,20 @@ async function db(path: string, init: RequestInit = {}) {
   if (!res.ok) throw new Error(`db ${res.status}: ${txt}`);
   return txt ? JSON.parse(txt) : null;
 }
+// База отдаёт не больше 1000 строк за раз (max_rows): длинные списки читаем по страницам. В path должен быть order.
+async function dbAll(path: string) {
+  const out = [];
+  for (let off = 0; ; off += 1000) {
+    const rows = await db(`${path}&limit=1000&offset=${off}`);
+    out.push(...rows);
+    if (rows.length < 1000) return out;
+  }
+}
+// Бюджет на человека (жетоны, см. push_budget в social.sql): true = можно
+async function budget(uid: string, kind: string, burst: number, gap: number): Promise<boolean> {
+  try { return (await db("rpc/push_budget", { method: "POST", body: JSON.stringify({ p_user: uid, p_kind: kind, p_burst: burst, p_gap: gap }) })) !== false; }
+  catch (e) { console.error("push_budget", String(e)); return true; }
+}
 
 let server: webpush.ApplicationServer | null = null;
 let publicKey = "";
@@ -138,10 +152,11 @@ async function deliver(subs: Sub[], kind: string, x: X): Promise<number> {
   let sent = 0;
   await Promise.all(subs.map(async (s) => {
     if (!okEndpoint(s.endpoint)) { console.error(`push skipped: not a browser push service → ${host(s.endpoint)}`); return; }
-    const msg = (TEXT[s.lang] || TEXT.he)[kind](x);
-    if (x.url) msg.url = x.url;
-    if (x.tag) msg.tag = x.tag;
+    // одна странная подписка (например lang "__proto__") не должна ломать пуши остальным (проверка 28.12)
     try {
+      const msg = (["he", "ru", "en"].includes(s.lang) ? TEXT[s.lang] : TEXT.he)[kind](x);
+      if (x.url) msg.url = x.url;
+      if (x.tag) msg.tag = x.tag;
       await as.subscribe({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } })
         .pushTextMessage(JSON.stringify(msg), { ttl: 24 * 3600, urgency: webpush.Urgency.High });
       sent++;
@@ -160,7 +175,7 @@ async function deliver(subs: Sub[], kind: string, x: X): Promise<number> {
         console.error(`push failed ${kind} → ${host(s.endpoint)}: ${String(e)}${detail}`);
       }
     }
-  }));
+  }).map((p) => p.catch((e) => console.error(`push failed ${kind}: ${String(e)}`))));
   return sent;
 }
 
@@ -168,9 +183,10 @@ async function deliver(subs: Sub[], kind: string, x: X): Promise<number> {
 // (пуши, отложенные защитой от спама, уходят в фоне).
 async function sendTo(userIds: string[], kind: string, x: X = {}, onlyEndpoint?: string) {
   if (!userIds.length) return 0;
-  let q = `push_subs?user_id=in.(${userIds.join(",")})&select=user_id,endpoint,p256dh,auth,lang,origin`;
+  // забаненным не шлём (проверка 28.12)
+  let q = `push_subs?user_id=in.(${userIds.join(",")})&select=user_id,endpoint,p256dh,auth,lang,origin,profiles!inner(banned)&profiles.banned=is.false&order=endpoint`;
   if (onlyEndpoint) q += `&endpoint=eq.${encodeURIComponent(onlyEndpoint)}`;
-  const [all] = await Promise.all([db(q) as Promise<Sub[]>, appServer()]);
+  const [all] = await Promise.all([dbAll(q) as Promise<Sub[]>, appServer()]);
   const subs: Sub[] = [];
   for (const s of all) {
     if (!s.origin || SITES.includes(s.origin)) { subs.push(s); continue; }
@@ -219,11 +235,11 @@ async function hwTick() {
   const items: { id: string; due: string | null; title: Record<string, string> }[] = await db("hw_items?select=id,due,title");
   const open = items.filter((i) => !i.due || new Date(i.due).getTime() > Date.now());
   if (!open.length) return { sent: 0, open: 0 };
-  const subs: { user_id: string }[] = await db("push_subs?select=user_id");
+  const subs: { user_id: string }[] = await dbAll("push_subs?select=user_id&order=endpoint");
   const withPush = [...new Set(subs.map((x) => x.user_id))];
   if (!withPush.length) return { sent: 0, open: open.length };
-  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await db(`profiles?banned=is.false&id=in.(${withPush.join(",")})&select=id,prefs`);
-  const done: { user_id: string; hw_id: string }[] = await db(`hw_done?user_id=in.(${withPush.join(",")})&select=user_id,hw_id`);
+  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAll(`profiles?banned=is.false&id=in.(${withPush.join(",")})&select=id,prefs&order=id`);
+  const done: { user_id: string; hw_id: string }[] = await dbAll(`hw_done?user_id=in.(${withPush.join(",")})&select=user_id,hw_id&order=user_id,hw_id`);
   let sent = 0;
   for (const p of people) {
     const c: HwCfg = (p.prefs && p.prefs.hwRemind) || {};
@@ -239,6 +255,19 @@ async function hwTick() {
     sent += await sendTo([p.id], "hw", { n: left.length, hwt: pickLangs(left[0].title, 80) });
   }
   return { sent, open: open.length };
+}
+
+// Файлы чата без живого сообщения (удалены, истекли, группа удалена) — убираем через Storage API (проверка 28.12)
+async function sweepChatFiles() {
+  const names: string[] = await db("rpc/sc_orphan_files", { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
+  if (!names?.length) return 0;
+  const res = await fetch(`${URL}/storage/v1/object/chat`, {
+    method: "DELETE",
+    headers: { apikey: SECRET, ...(SECRET.startsWith("eyJ") ? { Authorization: `Bearer ${SECRET}` } : {}), "Content-Type": "application/json" },
+    body: JSON.stringify({ prefixes: names }),
+  });
+  if (!res.ok) throw new Error(`storage ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  return names.length;
 }
 
 async function nameOf(uid: string) {
@@ -269,8 +298,9 @@ Deno.serve(async (req) => {
     if (!uid && body.action === "hw_tick") {
       const k = await db("app_secrets?key=eq.cron_key&select=value");
       if (!k.length || typeof body.key !== "string" || body.key.length < 32 || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
+      const swept = await sweepChatFiles().catch((e) => { console.error("sweep", String(e)); return 0; });
       const r = await hwTick();
-      console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, ${Date.now() - t0} мс`);
+      console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, убрано файлов ${swept}, ${Date.now() - t0} мс`);
       return json(r);
     }
     if (!uid) return json({ error: "not signed in" }, 401);
@@ -285,13 +315,14 @@ Deno.serve(async (req) => {
       if (!okEndpoint(s.endpoint) || !s.keys?.p256dh || !s.keys?.auth || String(s.keys.p256dh).length > 200 || String(s.keys.auth).length > 100) {
         return json({ error: "bad subscription" }, 400);
       }
-      await db("push_subs?on_conflict=endpoint", {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates" },
-        body: JSON.stringify({ endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
-          lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
-          origin: String(req.headers.get("origin") || "").slice(0, 200) || null }),
-      });
+      const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
+        lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
+        origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
+      // новый адрес — добавляем; существующий обновляем, только если он уже этого человека (иначе чужой адрес можно было «забрать», проверка 28.12)
+      await db("push_subs?on_conflict=endpoint", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify(row) });
+      const mine = await db(`push_subs?endpoint=eq.${encodeURIComponent(s.endpoint)}&user_id=eq.${uid}`, {
+        method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify(row) });
+      if (!mine?.length) return json({ error: "endpoint taken" }, 409);
       return json({ ok: true });
     }
     if (action === "remove") {
@@ -299,6 +330,7 @@ Deno.serve(async (req) => {
       return json({ ok: true });
     }
     if (action === "test" || action === "goal") {
+      if (!(await budget(uid, `push_${action}`, 1, 30))) return json({ error: "too often" }, 429);   // 1 раз в 30 с
       const delay = Math.max(0, Math.min(30, Number(body.delay) || 0));   // до 30 секунд: успеть закрыть сайт
       const job = (async () => {
         if (delay) await new Promise((r) => setTimeout(r, delay * 1000));
@@ -319,7 +351,7 @@ Deno.serve(async (req) => {
       const id = String(body.id || ""), subject = String(body.subject || "");
       if (!/^[a-z0-9-]{1,80}$/i.test(id) || !/^[a-z0-9-]{1,40}$/i.test(subject)) return json({ error: "bad lesson" }, 400);
       if (!(await claim([`l:${id}`])).size) return json({ sent: 0, again: true });
-      const people = await db(`profiles?banned=is.false&select=id,prefs`);
+      const people = await dbAll(`profiles?banned=is.false&select=id,prefs&order=id`);
       const ids = people.filter((p: { prefs?: { pushTopics?: Record<string, boolean> } }) => !(p.prefs?.pushTopics && p.prefs.pushTopics[subject] === false))
         .map((p: { id: string }) => p.id);
       const sent = await sendTo(ids, "lesson", { ls: pickLangs(body.title, 120), sjn: pickLangs(body.subjectName, 40), url: `#/lesson/${id}` });
@@ -332,7 +364,7 @@ Deno.serve(async (req) => {
       if (!(await claim([`i:${id}`])).size) return json({ sent: 0 });
       const info = rows[0].info || {};
       const who = rows[0].profiles?.name ? rows[0].profiles.name + ": " : "";
-      const admins = (await db("profiles?role=eq.admin&select=id")).map((x: { id: string }) => x.id);
+      const admins = (await db("profiles?role=eq.admin&banned=is.false&select=id")).map((x: { id: string }) => x.id);
       const pics = info.images?.length ? ` 📷${info.images.length}` : "";
       const sent = await sendTo(admins, "issue", { text: clip(who + String(info.text || "")) + pics });
       return json({ sent });
@@ -370,6 +402,8 @@ Deno.serve(async (req) => {
       const chat = chats[0];
       if (!got.size || !chat) return json({ sent: 0 });
       if (chat.kind === "support" && recent.length) return json({ sent: 0 });   // «Сообщить о проблеме» уже прислало админу свой пуш
+      // свой бюджет у отправителя: 6 пушей подряд, дальше 1 в 20 с (сообщения всё равно видны на сайте, проверка 28.12)
+      if (!(await budget(uid, "push_msg", 6, 20))) { console.log(`message ${m.id}: бюджет отправителя исчерпан, без пуша`); return json({ sent: 0 }); }
       const sent = await sendTo(members.map((x: { user_id: string }) => x.user_id), "message", {
         name, chat: chat.kind === "group" ? chat.title : null, support: chat.kind === "support",
         text: String(m.body || ""), mkind: m.kind, url: `#/chat/${m.chat_id}`, tag: `chat-${m.chat_id}`,

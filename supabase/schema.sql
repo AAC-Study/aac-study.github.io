@@ -11,7 +11,7 @@ insert into public.app_secrets(key, value) values ('invite_code', 'CHANGE-ME') o
 insert into public.app_secrets(key, value) values ('email_domains', 'gmail.com,mail.ru') on conflict (key) do nothing;
 insert into public.app_secrets(key, value) values ('ip_salt', md5(random()::text || clock_timestamp()::text)) on conflict (key) do nothing;
 create or replace function public.email_domain_ok(email text) returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce((select value from public.app_secrets where key = 'email_domains'), '') = ''
       or lower(split_part(coalesce(email, ''), '@', 2)) = any (string_to_array(replace(lower((select value from public.app_secrets where key = 'email_domains')), ' ', ''), ','));
 $$;
@@ -37,10 +37,23 @@ create policy "profiles: update own" on public.profiles for update to authentica
 revoke update on public.profiles from authenticated, anon;
 grant update (name, avatar_url, frame, prefs) on public.profiles to authenticated;
 
+-- Имя: должно быть что-то видимое (не только пробелы/невидимые символы/знаки) и не совпадать с именем админа (проверка 28.12)
+create or replace function public.name_key(p text) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select lower(regexp_replace(coalesce(p, ''), '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFE00-\uFE0F\uFEFF\uFFA0]+', '', 'g'));
+$$;
+create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
+     and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
+                    and public.name_key(a.name) = public.name_key(p_name));
+$$;
+revoke execute on function public.name_ok(text, uuid) from public, anon, authenticated;
+
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.handle_new_user() returns trigger
-language plpgsql security definer set search_path = public as $$
-declare code text; is_first boolean;
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare code text; is_first boolean; nm text;
 begin
   select value into code from public.app_secrets where key = 'invite_code';
   -- без учёта регистра и пробелов: телефон сам делает первую букву большой (проверка 10.12)
@@ -51,9 +64,10 @@ begin
     raise exception 'bad_email_domain';
   end if;
   select not exists(select 1 from public.profiles) into is_first;
+  nm := left(coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)), 64);
+  if not public.name_ok(nm, new.id) then nm := left(split_part(new.email, '@', 1), 64); end if;   -- регистрацию не ломаем
   insert into public.profiles(id, name, role)
-  values (new.id, left(coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)), 64),
-          case when is_first then 'admin' else 'student' end);
+  values (new.id, nm, case when is_first then 'admin' else 'student' end);
   return new;
 end $$;
 drop trigger if exists on_auth_user_created on auth.users;
@@ -61,7 +75,7 @@ create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
 -- смена почты тоже только на разрешённую
 create or replace function public.check_email_change() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if new.email is distinct from old.email and not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain';
@@ -85,22 +99,29 @@ drop policy if exists "progress: read own" on public.progress;
 create policy "progress: read own" on public.progress for select to authenticated using (user_id = auth.uid());
 
 create or replace function public.award(p_key text, p_kind text default null, p_level int default 0) returns json
-language plpgsql security definer set search_path = public as $$
-declare pts int; fam text; new_xp int;
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare pts int; fam text; new_xp int; lv int;
 begin
   if auth.uid() is null then raise exception 'no_session'; end if;
   if exists(select 1 from public.profiles where id = auth.uid() and banned) then raise exception 'banned'; end if;
   fam := split_part(p_key, ':', 1);
   if fam not in ('read', 'download', 'solve') then raise exception 'bad_key'; end if;
   if char_length(p_key) > 200 or not public.award_key_ok(p_key) then raise exception 'bad_key'; end if;
-  if p_level is null or p_level < 0 or p_level > 3 then raise exception 'bad_level'; end if;
+  -- уровень задачи берём из списка (setup.html), p_level из браузера не используем (проверка 28.12).
+  -- shortcut: «с подсказкой или без» всё ещё сообщает браузер; честно проверить это можно только на сервере.
+  select k.lvl into lv from public.award_keys k where k.key = p_key;
+  lv := least(greatest(coalesce(lv, 0), 0), 3);
   pts := case
     when fam = 'read' then 10
     when fam = 'download' then 5
-    when fam = 'solve' and coalesce(p_kind, 'solve') = 'solve' then 20 + 5 * p_level
-    when fam = 'solve' and p_kind = 'solve_hint' then 10 + 5 * p_level
+    when fam = 'solve' and coalesce(p_kind, 'solve') = 'solve' then 20 + 5 * lv
+    when fam = 'solve' and p_kind = 'solve_hint' then 10 + 5 * lv
     else 0 end;
   if pts = 0 then raise exception 'bad_kind'; end if;
+  if exists(select 1 from public.progress where user_id = auth.uid() and key = p_key) then
+    return json_build_object('added', 0, 'xp', (select xp from public.profiles where id = auth.uid()));
+  end if;
+  perform public.sc_rate_take('award', 30, 2);   -- 30 подряд, дальше 1 в 2 с (sc_rate_take — в social.sql)
   insert into public.progress(user_id, key, points) values (auth.uid(), p_key, pts) on conflict do nothing;
   if not found then
     select xp into new_xp from public.profiles where id = auth.uid();
@@ -138,7 +159,7 @@ on conflict (id) do nothing;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
 -- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час
 create or replace function public.avatar_upload_ok() returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select (select count(*) from storage.objects o where o.bucket_id = 'avatars'
             and (storage.foldername(o.name))[1] = auth.uid()::text) < 5
      and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
@@ -155,6 +176,15 @@ create policy "avatars: update own" on storage.objects for update to authenticat
 drop policy if exists "avatars: delete own" on storage.objects;
 create policy "avatars: delete own" on storage.objects for delete to authenticated
   using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+-- без SELECT Storage не даёт удалить файл: старые аватарки копились, после 5 смен фото не менялось (проверка 28.12)
+drop policy if exists "avatars: read own" on storage.objects;
+create policy "avatars: read own" on storage.objects for select to authenticated
+  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+-- типы файлов — и для бакета, созданного раньше (если Storage не даёт менять бакет из SQL — выставить в Dashboard)
+do $b$ begin
+  update storage.buckets set allowed_mime_types = array['image/jpeg','image/png','image/webp'] where id = 'avatars';
+exception when others then raise notice 'avatars bucket: %', sqlerrm;
+end $b$;
 
 -- Пуш-уведомления: подписки устройств. Одно устройство (браузер) = одна строка.
 -- Отправляет их функция supabase/functions/push (ключи VAPID она создаёт сама и хранит в app_secrets).
@@ -182,23 +212,23 @@ create policy "push: own delete" on public.push_subs for delete to authenticated
 alter table public.profiles add column if not exists banned boolean not null default false;
 
 create or replace function public.me_ok() returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.profiles where id = auth.uid() and not banned);
 $$;
 create or replace function public.is_admin() returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin' and not banned);
 $$;
 
 create or replace function public.admin_invite_get() returns text
-language plpgsql stable security definer set search_path = public as $$
+language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
   if not public.is_admin() then raise exception 'not_admin'; end if;
   return (select value from public.app_secrets where key = 'invite_code');
 end $$;
 
 create or replace function public.admin_invite_set(p_code text) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare c text := trim(coalesce(p_code, ''));
 begin
   if not public.is_admin() then raise exception 'not_admin'; end if;
@@ -209,7 +239,7 @@ end $$;
 -- Бан: человек больше не может войти (Supabase Auth: banned_until), его вход на всех устройствах сбрасывается,
 -- а база отказывает ему во всём (me_ok). Разбан возвращает всё как было. Себя и других админов забанить нельзя.
 create or replace function public.admin_ban(p_user uuid, p_on boolean) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare on_ boolean := coalesce(p_on, true);
 begin
   if not public.is_admin() then raise exception 'not_admin'; end if;
@@ -228,6 +258,40 @@ end $$;
 -- забаненный не пишет о проблемах и не получает очки
 drop policy if exists "issues: anyone signed in can report" on public.issues;
 create policy "issues: anyone signed in can report" on public.issues for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+-- и не меняет профиль, не подписывает устройства на пуши (токен живёт ещё до часа после бана, проверка 28.12)
+drop policy if exists "profiles: update own" on public.profiles;
+create policy "profiles: update own" on public.profiles for update to authenticated
+  using (id = auth.uid()) with check (id = auth.uid() and public.me_ok());
+drop policy if exists "push: own insert" on public.push_subs;
+create policy "push: own insert" on public.push_subs for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+drop policy if exists "push: own update" on public.push_subs;
+create policy "push: own update" on public.push_subs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
+
+-- ---------- что из профиля видят другие (проверка 28.12) ----------
+-- Другим видны только эти столбцы; last_seen (в сети ли) — только через sc_presence, где учтена блокировка.
+-- Из prefs другим нужны только титул и стили ника/сообщений: их копию база держит в pub_prefs.
+create or replace function public.profile_pub_prefs(p jsonb) returns jsonb
+language sql immutable set search_path = public, pg_temp as $$
+  select jsonb_strip_nulls(jsonb_build_object('title', p->'title', 'nickStyle', p->'nickStyle', 'bubbleStyle', p->'bubbleStyle'));
+$$;
+alter table public.profiles add column if not exists pub_prefs jsonb generated always as (public.profile_pub_prefs(prefs)) stored;
+revoke select, insert, delete on public.profiles from anon, authenticated;
+grant select (id, name, avatar_url, frame, xp, role, created_at, pub_prefs) on public.profiles to authenticated;
+-- свой профиль целиком
+create or replace function public.me_profile() returns json
+language sql stable security definer set search_path = public, pg_temp as $$
+  select row_to_json(p) from public.profiles p where p.id = auth.uid();
+$$;
+-- список людей для админки (с баном)
+create or replace function public.admin_people() returns json
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  return (select coalesce(json_agg(x order by x.created_at), '[]'::json) from (
+    select id, name, role, banned, xp, avatar_url, frame, created_at from public.profiles) x);
+end $$;
+revoke execute on function public.me_profile(), public.admin_people() from public, anon;
+grant execute on function public.me_profile(), public.admin_people() to authenticated;
 
 revoke execute on function public.me_ok(), public.is_admin(), public.admin_invite_get(), public.admin_invite_set(text), public.admin_ban(uuid, boolean) from public, anon;
 grant execute on function public.me_ok(), public.is_admin(), public.admin_invite_get(), public.admin_invite_set(text), public.admin_ban(uuid, boolean) to authenticated;
@@ -253,7 +317,7 @@ create policy "drafts: own delete" on public.drafts for delete to authenticated 
 revoke all on public.drafts from anon;
 
 create or replace function public.drafts_limit() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if exists(select 1 from public.drafts where user_id = new.user_id and key = new.key) then return new; end if;   -- это обновление
   if (select count(*) from public.drafts where user_id = new.user_id) >= 500 then raise exception 'too_many_drafts'; end if;
@@ -263,7 +327,7 @@ drop trigger if exists drafts_limit on public.drafts;
 create trigger drafts_limit before insert on public.drafts for each row execute function public.drafts_limit();
 -- Всего на человека не больше ~15 МБ черновиков (проверка безопасности 03.11: иначе один аккаунт мог забить всю бесплатную базу).
 create or replace function public.drafts_total() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if (select coalesce(sum(octet_length(d.data::text)), 0) from public.drafts d where d.user_id = new.user_id and d.key <> new.key)
      + octet_length(new.data::text) > 15000000 then raise exception 'too_many_drafts'; end if;
@@ -279,8 +343,11 @@ alter table public.push_subs drop constraint if exists push_subs_endpoint_ok;
 alter table public.push_subs add constraint push_subs_endpoint_ok check (
   endpoint ~* '^https://([a-z0-9-]+\.)*(fcm\.googleapis\.com|android\.googleapis\.com|updates\.push\.services\.mozilla\.com|notify\.windows\.com|push\.apple\.com)/'
   and char_length(endpoint) <= 1000 and char_length(p256dh) <= 200 and char_length(auth) <= 100) not valid;
+-- язык только из списка (иначе пуши ломались у всех после такой подписки), ua не длиннее 300 (проверка 28.12)
+alter table public.push_subs drop constraint if exists push_subs_lang_ok;
+alter table public.push_subs add constraint push_subs_lang_ok check (lang in ('he', 'ru', 'en') and (ua is null or char_length(ua) <= 300)) not valid;
 create or replace function public.push_subs_limit() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if (select count(*) from public.push_subs where user_id = new.user_id and endpoint <> new.endpoint) >= 10 then
     delete from public.push_subs where endpoint = (select endpoint from public.push_subs where user_id = new.user_id order by created_at limit 1);
@@ -299,9 +366,16 @@ delete from public.push_subs where origin is null and created_at < '2026-11-02 1
 alter table public.issues drop constraint if exists issues_info_size;
 alter table public.issues add constraint issues_info_size check (octet_length(info::text) <= 4500000) not valid;
 create or replace function public.issues_limit() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare manual boolean := coalesce(new.info->>'type', '') = 'user';
 begin
+  -- время, «решено» и src ставит база, не браузер; «гость» — только через report_issue_guest (проверка 28.12)
+  new.created_at := now();
+  if not public.is_admin() then new.resolved := false; end if;
+  if new.user_id is not null then
+    new.src := null;
+    if coalesce(new.info->>'type', '') = 'guest' then raise exception 'bad_report'; end if;
+  end if;
   -- ручные сообщения и автоматические (ошибки, непонятый ответ) считаем отдельно, чтобы авто не съели лимит человека (10.12)
   if (select count(*) from public.issues where user_id = new.user_id and created_at > now() - interval '1 hour'
         and (coalesce(info->>'type', '') = 'user') = manual) >= 10 then raise exception 'too_many_reports'; end if;
@@ -320,13 +394,16 @@ create trigger issues_limit before insert on public.issues for each row execute 
 -- IP не хранится: только его хеш с секретной солью, чтобы считать лимит.
 alter table public.issues add column if not exists src text;
 create or replace function public.report_issue_guest(p jsonb) returns bigint
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare new_id bigint; hdr jsonb; ip text; tag text;
 begin
   if p is null or jsonb_typeof(p) <> 'object' then raise exception 'bad_report'; end if;
   if octet_length(p::text) > 1600000 then raise exception 'report_too_big'; end if;
+  if auth.uid() is not null then raise exception 'bad_report'; end if;   -- вошедшие пишут через issues (там свои лимиты и бан)
   begin hdr := nullif(current_setting('request.headers', true), '')::jsonb; exception when others then hdr := null; end;
-  ip := coalesce(hdr->>'cf-connecting-ip', split_part(coalesce(hdr->>'x-forwarded-for', ''), ',', 1), '');
+  -- первый адрес в X-Forwarded-For пишет сам браузер; последний добавил ближайший к нам прокси (проверка 28.12)
+  -- shortcut: общий лимит 30 в час на всех гостей один человек может выбрать сам (принято 28.12)
+  ip := coalesce(nullif(btrim(hdr->>'cf-connecting-ip'), ''), btrim(substring(coalesce(hdr->>'x-forwarded-for', '') from '[^,]*$')), '');
   tag := case when btrim(ip) = '' then null
     else md5(btrim(ip) || coalesce((select value from public.app_secrets where key = 'ip_salt'), 'aac')) end;
   if tag is not null and (select count(*) from public.issues i where i.src = tag and i.created_at > now() - interval '1 hour') >= 5
@@ -362,14 +439,14 @@ revoke execute on function public.report_issue_guest(jsonb) from public;
 grant execute on function public.report_issue_guest(jsonb) to anon, authenticated;
 
 -- 3) Очки только за то, что есть на сайте: список ключей (уроки, задачи) заполняет страница setup.html.
---    Пока список пуст (старая настройка), проверка не включается — чтобы ничего не сломать.
+--    Пустой список = очков нет (раньше пустой список пропускал всё, проверка 28.12). lvl — уровень задачи (0 = обычная).
 create table if not exists public.award_keys (key text primary key);
+alter table public.award_keys add column if not exists lvl int not null default 0;
 alter table public.award_keys enable row level security;   -- без политик: снаружи не видно
 revoke all on public.award_keys from anon, authenticated;
 create or replace function public.award_key_ok(p_key text) returns boolean
-language sql stable security definer set search_path = public as $$
-  select not exists(select 1 from public.award_keys limit 1)
-      or exists(select 1 from public.award_keys where key = p_key)
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists(select 1 from public.award_keys where key = p_key)
       or (p_key like 'download:%' and exists(select 1 from public.award_keys where key = 'read:' || split_part(p_key, ':', 2))
           and split_part(p_key, ':', 3) in ('he', 'ru', 'offline'));
 $$;
@@ -388,7 +465,7 @@ revoke insert, update, delete on public.pass_changes from anon, authenticated;
 grant select on public.pass_changes to authenticated;
 
 create or replace function public.pass_cooldown() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare last timestamptz;
 begin
   -- первый пароль (регистрация) не считается; считается только замена старого

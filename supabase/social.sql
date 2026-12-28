@@ -16,7 +16,7 @@
 
 -- ---------- уровни (та же формула, что в js/store.js) ----------
 create or replace function public.sc_level(p_xp int) returns int
-language plpgsql immutable set search_path = public as $$
+language plpgsql immutable set search_path = public, pg_temp as $$
 declare lvl int := 0; need int := 50; lft int := coalesce(p_xp, 0);
 begin
   while lvl < 90 and lft >= need loop
@@ -32,6 +32,9 @@ create table if not exists public.sc_style_levels (
   lvl int not null,
   primary key (kind, id)
 );
+-- рамки и титулы тоже открываются по уровню (проверка 28.12)
+alter table public.sc_style_levels drop constraint if exists sc_style_levels_kind_check;
+alter table public.sc_style_levels add constraint sc_style_levels_kind_check check (kind in ('nick', 'bubble', 'bg', 'frame', 'title'));
 alter table public.sc_style_levels enable row level security;
 drop policy if exists "styles: read" on public.sc_style_levels;
 create policy "styles: read" on public.sc_style_levels for select to authenticated using (true);
@@ -49,27 +52,52 @@ insert into public.sc_style_levels(kind, id, lvl) values
   ('bg','mint',8),('bg','night',10),('bg','paper',13),('bg','stripes',16),('bg','prism',20),
   ('bg','aurora',10),('bg','stars',15),('bg','bubbles',20),('bg','flow',25),('bg','rain',30),
   ('bg','snow',40),('bg','nebula',50),('bg','pulse',60),('bg','tide',75),('bg','petals',90),
-  ('bg','pumpkin',3),('bg','xmas',5),('bg','bats',12),('bg','garland',14),('bg','ghosts',22),('bg','blizzard',26)
+  ('bg','pumpkin',3),('bg','xmas',5),('bg','bats',12),('bg','garland',14),('bg','ghosts',22),('bg','blizzard',26),
+  -- держать в синхронизации с js/frames.js (unlockLevel) и js/titles.js (lvl)
+  ('frame','none',0),('frame','classic',0),('frame','mint',2),('frame','sunset',5),('frame','pearls',8),('frame','ocean',12),
+  ('frame','laurel',16),('frame','amethyst',20),('frame','sakura',25),('frame','starry',30),('frame','golden',40),('frame','aurora',10),
+  ('frame','pulse',15),('frame','orbit',22),('frame','shimmer',28),('frame','neon',35),('frame','rainbow',45),('frame','flame',55),
+  ('frame','galaxy',65),('frame','ripple',75),('frame','celestial',90),('frame','pumpkins',3),('frame','spiderweb',7),('frame','haunted',12),
+  ('frame','jackolantern',18),('frame','candycane',4),('frame','holly',9),('frame','garland',14),('frame','snowfall',20),
+  ('title','newbie',0),('title','curious',2),('title','solver',5),('title','nightcoder',8),('title','formula',12),('title','loops',16),
+  ('title','sqlguru',20),('title','architect',25),('title','mentor',30),('title','binary',40),('title','legend',60),('title','immortal',90)
 on conflict (kind, id) do update set lvl = excluded.lvl;
 
--- закрытый стиль нельзя выбрать даже через консоль: проверка при изменении prefs
+-- закрытый стиль, титул или рамку нельзя выбрать даже через консоль; имя и аватарка — тоже с проверкой (28.12).
+-- Проверяем только новое значение: то, что уже сохранено, не трогаем.
 create or replace function public.sc_check_prefs() returns trigger
-language plpgsql security definer set search_path = public as $$
-declare r record; v text; need int; lvl int;
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare r record; v text; need int; lvl int := public.sc_level(new.xp); api text;
 begin
-  if new.prefs is not distinct from old.prefs then return new; end if;
-  lvl := public.sc_level(new.xp);
-  for r in select * from (values ('nickStyle', 'nick'), ('bubbleStyle', 'bubble'), ('chatBg', 'bg')) as x(k, kind) loop
-    v := new.prefs ->> r.k;
-    if v is not null and v is distinct from (old.prefs ->> r.k) then
-      select s.lvl into need from public.sc_style_levels s where s.kind = r.kind and s.id = v;
-      if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
+  if new.prefs is distinct from old.prefs then
+    for r in select * from (values ('nickStyle', 'nick'), ('bubbleStyle', 'bubble'), ('chatBg', 'bg'), ('title', 'title')) as x(k, kind) loop
+      v := new.prefs ->> r.k;
+      if v is not null and v is distinct from (old.prefs ->> r.k) then
+        select s.lvl into need from public.sc_style_levels s where s.kind = r.kind and s.id = v;
+        if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
+      end if;
+    end loop;
+  end if;
+  if new.frame is distinct from old.frame then
+    select s.lvl into need from public.sc_style_levels s where s.kind = 'frame' and s.id = new.frame;
+    if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
+  end if;
+  if new.name is distinct from old.name and not public.name_ok(new.name, new.id) then raise exception 'sc_err_bad_name'; end if;
+  -- аватарка — только свой файл в нашем бакете avatars (иначе чужая ссылка-счётчик или 50 МБ data:)
+  if new.avatar_url is distinct from old.avatar_url and new.avatar_url is not null then
+    api := (select value from public.app_secrets where key = 'api_url');   -- адрес проекта, его пишет setup.html
+    if char_length(new.avatar_url) > 400
+       or new.avatar_url !~ ('^https?://[^/?#]+/storage/v1/object/public/avatars/' || new.id::text || '/[A-Za-z0-9._-]{1,100}$')
+       or (coalesce(api, '') <> '' and left(new.avatar_url, char_length(api) + 1) <> api || '/')
+       or not exists(select 1 from storage.objects o where o.bucket_id = 'avatars'
+                     and o.name = new.id::text || '/' || substring(new.avatar_url from '[^/]+$')) then
+      raise exception 'sc_err_generic';
     end if;
-  end loop;
+  end if;
   return new;
 end $$;
 drop trigger if exists sc_profiles_prefs on public.profiles;
-create trigger sc_profiles_prefs before update of prefs on public.profiles
+create trigger sc_profiles_prefs before update of prefs, frame, name, avatar_url on public.profiles
   for each row execute function public.sc_check_prefs();
 
 -- =====================================================================
@@ -105,6 +133,9 @@ create table if not exists public.user_marks (
   primary key (owner_id, target_id),
   check (owner_id <> target_id)
 );
+
+-- когда удалил из друзей: «вернуть» можно только сразу (10 минут), дальше — обычная заявка (проверка 28.12)
+alter table public.user_marks add column if not exists removed_at timestamptz;
 
 create table if not exists public.sc_notifications (
   id bigint generated always as identity primary key,
@@ -147,21 +178,21 @@ revoke insert, update, delete on public.sc_style_levels from authenticated;
 
 -- ---------- внутренние проверки ----------
 create or replace function public.sc_are_friends(x uuid, y uuid) returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.friendships where user_a = least(x, y) and user_b = greatest(x, y));
 $$;
 create or replace function public.sc_blocked_either(x uuid, y uuid) returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.user_marks where blocked
     and ((owner_id = x and target_id = y) or (owner_id = y and target_id = x)));
 $$;
 create or replace function public.sc_mark(p_owner uuid, p_target uuid, p_field text, p_on boolean) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   insert into public.user_marks(owner_id, target_id) values (p_owner, p_target) on conflict do nothing;
   if p_field = 'pinned' then update public.user_marks set pinned = p_on, updated_at = now() where owner_id = p_owner and target_id = p_target;
   elsif p_field = 'blocked' then update public.user_marks set blocked = p_on, updated_at = now() where owner_id = p_owner and target_id = p_target;
-  elsif p_field = 'removed' then update public.user_marks set removed = p_on, updated_at = now() where owner_id = p_owner and target_id = p_target;
+  elsif p_field = 'removed' then update public.user_marks set removed = p_on, removed_at = case when p_on then now() end, updated_at = now() where owner_id = p_owner and target_id = p_target;
   end if;
 end $$;
 revoke execute on function public.sc_are_friends(uuid, uuid) from public, anon, authenticated;
@@ -169,7 +200,7 @@ revoke execute on function public.sc_blocked_either(uuid, uuid) from public, ano
 revoke execute on function public.sc_mark(uuid, uuid, text, boolean) from public, anon, authenticated;
 
 create or replace function public.sc_uid() returns uuid
-language plpgsql stable set search_path = public as $$
+language plpgsql stable set search_path = public, pg_temp as $$
 begin
   if auth.uid() is null then raise exception 'sc_err_auth'; end if;
   if exists(select 1 from public.profiles where id = auth.uid() and banned) then raise exception 'sc_err_banned'; end if;
@@ -178,7 +209,7 @@ end $$;
 
 -- ---------- заявки и дружба ----------
 create or replace function public.sc_friend_accept(p_from uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   delete from public.friend_requests where from_id = p_from and to_id = me;
@@ -193,7 +224,7 @@ begin
 end $$;
 
 create or replace function public.sc_friend_request(p_to uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_to = me then raise exception 'sc_err_self'; end if;
@@ -213,7 +244,7 @@ begin
 end $$;
 
 create or replace function public.sc_friend_cancel(p_to uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   delete from public.friend_requests where from_id = me and to_id = p_to;
@@ -222,7 +253,7 @@ begin
 end $$;
 
 create or replace function public.sc_friend_decline(p_from uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   delete from public.friend_requests where from_id = p_from and to_id = me;
@@ -231,7 +262,7 @@ begin
 end $$;
 
 create or replace function public.sc_friend_remove(p_other uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   delete from public.friendships where user_a = least(me, p_other) and user_b = greatest(me, p_other);
@@ -240,11 +271,15 @@ begin
 end $$;
 
 create or replace function public.sc_friend_restore(p_other uuid) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if not exists(select 1 from public.user_marks where owner_id = me and target_id = p_other and removed) then
     raise exception 'sc_err_generic';
+  end if;
+  -- позже 10 минут без согласия второго нельзя: сайт тогда сам шлёт заявку
+  if not exists(select 1 from public.user_marks where owner_id = me and target_id = p_other and removed_at > now() - interval '10 minutes') then
+    raise exception 'sc_err_restore_late';
   end if;
   if public.sc_blocked_either(me, p_other) then raise exception 'sc_err_blocked'; end if;
   insert into public.friendships(user_a, user_b) values (least(me, p_other), greatest(me, p_other)) on conflict do nothing;
@@ -253,7 +288,7 @@ begin
 end $$;
 
 create or replace function public.sc_block(p_other uuid, p_on boolean) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_other = me then raise exception 'sc_err_self'; end if;
@@ -266,7 +301,7 @@ begin
 end $$;
 
 create or replace function public.sc_pin_user(p_other uuid, p_on boolean) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_other = me then raise exception 'sc_err_self'; end if;
@@ -276,12 +311,12 @@ end $$;
 
 -- публичная статистика профиля: только числа, ничего личного
 create or replace function public.sc_public_stats(p_user uuid) returns json
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select json_build_object(
     'read', (select count(*) from public.progress where user_id = p_user and key like 'read:%'),
     'solved', (select count(*) from public.progress where user_id = p_user and key like 'solve:%'),
     'friends', (select count(*) from public.friendships where p_user in (user_a, user_b)))
-  where auth.uid() is not null;
+  where auth.uid() is not null and not public.sc_blocked_either(auth.uid(), p_user);
 $$;
 
 -- =====================================================================
@@ -372,6 +407,8 @@ create table if not exists public.messages (
 create index if not exists messages_chat_id on public.messages(chat_id, id);
 create index if not exists messages_chat_upd on public.messages(chat_id, updated_at);
 create index if not exists messages_expires on public.messages(expires_at) where expires_at is not null;
+create index if not exists messages_sender_at on public.messages(sender_id, created_at);   -- суточный лимит
+create index if not exists messages_media on public.messages(media_path) where media_path is not null;   -- уборка файлов
 
 create table if not exists public.reactions (
   message_id bigint not null references public.messages(id) on delete cascade,
@@ -389,7 +426,7 @@ alter table public.reactions enable row level security;
 
 -- ---------- помощники для политик (security definer, без рекурсии RLS) ----------
 create or replace function public.sc_is_member(p_chat uuid) returns boolean
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
      and not exists(select 1 from public.profiles where id = auth.uid() and banned);
 $$;
@@ -397,7 +434,7 @@ create or replace function public.sc_try_uuid(p text) returns uuid
 language plpgsql immutable as $$
 begin return p::uuid; exception when others then return null; end $$;
 create or replace function public.sc_msg_chat(p_msg bigint) returns uuid
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   -- только для своих чатов: чужой не узнает, в каком чате сообщение (проверка безопасности 03.11)
   select m.chat_id from public.messages m where m.id = p_msg and (m.expires_at is null or m.expires_at > now())
     and exists(select 1 from public.chat_members k where k.chat_id = m.chat_id and k.user_id = auth.uid());
@@ -413,9 +450,13 @@ language sql immutable as $$
   select coalesce(p_text ~* '(https?://|www\.)\S+|\m[a-z0-9-]+\.(com|net|org|io|ru|il|co|me|app|dev|info|ly|gg|tv|xyz|link)\M', false);
 $$;
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
+-- volatile + блокировка на человека: одновременные загрузки идут по очереди и видят друг друга в подсчёте (проверка 28.12)
 create or replace function public.sc_can_upload(p_chat uuid) returns boolean
-language sql stable security definer set search_path = public as $$
-  select exists(
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+begin
+  if auth.uid() is null then return false; end if;
+  perform pg_advisory_xact_lock(hashtext('sc_upload:' || auth.uid()::text));
+  return exists(
     select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
     where m.chat_id = p_chat and m.user_id = auth.uid()
       and (c.kind in ('direct', 'support') or m.role in ('owner', 'admin') or (
@@ -425,10 +466,10 @@ language sql stable security definer set search_path = public as $$
          and (storage.foldername(o.name))[2] = auth.uid()::text and o.created_at > now() - interval '1 hour') < 60
   and (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]+$' then (o.metadata->>'size')::bigint else 0 end), 0)
          from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = auth.uid()::text) < 300000000;
-$$;
+end $$;
 -- права в группе: 'info' | 'settings' | 'delete' | 'ban' | 'add' | 'pin' | 'promote'
 create or replace function public.sc_can(p_chat uuid, p_user uuid, p_what text) returns boolean
-language plpgsql stable security definer set search_path = public as $$
+language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members;
 begin
   select * into c from public.chats where id = p_chat;
@@ -491,7 +532,7 @@ create table if not exists public.sc_rate (
 alter table public.sc_rate enable row level security;
 revoke all on public.sc_rate from anon, authenticated;
 create or replace function public.sc_rate_take(p_kind text, p_burst real, p_gap real) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := auth.uid(); t real; a timestamptz; n timestamptz := clock_timestamp();
 begin
   if me is null then return; end if;
@@ -506,8 +547,8 @@ end $$;
 revoke execute on function public.sc_rate_take(text, real, real) from public, anon, authenticated;
 
 create or replace function public.sc_msg_before_insert() returns trigger
-language plpgsql security definer set search_path = public as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int;
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; bytes bigint; md jsonb;
 begin
   select * into c from public.chats where id = new.chat_id;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
@@ -522,12 +563,23 @@ begin
     new.sender_id := me;
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
     if m.user_id is null then raise exception 'sc_err_not_member'; end if;
+    -- за сутки от одного человека не больше 1500 сообщений и ~3 МБ текста: иначе один аккаунт забьёт базу (проверка 28.12)
+    select count(*), coalesce(sum(octet_length(x.body)), 0) into cnt, bytes from public.messages x
+      where x.sender_id = me and x.created_at > now() - interval '1 day';
+    if cnt >= 1500 or bytes + coalesce(octet_length(new.body), 0) > 3000000 then raise exception 'sc_err_day_limit'; end if;
     -- форма сообщения
     if new.kind in ('text', 'photo', 'file', 'sticker') and new.body is not null and btrim(new.body) = '' then new.body := null; end if;
     if new.kind = 'text' and new.body is null then raise exception 'sc_err_empty'; end if;
     if new.kind = 'sticker' and (new.body is null or char_length(new.body) > 16) then raise exception 'sc_err_empty'; end if;
+    -- стикер — только эмодзи: без букв, цифр и частей ссылок
+    if new.kind = 'sticker' and new.body ~ '[[:alnum:].:/\u00C0-\u024F\u0370-\u052F\u0590-\u06FF\uFF01-\uFF5E]' then raise exception 'sc_err_generic'; end if;
     if new.kind in ('photo', 'file') then
       if new.media_path is null or new.media_path not like (new.chat_id::text || '/' || me::text || '/%') then raise exception 'sc_err_generic'; end if;
+      -- файл должен лежать в бакете; размер берём у Storage, а не у браузера (проверка 28.12)
+      select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
+      if not found then raise exception 'sc_err_generic'; end if;
+      if md->>'size' ~ '^[0-9]+$' then new.file_size := least((md->>'size')::bigint, 2147483647)::int; end if;
+      if new.file_size is not null and (new.file_size < 0 or new.file_size > 10485760) then raise exception 'sc_err_generic'; end if;
       if new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
     else
       new.media_path := null; new.file_name := null; new.file_size := null;
@@ -576,8 +628,8 @@ create trigger sc_messages_bi before insert on public.messages
 
 -- правка своего сообщения: те же запрещённые слова; служебные правки (удаление, реакции) — только из sc_*
 create or replace function public.sc_msg_before_update() returns trigger
-language plpgsql security definer set search_path = public as $$
-declare c public.chats;
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare c public.chats; m public.chat_members;
 begin
   if coalesce(current_setting('sc.internal', true), '') = '1' then return new; end if;
   -- аккаунт удаляют (on delete set null): сообщение остаётся без автора, ничего не проверяем
@@ -589,6 +641,18 @@ begin
   if old.kind = 'text' and new.body is null then raise exception 'sc_err_empty'; end if;
   if old.kind <> 'text' and new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
   select * into c from public.chats where id = old.chat_id;
+  -- править можно, только если сейчас мог бы и написать: не выгнан, не ограничен, всё ещё друзья (проверка 28.12)
+  select * into m from public.chat_members where chat_id = old.chat_id and user_id = old.sender_id;
+  if m.user_id is null or not public.me_ok() then raise exception 'sc_err_not_member'; end if;
+  if c.kind = 'direct' and not exists(select 1 from public.chat_members k where k.chat_id = c.id and k.user_id <> old.sender_id
+                                      and public.sc_are_friends(old.sender_id, k.user_id)) then raise exception 'sc_err_not_friends'; end if;
+  if c.kind = 'group' and m.role = 'member' then
+    if c.only_admins then raise exception 'sc_err_only_admins'; end if;
+    if m.restricted_until is not null and m.restricted_until > now() then raise exception 'sc_err_restricted'; end if;
+    if old.kind = 'text' and not c.p_text then raise exception 'sc_err_no_text'; end if;
+    if old.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
+    if old.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
+  end if;
   -- заблокированный не может переписать старые сообщения в личке (проверка 10.12)
   if c.kind = 'direct' and exists(select 1 from public.chat_members k where k.chat_id = c.id and k.user_id <> old.sender_id
                                    and public.sc_blocked_either(old.sender_id, k.user_id)) then raise exception 'sc_err_blocked'; end if;
@@ -610,7 +674,7 @@ create trigger sc_messages_bu before update on public.messages
 
 -- служебная строка в чат
 create or replace function public.sc_system(p_chat uuid, p_actor uuid, p_event text, p_target uuid) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   perform set_config('sc.internal', '1', true);
   insert into public.messages(chat_id, sender_id, kind, body)
@@ -621,7 +685,7 @@ revoke execute on function public.sc_system(uuid, uuid, text, uuid) from public,
 
 -- ---------- список чатов с последним сообщением и счётчиком непрочитанных ----------
 create or replace function public.sc_my_chats() returns json
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce(json_agg(x order by x.last_msg_at desc), '[]'::json) from (
     select c.id, c.kind, c.title, c.bg, c.pinned_msg_id, c.last_msg_at, me.role, me.muted, c.owner_id,
       (select count(*) from public.chat_members k where k.chat_id = c.id) as member_count,
@@ -634,28 +698,29 @@ language sql stable security definer set search_path = public as $$
           and mm.sender_id is distinct from me.user_id and not mm.deleted and mm.kind <> 'system'
           and (mm.expires_at is null or mm.expires_at > now())) as unread
     from public.chats c join public.chat_members me on me.chat_id = c.id and me.user_id = auth.uid()
+    where public.me_ok()   -- забаненный со старым токеном не читает чаты (проверка 28.12)
   ) x;
 $$;
 
 create or replace function public.sc_mute(p_chat uuid, p_on boolean) returns void
-language sql security definer set search_path = public as $$
+language sql security definer set search_path = public, pg_temp as $$
   update public.chat_members set muted = coalesce(p_on, true) where chat_id = p_chat and user_id = auth.uid();
 $$;
 
 create or replace function public.sc_here(p_chat uuid, p_on boolean) returns void
-language sql security definer set search_path = public as $$
+language sql security definer set search_path = public, pg_temp as $$
   update public.chat_members set here_at = case when coalesce(p_on, true) then now() else null end
   where chat_id = p_chat and user_id = auth.uid();
 $$;
 
 create or replace function public.sc_mark_read(p_chat uuid) returns void
-language sql security definer set search_path = public as $$
+language sql security definer set search_path = public, pg_temp as $$
   update public.chat_members set last_read_at = now() where chat_id = p_chat and user_id = auth.uid();
 $$;
 
 -- личный чат: только между взаимными друзьями
 create or replace function public.sc_open_direct(p_other uuid) returns uuid
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); k text; cid uuid;
 begin
   if p_other = me then raise exception 'sc_err_self'; end if;
@@ -672,7 +737,7 @@ end $$;
 
 -- переписка с поддержкой: пользователь + все админы сайта (дружба не нужна). Возвращает id чата.
 create or replace function public.sc_support_open() returns uuid
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); k text := 'support:' || me::text; cid uuid;
 begin
   select id into cid from public.chats where direct_key = k;
@@ -690,7 +755,7 @@ end $$;
 
 -- группа из друзей, максимум 50 человек
 create or replace function public.sc_create_group(p_title text, p_members uuid[]) returns uuid
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; ttl text := btrim(coalesce(p_title, ''));
 begin
   if ttl = '' or char_length(ttl) > 64 then raise exception 'sc_err_title'; end if;
@@ -700,6 +765,8 @@ begin
   foreach x in array ids loop
     if not public.sc_are_friends(me, x) then raise exception 'sc_err_not_friends'; end if;
     if public.sc_blocked_either(me, x) then raise exception 'sc_err_blocked'; end if;
+    -- и не сводить в одну группу тех, кто заблокировал друг друга (проверка 28.12)
+    if exists(select 1 from unnest(ids) y where y <> x and public.sc_blocked_either(x, y)) then raise exception 'sc_err_blocked'; end if;
   end loop;
   insert into public.chats(kind, title, owner_id) values ('group', ttl, me) returning id into cid;
   insert into public.chat_members(chat_id, user_id, role, r_info, r_delete, r_ban, r_add, r_pin, r_promote)
@@ -713,16 +780,21 @@ begin
 end $$;
 
 create or replace function public.sc_group_add(p_chat uuid, p_users uuid[]) returns int
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); x uuid; n int := 0; total int; b public.chat_bans;
 begin
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   if not public.sc_can(p_chat, me, 'add') then raise exception 'sc_err_no_rights'; end if;
   perform public.sc_rate_take('gadd', 10, 10);
+  perform 1 from public.chats where id = p_chat for update;   -- одновременные добавления по очереди: не больше 50
   foreach x in array coalesce(p_users, '{}') loop
     continue when x = me or exists(select 1 from public.chat_members where chat_id = p_chat and user_id = x);
     if not public.sc_are_friends(me, x) then raise exception 'sc_err_not_friends'; end if;
     if public.sc_blocked_either(me, x) then raise exception 'sc_err_blocked'; end if;
+    -- нельзя добавить того, кого заблокировал кто-то из участников (или кто заблокировал участника) (проверка 28.12)
+    if exists(select 1 from public.chat_members k where k.chat_id = p_chat and public.sc_blocked_either(k.user_id, x)) then
+      raise exception 'sc_err_blocked';
+    end if;
     select * into b from public.chat_bans where chat_id = p_chat and user_id = x;
     if b.user_id is not null and (b.until is null or b.until > now()) then
       if not public.sc_can(p_chat, me, 'ban') then raise exception 'sc_err_user_banned'; end if;
@@ -741,7 +813,7 @@ end $$;
 -- действия с участником: kick | ban | unban | restrict | unrestrict | promote | demote
 create or replace function public.sc_member_action(p_chat uuid, p_user uuid, p_action text,
   p_until timestamptz default null, p_rights jsonb default '{}'::jsonb) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); a public.chat_members; t public.chat_members; ok boolean;
 begin
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
@@ -809,7 +881,7 @@ begin
 end $$;
 
 create or replace function public.sc_leave(p_chat uuid) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); r text;
 begin
   select m.role into r from public.chat_members m join public.chats c on c.id = m.chat_id
@@ -821,7 +893,7 @@ begin
 end $$;
 
 create or replace function public.sc_group_delete(p_chat uuid) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if not exists(select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
@@ -833,7 +905,7 @@ end $$;
 
 -- изменение группы: название/описание/фон — право «информация», остальное — право «бан/ограничения»
 create or replace function public.sc_group_update(p_chat uuid, p_patch jsonb) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); k text; w text[];
   info_keys text[] := array['title', 'about', 'bg'];
   set_keys text[] := array['p_text','p_photos','p_files','p_stickers','p_links','p_reactions','p_add','p_pin','p_info',
@@ -855,6 +927,13 @@ begin
   if p_patch ? 'bg' and p_patch->>'bg' is not null
      and not exists(select 1 from public.sc_style_levels where kind = 'bg' and id = p_patch->>'bg') then
     raise exception 'sc_err_generic';
+  end if;
+  -- новый фон группы — только открытый на уровне того, кто его ставит (проверка 28.12)
+  if p_patch ? 'bg' and p_patch->>'bg' is not null
+     and p_patch->>'bg' is distinct from (select bg from public.chats where id = p_chat)
+     and (select lvl from public.sc_style_levels where kind = 'bg' and id = p_patch->>'bg')
+         > (select public.sc_level(xp) from public.profiles where id = me) then
+    raise exception 'sc_err_locked';
   end if;
   if p_patch ? 'banned_words' then
     select coalesce(array_agg(distinct left(btrim(x), 40)), '{}') into w
@@ -882,7 +961,7 @@ begin
 end $$;
 
 create or replace function public.sc_pin_message(p_chat uuid, p_msg bigint) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if not public.sc_can(p_chat, me, 'pin') then raise exception 'sc_err_no_rights'; end if;
@@ -894,7 +973,7 @@ end $$;
 
 -- удалить сообщение: своё — всегда, чужое — админ с правом «удалять»
 create or replace function public.sc_delete_message(p_msg bigint) returns void
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages;
 begin
   select * into mm from public.messages where id = p_msg;
@@ -913,7 +992,7 @@ end $$;
 
 -- реакция: то же эмодзи ещё раз — снять; другое — заменить
 create or replace function public.sc_react(p_msg bigint, p_emoji text) returns text
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages; c public.chats; m public.chat_members; other uuid; cur text; res text;
 begin
   select * into mm from public.messages where id = p_msg and not deleted and kind <> 'system'
@@ -945,7 +1024,7 @@ begin
 end $$;
 
 create or replace function public.sc_notif_seen() returns void
-language sql security definer set search_path = public as $$
+language sql security definer set search_path = public, pg_temp as $$
   update public.sc_notifications set seen = true where user_id = auth.uid() and not seen and kind <> 'request';
 $$;
 
@@ -975,6 +1054,17 @@ revoke execute on function public.sc_check_prefs() from public, anon, authentica
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('chat', 'chat', false, 10485760)
 on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit;
+-- без SVG/HTML: иначе такой файл открылся бы как страница на домене Supabase (проверка 28.12).
+-- Сайт кладёт фото как image/jpeg, остальные файлы — как application/octet-stream.
+do $b$ begin
+  update storage.buckets set allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'image/gif',
+    'application/octet-stream', 'application/pdf', 'text/plain', 'application/zip', 'application/x-zip-compressed',
+    'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation'] where id = 'chat';
+exception when others then raise notice 'chat bucket: %', sqlerrm;
+end $b$;
 
 drop policy if exists "chat files: members read" on storage.objects;
 create policy "chat files: members read" on storage.objects for select to authenticated
@@ -983,9 +1073,29 @@ drop policy if exists "chat files: upload own" on storage.objects;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text
     and public.sc_can_upload(public.sc_try_uuid((storage.foldername(name))[1])));
+-- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12)
+create or replace function public.sc_file_del_ok(p_name text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select (storage.foldername(p_name))[2] = auth.uid()::text
+      or coalesce(public.sc_can(public.sc_try_uuid((storage.foldername(p_name))[1]), auth.uid(), 'delete'), false);
+$$;
+revoke execute on function public.sc_file_del_ok(text) from public, anon;
+grant execute on function public.sc_file_del_ok(text) to authenticated;
 drop policy if exists "chat files: delete own" on storage.objects;
 create policy "chat files: delete own" on storage.objects for delete to authenticated
-  using (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text);
+  using (bucket_id = 'chat' and public.sc_file_del_ok(name));
+-- файлы без живого сообщения (удалено, истекло, группа удалена, или сообщения не было) старше часа.
+-- Удаляет их функция push (hw_tick) через Storage API: прямой DELETE из storage.objects Supabase запрещает.
+create or replace function public.sc_orphan_files(p_limit int default 500) returns setof text
+language sql stable security definer set search_path = public, pg_temp as $$
+  select o.name from storage.objects o
+  where o.bucket_id = 'chat' and o.created_at < now() - interval '1 hour'
+    and not exists(select 1 from public.messages m where m.media_path = o.name and not m.deleted
+                   and (m.expires_at is null or m.expires_at > now()))
+  order by o.created_at limit least(greatest(coalesce(p_limit, 500), 1), 1000);
+$$;
+revoke execute on function public.sc_orphan_files(int) from public, anon, authenticated;
+grant execute on function public.sc_orphan_files(int) to service_role;
 
 -- =====================================================================
 -- АВТОУДАЛЕНИЕ. Просроченные сообщения уже скрыты политикой чтения (expires_at).
@@ -1020,7 +1130,7 @@ alter table public.push_rate enable row level security;
 revoke all on public.push_rate from anon, authenticated;
 
 create or replace function public.push_take(p_user uuid) returns integer
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   burst constant real := 3;      -- сколько пушей подряд приходят сразу
   gap   constant real := 5;      -- секунд между пушами после этого
@@ -1039,6 +1149,22 @@ $$;
 revoke execute on function public.push_take(uuid) from public, anon, authenticated;
 grant execute on function public.push_take(uuid) to service_role;
 
+-- Бюджет отправителя (проверка 28.12): сколько пушей может вызвать сам человек — сообщениями (чтобы один не съел
+-- лимит админов через «Поддержку») и проверочными кнопками. Те же «жетоны», что sc_rate. true = можно.
+create or replace function public.push_budget(p_user uuid, p_kind text, p_burst real, p_gap real) returns boolean
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare t real; a timestamptz; n timestamptz := clock_timestamp();
+begin
+  insert into public.sc_rate (user_id, kind, tokens, at) values (p_user, p_kind, p_burst, n) on conflict (user_id, kind) do nothing;
+  select tokens, at into t, a from public.sc_rate where user_id = p_user and kind = p_kind for update;
+  t := least(p_burst, t + extract(epoch from (n - a))::real / p_gap);
+  if t < 1 then return false; end if;
+  update public.sc_rate set tokens = t - 1, at = n where user_id = p_user and kind = p_kind;
+  return true;
+end $$;
+revoke execute on function public.push_budget(uuid, text, real, real) from public, anon, authenticated;
+grant execute on function public.push_budget(uuid, text, real, real) to service_role;
+
 
 -- =====================================================================
 -- «В СЕТИ / НЕ В СЕТИ» (03.11)
@@ -1047,14 +1173,14 @@ grant execute on function public.push_take(uuid) to service_role;
 -- =====================================================================
 alter table public.profiles add column if not exists last_seen timestamptz;
 create or replace function public.sc_seen() returns void
-language sql security definer set search_path = public as $$
+language sql security definer set search_path = public, pg_temp as $$
   update public.profiles set last_seen = now()
   where id = auth.uid() and not banned and (last_seen is null or last_seen < now() - interval '40 seconds');
 $$;
 revoke execute on function public.sc_seen() from public, anon;
 grant execute on function public.sc_seen() to authenticated;
 create or replace function public.sc_presence(p_ids uuid[]) returns table(id uuid, last_seen timestamptz)
-language sql stable security definer set search_path = public as $$
+language sql stable security definer set search_path = public, pg_temp as $$
   select p.id, p.last_seen from public.profiles p
   where p.id = any(coalesce(p_ids, '{}')) and cardinality(coalesce(p_ids, '{}')) <= 200
     and exists(select 1 from public.profiles me where me.id = auth.uid() and not me.banned)
@@ -1062,3 +1188,22 @@ language sql stable security definer set search_path = public as $$
 $$;
 revoke execute on function public.sc_presence(uuid[]) from public, anon;
 grant execute on function public.sc_presence(uuid[]) to authenticated;
+
+-- =====================================================================
+-- ЛИШНИЕ ПРАВА (проверка 28.12). Supabase по умолчанию даёт anon/authenticated всё на новые таблицы,
+-- в том числе TRUNCATE (он обходит RLS). Гостю (anon) таблицы напрямую не нужны вообще.
+-- =====================================================================
+do $$
+declare t text;
+begin
+  for t in select c.oid::regclass::text from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p') loop
+    execute format('revoke truncate, references, trigger on %s from anon, authenticated', t);
+    execute format('revoke all on %s from anon', t);
+  end loop;
+  -- функции-триггеры снаружи не нужны
+  for t in select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'public'::regnamespace and p.prorettype = 'trigger'::regtype loop
+    execute format('revoke execute on function %s from public, anon, authenticated', t);
+  end loop;
+end $$;
+revoke insert, update, delete on public.progress, public.app_secrets, public.award_keys from authenticated;
+revoke delete on public.issues from authenticated;

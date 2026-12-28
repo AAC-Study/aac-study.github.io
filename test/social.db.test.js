@@ -153,6 +153,7 @@ step('group: slow mode (members only), admins exempt', function () {
   ok(A, rpc('sc_group_update', q(G) + ", '{\"slow_sec\": 0}'"));
 });
 step('group: member permissions (text, links, stickers, photos, reactions)', function () {
+  admin("insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + B + '/x.jpg') + "), ('chat', " + q(G + '/' + C + '/x.jpg') + ")");   // фото уже загружено
   ok(A, rpc('sc_group_update', q(G) + ", '{\"p_links\": false, \"p_stickers\": false, \"p_photos\": false, \"p_reactions\": false}'"));
   fails(B, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'see https://evil.example')", 'sc_err_no_links');
   fails(B, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'go to site.com now')", 'sc_err_no_links');
@@ -215,7 +216,7 @@ step('storage: only members read, upload only into own folder', function () {
   fails(B, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + A + '/p.jpg') + ")", 'row-level security');
   fails(D, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + D + '/p.jpg') + ")", 'row-level security');
   assert.strictEqual(ok(D, "select count(*) from storage.objects where bucket_id = 'chat'"), '0');
-  assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat'"), '1');
+  assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '1');
 });
 step('public stats show only counts; internal helpers are not callable', function () {
   admin("insert into public.progress(user_id, key, points) values (" + q(B) + ", 'read:x', 10), (" + q(B) + ", 'solve:y', 20), (" + q(B) + ", 'solve:z', 20)");
@@ -354,8 +355,8 @@ step('hardening: push endpoint allowlist, issue limits, award catalog', function
   fails(B, "insert into public.issues(info) values (jsonb_build_object('t', repeat('x', 5000000)))", 'issues_info_size');
   for (let i = 0; i < 10; i++) ok(D, "insert into public.issues(info) values ('{\"t\":1}')");
   fails(D, "insert into public.issues(info) values ('{\"t\":1}')", 'too_many_reports');
-  // empty catalog: anything allowed (old setups keep working)
-  ok(B, "select public.award('read:any-lesson')");
+  // empty catalog: nothing is awarded (fail closed, 28.12)
+  fails(B, "select public.award('read:any-lesson')", 'bad_key');
   admin("insert into public.award_keys(key) values ('read:math-2026-11-01'), ('solve:math-2026-11-01:t1')");
   fails(B, "select public.award('read:forged-1')", 'bad_key');
   fails(B, "select public.award('solve:math-2026-11-01:fake')", 'bad_key');
@@ -424,6 +425,203 @@ step('account can be deleted even with messages (text, system, deleted); message
   admin("insert into storage.objects(bucket_id, name, owner) values ('avatars', " + q(F + '/a.jpg') + ", " + q(F) + ")");
   psql(['-d', DB], "begin; set local sc.internal = '1'; update storage.objects set owner = null where owner in (select id from auth.users where email in ('del2@gmail.com')); delete from auth.users where email in ('del2@gmail.com'); commit;");
   assert.strictEqual(admin("select count(*) from auth.users where id = " + q(F)), '0', 'deleted by script');
+});
+/* ---------- проверка безопасности 28.12 (P1–P25): каждая дыра закрыта ---------- */
+let nU = 0;
+function newUser(name) { nU++; return admin("insert into auth.users(email, raw_user_meta_data) values ('s28u" + nU + "@x.y', '{\"name\":\"" + name + "\",\"invite\":\"TEST\"}') returning id"); }
+function befriend(x, y) { ok(x, rpc('sc_friend_request', q(y))); ok(y, rpc('sc_friend_accept', q(x))); }
+const P = {};
+step('28.12 setup: fresh users', function () {
+  ['p', 'r', 's', 't'].forEach(function (n) { P[n] = newUser('S28 ' + n); });
+  befriend(P.p, P.r); befriend(P.p, P.s); befriend(P.r, P.s); befriend(P.p, P.t);
+});
+step('P1 award: level from the catalog, not from the browser; rate limit', function () {
+  admin("insert into public.award_keys(key, lvl) values ('solve:lvl-l:t2', 2), ('solve:lvl-l:t0', 0), ('read:lvl-l', 0) on conflict (key) do update set lvl = excluded.lvl");
+  assert.strictEqual(JSON.parse(ok(P.p, "select public.award('solve:lvl-l:t2', 'solve', 0)")).added, 30, '20 + 5*2 from catalog');
+  assert.strictEqual(JSON.parse(ok(P.p, "select public.award('solve:lvl-l:t0', 'solve', 3)")).added, 20, 'browser level ignored');
+  assert.strictEqual(JSON.parse(ok(P.p, "select public.award('solve:lvl-l:t0', 'solve', 3)")).added, 0, 'second time nothing');
+  admin("insert into public.sc_rate(user_id, kind, tokens) values (" + q(P.p) + ", 'award', 0.2) on conflict (user_id, kind) do update set tokens = 0.2, at = now()");
+  fails(P.p, "select public.award('read:lvl-l')", 'sc_err_rate');
+  admin("delete from public.sc_rate where user_id = " + q(P.p) + " and kind = 'award'");
+});
+step('P2 profiles: others see only public columns; own row via me_profile(); admin list via admin_people()', function () {
+  ok(P.p, "update public.profiles set prefs = '{\"title\":\"newbie\",\"nickStyle\":\"accent\",\"hwRemind\":{\"on\":false}}' where id = " + q(P.p));
+  fails(P.r, "select prefs from public.profiles where id = " + q(P.p), 'permission denied');
+  fails(P.r, "select last_seen from public.profiles where id = " + q(P.p), 'permission denied');
+  fails(P.r, "select banned from public.profiles where id = " + q(P.p), 'permission denied');
+  fails(P.r, "select * from public.profiles", 'permission denied');
+  assert.strictEqual(ok(P.r, "select pub_prefs::text from public.profiles where id = " + q(P.p)), '{"title": "newbie", "nickStyle": "accent"}');
+  const mine = JSON.parse(ok(P.p, "select public.me_profile()"));
+  assert.ok(mine.id === P.p && mine.prefs.hwRemind && mine.banned === false && 'last_seen' in mine, JSON.stringify(mine));
+  fails(P.r, "select public.admin_people()", 'not_admin');
+  const all = JSON.parse(ok(A, "select public.admin_people()"));
+  assert.ok(all.length > 3 && all.every(function (x) { return 'banned' in x; }));
+  ok(P.p, "update public.profiles set prefs = '{}' where id = " + q(P.p));
+});
+step('P3 restore only within 10 minutes; later refused (the site then sends a request)', function () {
+  ok(P.p, rpc('sc_friend_remove', q(P.t)));
+  ok(P.p, rpc('sc_friend_restore', q(P.t)));
+  ok(P.p, rpc('sc_friend_remove', q(P.t)));
+  admin("update public.user_marks set removed_at = now() - interval '11 minutes' where owner_id = " + q(P.p) + " and target_id = " + q(P.t));
+  fails(P.p, rpc('sc_friend_restore', q(P.t)), 'sc_err_restore_late');
+  assert.strictEqual(ok(P.p, rpc('sc_friend_request', q(P.t))), 'outgoing');
+  ok(P.t, rpc('sc_friend_accept', q(P.p)));
+});
+step('P4 banned with a still valid token: no chat list, no profile edit, no push subscription', function () {
+  const x = newUser('S28 banned'); befriend(P.p, x); ok(P.p, rpc('sc_open_direct', q(x)));
+  ok(A, rpc('admin_ban', q(x) + ', true'));
+  assert.strictEqual(ok(x, rpc('sc_my_chats', '')), '[]');
+  fails(x, "update public.profiles set prefs = '{}' where id = " + q(x), 'row-level security');
+  fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/b28', " + q(x) + ", 'k', 'a')", 'row-level security');
+  fails(x, "select public.report_issue_guest('{\"text\":\"x\"}'::jsonb)", 'bad_report');
+});
+step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
+  const g = ok(P.p, rpc('sc_create_group', "'cap', array[" + q(P.r) + "]::uuid[]"));
+  admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
+  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'one more')", 'sc_err_day_limit');
+  admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
+  admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', repeat('y', 4000) from generate_series(1, 750)");
+  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'z')", 'sc_err_day_limit');
+  admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
+  ok(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'fine again')");
+  P.g = g;
+});
+step('P6 locked frame, title and group background refused at low level', function () {
+  fails(P.p, "update public.profiles set frame = 'celestial' where id = " + q(P.p), 'sc_err_locked');
+  ok(P.p, "update public.profiles set frame = 'classic' where id = " + q(P.p));
+  fails(P.p, "update public.profiles set prefs = '{\"title\":\"immortal\"}' where id = " + q(P.p), 'sc_err_locked');
+  fails(P.p, "update public.profiles set prefs = '{\"title\":\"curious\"}' where id = " + q(P.p), 'sc_err_locked');
+  ok(P.p, "update public.profiles set prefs = '{\"title\":\"newbie\"}' where id = " + q(P.p));
+  fails(P.p, rpc('sc_group_update', q(P.g) + ", '{\"bg\": \"petals\"}'"), 'sc_err_locked');
+  ok(P.p, rpc('sc_group_update', q(P.g) + ", '{\"bg\": \"dots\"}'"));
+  ok(P.p, rpc('sc_group_update', q(P.g) + ", '{\"title\": \"cap2\", \"bg\": \"dots\"}'"));   // тот же фон с правкой названия
+});
+step('P7 avatar only own file in our bucket; frame known; name visible and not an admin look-alike; push ua length', function () {
+  const own = 'http://127.0.0.1:54321/storage/v1/object/public/avatars/' + P.p + '/avatar-1.jpg';
+  fails(P.p, "update public.profiles set avatar_url = 'https://attacker.example/track.png' where id = " + q(P.p), 'sc_err_generic');
+  fails(P.p, "update public.profiles set avatar_url = " + q(own) + " where id = " + q(P.p), 'sc_err_generic');   // файла нет
+  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.p + '/avatar-1.jpg') + ")");
+  fails(P.p, "update public.profiles set avatar_url = " + q(own.replace(P.p + '/', P.r + '/')) + " where id = " + q(P.p), 'sc_err_generic');
+  fails(P.p, "update public.profiles set avatar_url = 'data:image/png;base64,' || repeat('A', 1000) where id = " + q(P.p), 'sc_err_generic');
+  ok(P.p, "update public.profiles set avatar_url = " + q(own) + " where id = " + q(P.p));
+  admin("insert into public.app_secrets(key, value) values ('api_url', 'https://proj.supabase.co') on conflict (key) do update set value = excluded.value");
+  fails(P.p, "update public.profiles set avatar_url = " + q(own + '?x') + " where id = " + q(P.p), 'sc_err_generic');
+  fails(P.p, "update public.profiles set avatar_url = " + q(own.replace('avatar-1', 'avatar-1x')) + " where id = " + q(P.p), 'sc_err_generic');
+  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.p + '/avatar-2.jpg') + ")");
+  fails(P.p, "update public.profiles set avatar_url = " + q(own.replace('avatar-1', 'avatar-2')) + " where id = " + q(P.p), 'sc_err_generic');   // другой хост
+  ok(P.p, "update public.profiles set avatar_url = 'https://proj.supabase.co/storage/v1/object/public/avatars/" + P.p + "/avatar-2.jpg' where id = " + q(P.p));
+  admin("delete from public.app_secrets where key = 'api_url'");
+  fails(P.p, "update public.profiles set frame = '<img src=x onerror=alert(1)>' where id = " + q(P.p), 'sc_err_locked');
+  fails(P.p, "update public.profiles set name = 'A' where id = " + q(P.p), 'sc_err_bad_name');   // имя админа A
+  fails(P.p, "update public.profiles set name = ' a ' where id = " + q(P.p), 'sc_err_bad_name');
+  fails(P.p, "update public.profiles set name = E'\\u202e\\u200b ' where id = " + q(P.p), 'sc_err_bad_name');
+  fails(P.p, "update public.profiles set name = '...' where id = " + q(P.p), 'sc_err_bad_name');
+  ok(P.p, "update public.profiles set name = 'Пётр 🦊' where id = " + q(P.p));
+  fails(P.p, "insert into public.push_subs(endpoint, user_id, p256dh, auth, ua) values ('https://fcm.googleapis.com/fcm/send/ua28', " + q(P.p) + ", 'k', 'a', repeat('u', 1000))", 'push_subs_lang_ok');
+  // регистрация с именем админа — не падает, берётся имя из почты
+  const imp = newUser('A');
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(imp)), 's28u' + nU);
+});
+step('P8 issues: time, resolved and src set by the database; signed-in cannot fake a guest report', function () {
+  const id = ok(P.p, "insert into public.issues(info, created_at, resolved, src) values ('{\"type\":\"user\",\"text\":\"t\"}', '2000-01-01', true, 'fake') returning id");
+  assert.strictEqual(admin("select (created_at > now() - interval '1 minute') || '|' || resolved || '|' || coalesce(src, '-') from public.issues where id = " + id), 'true|false|-');
+  fails(P.p, "insert into public.issues(info) values ('{\"type\":\"guest\",\"text\":\"t\"}')", 'bad_report');
+});
+step('P9 edit only when the user could send now (restricted, only admins, no text, ex-friend, kicked)', function () {
+  const g = ok(P.r, rpc('sc_create_group', "'edit', array[" + q(P.s) + "]::uuid[]"));
+  const m1 = ok(P.s, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'mine') returning id");
+  admin("update public.sc_rate set tokens = 10 where user_id = " + q(P.s));
+  ok(P.r, rpc('sc_member_action', q(g) + ", " + q(P.s) + ", 'restrict', null, '{}'"));
+  fails(P.s, "update public.messages set body = 'x' where id = " + m1, 'sc_err_restricted');
+  ok(P.r, rpc('sc_member_action', q(g) + ", " + q(P.s) + ", 'unrestrict', null, '{}'"));
+  ok(P.r, rpc('sc_group_update', q(g) + ", '{\"only_admins\": true}'"));
+  fails(P.s, "update public.messages set body = 'x' where id = " + m1, 'sc_err_only_admins');
+  ok(P.r, rpc('sc_group_update', q(g) + ", '{\"only_admins\": false, \"p_text\": false}'"));
+  fails(P.s, "update public.messages set body = 'x' where id = " + m1, 'sc_err_no_text');
+  ok(P.r, rpc('sc_group_update', q(g) + ", '{\"p_text\": true}'"));
+  ok(P.s, "update public.messages set body = 'edited ok' where id = " + m1);
+  ok(P.r, rpc('sc_member_action', q(g) + ", " + q(P.s) + ", 'kick', null, '{}'"));
+  ok(P.s, "update public.messages set body = 'after kick' where id = " + m1);   // выгнанный строку уже не видит
+  assert.strictEqual(admin("select body from public.messages where id = " + m1), 'edited ok');
+  const dm = ok(P.r, rpc('sc_open_direct', q(P.s)));
+  const m2 = ok(P.s, "insert into public.messages(chat_id, body) values (" + q(dm) + ", 'dm') returning id");
+  ok(P.r, rpc('sc_friend_remove', q(P.s)));
+  fails(P.s, "update public.messages set body = 'after unfriend' where id = " + m2, 'sc_err_not_friends');
+  ok(P.r, rpc('sc_friend_restore', q(P.s)));
+});
+step('P10 sticker is emoji only: no letters, digits or link parts', function () {
+  fails(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', 'phish.example')", 'sc_err_generic');
+  fails(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', 'привет')", 'sc_err_generic');
+  fails(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', 'a:/')", 'sc_err_generic');
+  ok(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', '🦊')");
+});
+step('P11 cannot add someone blocked by (or blocking) a current member', function () {
+  const g = ok(P.p, rpc('sc_create_group', "'blk', array[" + q(P.r) + "]::uuid[]"));
+  ok(P.r, rpc('sc_block', q(P.s) + ', true'));
+  fails(P.p, rpc('sc_group_add', q(g) + ", array[" + q(P.s) + "]::uuid[]"), 'sc_err_blocked');
+  admin("delete from public.sc_rate where kind = 'group'");
+  fails(P.p, rpc('sc_create_group', "'blk2', array[" + q(P.r) + "," + q(P.s) + "]::uuid[]"), 'sc_err_blocked');
+  ok(P.r, rpc('sc_block', q(P.s) + ', false'));
+  assert.strictEqual(ok(P.p, rpc('sc_group_add', q(g) + ", array[" + q(P.s) + "]::uuid[]")), '1');
+});
+step('P12 guest report: last X-Forwarded-For hop counts, first one is ignored; signed-in refused', function () {
+  const anon = (sql) => { try { return { ok: true, out: psql(['-d', DB], 'set role anon;\n' + sql).trim() }; } catch (e) { return { ok: false, err: String(e.stderr || e.message) }; } };
+  const from = (xff, n) => anon("select set_config('request.headers', '{\"x-forwarded-for\":\"" + xff + "\"}', false) \\g /dev/null\nselect public.report_issue_guest('{\"text\":\"xff" + n + "\"}'::jsonb)");
+  for (let i = 0; i < 5; i++) assert(from('10.0.0.' + i + ', 9.9.9.9', i).ok);
+  const r = from('10.0.0.77, 9.9.9.9', 9);
+  assert(!r.ok && /too_many_reports/.test(r.err), 'spoofed first hop does not help');
+  fails(P.p, "select public.report_issue_guest('{\"text\":\"x\"}'::jsonb)", 'bad_report');
+  admin("delete from public.issues where user_id is null");
+});
+step('P13 nits: stats hidden from blocked, no TRUNCATE, trigger functions not callable, pg_temp in search_path', function () {
+  ok(P.r, rpc('sc_block', q(P.t) + ', true'));
+  assert.strictEqual(ok(P.t, "select coalesce(public.sc_public_stats(" + q(P.r) + ")::text, 'none')"), 'none');
+  ok(P.r, rpc('sc_block', q(P.t) + ', false'));
+  fails(P.p, "truncate public.messages", 'permission denied');
+  assert.strictEqual(admin("select count(*) from pg_proc where pronamespace = 'public'::regnamespace and prorettype = 'trigger'::regtype and has_function_privilege('authenticated', oid, 'execute')"), '0');
+  assert.strictEqual(admin("select count(*) from pg_proc where pronamespace = 'public'::regnamespace and prosecdef and not (proconfig::text like '%pg_temp%')"), '0');
+});
+step('P14 own avatar folder is readable (so old files can be deleted), others are not', function () {
+  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.r + '/avatar-1.jpg') + ")");
+  assert.strictEqual(ok(P.r, "select count(*) from storage.objects where bucket_id = 'avatars'"), '1');
+  ok(P.r, "delete from storage.objects where bucket_id = 'avatars' and name = " + q(P.r + '/avatar-1.jpg'));
+  assert.strictEqual(admin("select count(*) from storage.objects where name = " + q(P.r + '/avatar-1.jpg')), '0');
+  assert.strictEqual(ok(P.s, "select count(*) from storage.objects where bucket_id = 'avatars' and name like " + q(P.p + '/%')), '0');
+});
+step('P15 push subscription language must be he/ru/en', function () {
+  fails(P.p, "insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", 'k', 'a', '__proto__')", 'push_subs_lang_ok');
+  ok(P.p, "insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", 'k', 'a', 'ru')");
+});
+step('P16 chat files: author or admin with delete right may delete; orphans listed for the sweep (service only)', function () {
+  const g = ok(P.p, rpc('sc_create_group', "'files', array[" + q(P.r) + "," + q(P.s) + "]::uuid[]"));
+  const f = g + '/' + P.r + '/1-a.jpg';
+  admin("insert into storage.objects(bucket_id, name, created_at) values ('chat', " + q(f) + ", now() - interval '2 hours')");
+  ok(P.r, "insert into public.messages(chat_id, kind, media_path) values (" + q(g) + ", 'photo', " + q(f) + ")");
+  assert.strictEqual(ok(P.s, "delete from storage.objects where name = " + q(f) + " returning name"), '', 'plain member cannot');
+  assert.strictEqual(admin("select count(*) from public.sc_orphan_files(500) n where n = " + q(f)), '0', 'live message → not orphan');
+  const mid = admin("select id from public.messages where media_path = " + q(f));
+  ok(P.p, rpc('sc_delete_message', mid));
+  assert.strictEqual(admin("select count(*) from public.sc_orphan_files(500) n where n = " + q(f)), '1', 'deleted message → orphan');
+  assert.strictEqual(ok(P.p, "delete from storage.objects where name = " + q(f) + " returning name"), f, 'owner (delete right) can');
+  fails(P.p, "select public.sc_orphan_files(10)", 'permission denied');
+});
+step('P17 upload check takes a per-user lock (volatile, so the count sees the other upload)', function () {
+  assert.strictEqual(admin("select provolatile from pg_proc where proname = 'sc_can_upload'"), 'v');
+  assert.ok(/pg_advisory_xact_lock/.test(admin("select prosrc from pg_proc where proname = 'sc_can_upload'")));
+});
+step('P18 + P24 bucket types: no SVG/HTML in chat, only images in avatars', function () {
+  admin("insert into storage.buckets(id, name, public) values ('chat', 'chat', false) on conflict do nothing");
+  psql(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]); psql(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]);
+  const chat = admin("select array_to_string(allowed_mime_types, ',') from storage.buckets where id = 'chat'");
+  assert.ok(/image\/jpeg/.test(chat) && /application\/octet-stream/.test(chat) && !/svg|html|text\/xml|javascript/.test(chat), chat);
+  assert.strictEqual(admin("select array_to_string(allowed_mime_types, ',') from storage.buckets where id = 'avatars'"), 'image/jpeg,image/png,image/webp');
+});
+step('P23 file message: the file must exist; its size comes from Storage and must be 0..10 MB', function () {
+  fails(P.r, "insert into public.messages(chat_id, kind, media_path, file_name, file_size) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/none.pdf') + ", 'a.pdf', 5)", 'sc_err_generic');
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(P.g + '/' + P.r + '/real.pdf') + ", '{\"size\": 1234}'), ('chat', " + q(P.g + '/' + P.r + '/big.pdf') + ", '{\"size\": 20000000}')");
+  const id = ok(P.r, "insert into public.messages(chat_id, kind, media_path, file_name, file_size) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/real.pdf') + ", 'a.pdf', -5) returning id");
+  assert.strictEqual(admin("select file_size from public.messages where id = " + id), '1234');
+  fails(P.r, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/big.pdf') + ", 'b.pdf')", 'sc_err_generic');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

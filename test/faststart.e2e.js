@@ -20,11 +20,11 @@ const UID = '11111111-2222-3333-4444-555555555555';
     await ctx.route(SB + '/**', async r => {
       const u = new URL(r.request().url());
       const j = (o, s) => r.fulfill({ status: s || 200, contentType: 'application/json', body: JSON.stringify(o) });
-      if (u.pathname === '/rest/v1/profiles' && u.searchParams.get('id') === 'eq.' + UID) {
+      if (u.pathname === '/rest/v1/rpc/me_profile') {
         st.profileAsked++;
         if (st.mode === 'slow') await new Promise(s => setTimeout(s, 4000));
         if (st.mode === 'revoked') return j({ message: 'JWT expired' }, 401);
-        return j([{ id: UID, name: 'Fresh', role: 'student', xp: 300, prefs: {}, frame: 'none' }]);
+        return j({ id: UID, name: 'Fresh', role: 'student', xp: 300, prefs: {}, frame: 'none' });
       }
       if (u.pathname === '/auth/v1/logout') return j({});
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(null);

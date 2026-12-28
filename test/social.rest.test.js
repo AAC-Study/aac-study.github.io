@@ -53,7 +53,8 @@ async function step(name, fn) {
         window.__calls.push({ method: method, path: path, body: body instanceof Blob ? { blob: true, type: body.type, size: body.size } : body, opts: opts || null });
         return answer(method, path);
       },
-      rpc: function (name, args, opts) { return fake.api('POST', '/rest/v1/rpc/' + name, args || {}, opts); }
+      rpc: function (name, args, opts) { return fake.api('POST', '/rest/v1/rpc/' + name, args || {}, opts); },
+      compat: function (fresh) { return fresh(); }   // база новая; старая проверяется в живом прогоне
     };
     window.__realSb = Store.sb;
     Store.sb = fake;
@@ -81,6 +82,17 @@ async function step(name, fn) {
     assert.ok(c.every(x => x.method === 'POST'));
   });
 
+  await step('restore(): after the 10-minute window the same button sends a friend request (28.12)', async () => {
+    await reset([{ match: 'sc_friend_restore', error: { message: 'sc_err_restore_late' } }, { match: 'sc_friend_request', value: 'outgoing' }]);
+    const r = await page.evaluate(() => Social.restore('u9'));
+    const got = (await calls()).map(x => x.path.replace('/rest/v1/rpc/', '') + ' ' + JSON.stringify(x.body));
+    assert.deepStrictEqual(got, ['sc_friend_restore {"p_other":"u9"}', 'sc_friend_request {"p_to":"u9"}']);
+    assert.strictEqual(r, 'outgoing');
+    await reset([{ match: 'sc_friend_restore', error: { message: 'sc_err_blocked' } }]);
+    const e = await page.evaluate(() => Social.restore('u9').then(() => 'ok', (x) => x.code));
+    assert.strictEqual(e, 'sc_err_blocked', 'other errors are not hidden');
+  });
+
   await step('here(): sc_here on/off, keepalive only when asked', async () => {
     await reset();
     await page.evaluate(() => Promise.all([Social.here('c1', true), Social.here('c1', false), Social.here('c1', false, true)]));
@@ -97,7 +109,7 @@ async function step(name, fn) {
     ]);
     const res = await page.evaluate(() => Social.people().then(p => JSON.parse(JSON.stringify(p))));
     const c = await calls(true);
-    assert.ok(c.some(x => x.path === '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,prefs&order=created_at.asc'));
+    assert.ok(c.some(x => x.path === '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,pub_prefs&order=created_at.asc'));
     assert.ok(c.some(x => x.path === '/rest/v1/friend_requests?select=from_id,to_id,created_at'));
     assert.ok(c.some(x => x.path === '/rest/v1/friendships?select=user_a,user_b,created_at'));
     assert.ok(c.some(x => x.path === '/rest/v1/user_marks?select=target_id,pinned,blocked,removed'));
@@ -174,7 +186,8 @@ async function step(name, fn) {
     assert.strictEqual(c[1].body.file_name, 'notes.PDF');
     assert.strictEqual(c[1].body.file_size, 12);
     assert.strictEqual(c[2].method, 'DELETE');
-    assert.strictEqual(c[2].path, c[0].path);
+    assert.deepStrictEqual(c[2].body, { prefixes: [c[0].path.replace('/storage/v1/object/chat/', '')] });   // с телом (28.12)
+    assert.strictEqual(c[0].opts.contentType, 'application/octet-stream', 'file uploaded as octet-stream, not its own type');
   });
 
   await step('normErr: slow-mode hint becomes n; RLS -> sc_err_no_rights; network -> err_network', async () => {
@@ -202,18 +215,18 @@ async function step(name, fn) {
     assert.strictEqual(e, 'sc_err_no_rights');
   });
 
-  await step('removeMessage(): RPC then deletes own media only', async () => {
+  await step('removeMessage(): RPC then deletes the media (own, or someone else\'s as chat admin — the RPC already checked rights)', async () => {
     await reset();
     await page.evaluate(id => Promise.all([
       Social.removeMessage({ id: 1, media: 'c1/' + id + '/a.jpg', sender_id: id }),
       Social.removeMessage({ id: 2, media: 'c1/other/b.jpg', sender_id: 'other' })
     ]), me);
     await page.waitForTimeout(50);
-    const c = (await calls()).map(x => x.method + ' ' + x.path + (x.method === 'POST' ? ' ' + JSON.stringify(x.body) : ''));
+    const c = (await calls()).map(x => x.method + ' ' + x.path + (x.method !== 'GET' ? ' ' + JSON.stringify(x.body) : ''));
     assert.ok(c.indexOf('POST /rest/v1/rpc/sc_delete_message {"p_msg":1}') >= 0);
     assert.ok(c.indexOf('POST /rest/v1/rpc/sc_delete_message {"p_msg":2}') >= 0);
-    assert.ok(c.indexOf('DELETE /storage/v1/object/chat/c1/' + me + '/a.jpg') >= 0);
-    assert.ok(!c.some(x => x.indexOf('other/b.jpg') >= 0));
+    assert.ok(c.indexOf('DELETE /storage/v1/object/chat {"prefixes":["c1/' + me + '/a.jpg"]}') >= 0, c.join('\n'));
+    assert.ok(c.indexOf('DELETE /storage/v1/object/chat {"prefixes":["c1/other/b.jpg"]}') >= 0);
   });
 
   await step('group RPCs: perms -> p_* keys, member actions, pins, reactions', async () => {

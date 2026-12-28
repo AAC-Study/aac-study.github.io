@@ -22,7 +22,7 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
       if (u.pathname === '/auth/v1/token') return opts.tokenErr ? j(400, opts.tokenErr) : j(200, { access_token: 'AT', refresh_token: 'RT', expires_in: 3600, user: { id: 'u1', email: 'a@gmail.com' } });
       if (u.pathname === '/auth/v1/logout') return r.fulfill({ status: 204, body: '' });
       if (u.pathname === '/auth/v1/user') return opts.userBad ? j(401, { msg: 'bad jwt' }) : j(200, { id: 'u1', email: 'a@gmail.com' });
-      if (u.pathname === '/rest/v1/profiles') return j(200, [{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }]);
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(200, { id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(200, null);
       if (u.pathname.startsWith('/rest/v1/')) return j(200, []);
       if (u.pathname.startsWith('/functions/')) return j(200, {});

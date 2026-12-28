@@ -25,6 +25,8 @@ globalThis.__webpush = {
 let handler = null;
 globalThis.Deno = { env: { get: (k) => ({ SUPABASE_URL: 'https://x.supabase.co', SUPABASE_SECRET_KEYS: '{"default":"sb_secret_x"}' })[k] }, serve: (fn) => { handler = fn; } };
 const J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'Content-Type': 'application/json' } });
+// как PostgREST: не больше 1000 строк за запрос (max_rows), limit/offset для страниц
+const page = (rows, q) => { const off = Number(q.get('offset')) || 0; return rows.slice(off, off + Math.min(Number(q.get('limit')) || 1000, 1000)); };
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url), m = init.method || 'GET', q = u.searchParams;
   const p = u.pathname.replace('/rest/v1/', '');
@@ -33,10 +35,10 @@ globalThis.fetch = async (url, init = {}) => {
   if (p === 'hw_items') return J(W.items);
   if (p === 'push_subs') {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
-    return J(W.subs.filter((s) => !ids.length || ids.includes(s.user_id)));
+    return J(page(W.subs.filter((s) => !ids.length || ids.includes(s.user_id)), q));
   }
-  if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|\)$/g, '').split(','); return J(W.profiles.filter((x) => ids.includes(x.id))); }
-  if (p === 'hw_done') return J(W.done);
+  if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
+  if (p === 'hw_done') return J(page(W.done, q));
   if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => W.log.add(r.key)); return J(rows); }
   if (p === 'rpc/push_take') return J(0);
   return J([]);
@@ -108,6 +110,21 @@ await step('next day it comes again', async () => {
 await step('several homework left → count in the text', async () => {
   reset(); W.items.push({ id: 'html-1', due: null, title: { ru: 'HTML' } }); W.now = new RealDate('2026-11-04T09:05:00Z'); await tick();
   assert.ok(/заданий: 2/.test(W.sent.find((s) => s.endpoint.endsWith('dflt')).msg.body));
+});
+await step('28.12: a subscription with a strange language (__proto__) does not break pushes for the others', async () => {
+  reset(); W.subs = [sub('bad', '__proto__'), sub('dflt', 'ru')]; W.profiles = [{ id: 'bad', prefs: {} }, { id: 'dflt', prefs: {} }];
+  W.now = new RealDate('2026-11-04T09:05:00Z');
+  const r = await tick();
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(who(), ['bad', 'dflt']);
+  assert.ok(/שיעורי בית/.test(W.sent.find((x) => x.endpoint.endsWith('bad')).msg.title), 'falls back to Hebrew');
+});
+await step('28.12: more than 1000 people with push — everyone is reached (lists read page by page)', async () => {
+  reset(); W.subs = []; W.profiles = [];
+  for (let i = 0; i < 1500; i++) { W.subs.push(sub('u' + i, 'ru')); W.profiles.push({ id: 'u' + i, prefs: {} }); }
+  W.now = new RealDate('2026-11-04T09:05:00Z');
+  const r = await tick();
+  assert.strictEqual(r.body.sent, 1500);
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

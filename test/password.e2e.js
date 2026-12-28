@@ -17,7 +17,7 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
       if (u.pathname === '/auth/v1/user' && r.request().method() === 'PUT') return opts.putErr ? j(500, { code: 500, error_code: 'unexpected_failure', msg: 'Database error updating user' }) : j(200, { id: 'u1' });
       if (u.pathname === '/auth/v1/user') return j(200, { id: 'u1', email: 'a@b.c' });
       if (u.pathname === '/rest/v1/pass_changes') return j(200, opts.recent ? [{ changed_at: new Date(Date.now() - 3600e3).toISOString() }] : []);
-      if (u.pathname === '/rest/v1/profiles') return j(200, [{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }]);
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(200, { id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(200, null);
       if (u.pathname.startsWith('/rest/v1/')) return j(200, []);
       return j(200, {});

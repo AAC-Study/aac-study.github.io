@@ -202,13 +202,31 @@
       return { id: p.id, email: sess && sess.user.email, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none',
                xp: p.xp || 0, role: p.role || 'student', done: done, prefs: p.prefs || {} };
     }
+    /* сайт выкладывают раньше, чем перезапускают setup.html: на старой базе нет новых функций и столбцов.
+       Запоминаем, какая база, до конца сессии; если старое чтение вдруг запрещено — базу уже обновили */
+    var oldDb = false;
+    function compat(fresh, old) {
+      var code = function (e) { return String((e && e.data && e.data.code) || ''); };
+      if (!oldDb) return fresh().catch(function (e) {
+        if (!/^(PGRST202|42703)$/.test(code(e))) throw e;
+        oldDb = true; return old();
+      });
+      return old().catch(function (e) {
+        if (code(e) !== '42501') throw e;
+        oldDb = false; return fresh();
+      });
+    }
+    function meRow() {   // свой профиль целиком; чужие видят только часть столбцов
+      return compat(function () { return api('POST', '/rest/v1/rpc/me_profile', {}); },
+        function () { return api('GET', '/rest/v1/profiles?id=eq.' + sess.user.id + '&select=*').then(function (r) { return r && r[0]; }); });
+    }
     function loadMe() {
       if (!sess) { me = null; return Promise.resolve(null); }
       return Promise.all([
-        api('GET', '/rest/v1/profiles?id=eq.' + sess.user.id + '&select=*'),
+        meRow(),
         api('GET', '/rest/v1/progress?select=key')
       ]).then(function (r) {
-        me = r[0] && r[0][0] ? r[0][0] : null;
+        me = r[0] && r[0].id ? r[0] : null;
         done = {}; (r[1] || []).forEach(function (x) { done[x.key] = true; });
         U.storage.set('sb_me_cache', me ? { id: me.id, me: me, done: done } : null);   // для открытия без интернета
         return me;
@@ -240,7 +258,7 @@
 
     Store.sb = { url: URL, key: KEY, api: api, uid: function () { return sess && sess.user.id; },
       token: function () { return fresh().then(function (x) { return x && x.access_token; }); },
-      rpc: function (name, args, opts) { return api('POST', '/rest/v1/rpc/' + name, args || {}, opts); } };
+      rpc: function (name, args, opts) { return api('POST', '/rest/v1/rpc/' + name, args || {}, opts); }, compat: compat };
 
     /* ссылка из письма «подтверди почту»: Supabase возвращает сюда с #access_token=… — сразу входим */
     function fromLink() {
@@ -424,18 +442,25 @@
             /* имя файла каждый раз новое, поэтому без «x-upsert»: upsert требует ещё и SELECT-правило в Storage, без него — 403 */
             var path = me.id + '/avatar-' + Date.now() + '.jpg';
             var oldUrl = me.avatar_url || '', ownPrefix = URL + '/storage/v1/object/public/avatars/' + me.id + '/';
-            chain = api('POST', '/storage/v1/object/avatars/' + path, dataUrlToBlob(patch.avatar), { raw: true, contentType: 'image/jpeg' })
-              .then(function () { row.avatar_url = URL + '/storage/v1/object/public/avatars/' + path; });
+            /* сначала убираем забытые старые файлы (кроме текущей аватарки): в папке можно держать не больше 5 */
+            chain = api('POST', '/storage/v1/object/list/avatars', { prefix: me.id, limit: 100 }).then(function (list) {
+              var del = (list || []).filter(function (x) { return ownPrefix + x.name !== oldUrl; }).map(function (x) { return me.id + '/' + x.name; });
+              if (del.length) return api('DELETE', '/storage/v1/object/avatars', { prefixes: del });
+            }).catch(function () {}).then(function () {
+              return api('POST', '/storage/v1/object/avatars/' + path, dataUrlToBlob(patch.avatar), { raw: true, contentType: 'image/jpeg' });
+            }).then(function () { row.avatar_url = URL + '/storage/v1/object/public/avatars/' + path; });
             afterSave = function () {   /* старую свою картинку убираем, чтобы не копились (если не вышло — не страшно) */
               if (oldUrl.indexOf(ownPrefix) !== 0) return;
               var oldPath = oldUrl.slice(URL.length + '/storage/v1/object/public/avatars/'.length);
-              if (/^[0-9a-f-]{36}\/avatar-\d+\.jpg$/.test(oldPath)) api('DELETE', '/storage/v1/object/avatars/' + oldPath).catch(function () {});
+              // с телом: DELETE без тела и с JSON-заголовком Storage отклоняет (400), файлы так и копились
+              if (/^[0-9a-f-]{36}\/avatar-\d+\.jpg$/.test(oldPath)) api('DELETE', '/storage/v1/object/avatars', { prefixes: [oldPath] }).catch(function () {});
             };
           } else row.avatar_url = patch.avatar || null;
         }
         return chain.then(function () {
-          return api('PATCH', '/rest/v1/profiles?id=eq.' + me.id, row, { headers: { Prefer: 'return=representation' } });
-        }).then(function (r) { if (r && r[0]) me = r[0]; if (afterSave) afterSave(); emit(); return toPub(me); });
+          return api('PATCH', '/rest/v1/profiles?id=eq.' + me.id, row, { headers: { Prefer: 'return=minimal' } });
+        }).then(meRow)
+          .then(function (r) { if (r && r.id) me = r; if (afterSave) afterSave(); emit(); return toPub(me); });
       }
     };
     Store.progress = {
@@ -453,7 +478,7 @@
           return { added: r.added, xp: r.xp, level: after, leveledUp: after > before };
         }, function (e) {
           // нет сети, сбой сервера или урок ещё не внесён в базу (bad_key до setup.html): очки не теряем — запоминаем и отправим ещё раз позже
-          if (!e || !e.status || e.status >= 500 || /bad_key/.test(e.message || '')) { awardQ(key, { points: points, meta: meta || null }); throw e; }
+          if (!e || !e.status || e.status >= 500 || /bad_key|sc_err_rate/.test(e.message || '')) { awardQ(key, { points: points, meta: meta || null }); throw e; }
           awardQ(key, null); delete done[key]; throw e;
         });
       }
@@ -509,7 +534,7 @@
       }).catch(function () { return []; });
     };
     Store.resolveIssue = function (at, id) {
-      return api('PATCH', '/rest/v1/issues?created_at=eq.' + encodeURIComponent(at), { resolved: true })
+      return api('PATCH', '/rest/v1/issues?id=eq.' + Number(id), { resolved: true })
         .then(function () { document.dispatchEvent(new CustomEvent('issueschange')); });
     };
   })();

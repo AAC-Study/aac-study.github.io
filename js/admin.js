@@ -35,7 +35,10 @@
   var api = Store.mode === 'supabase' ? {
     inviteGet: function () { return sb().rpc('admin_invite_get'); },
     inviteSet: function (code) { return sb().rpc('admin_invite_set', { p_code: code }); },
-    people: function () { return sb().api('GET', '/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at&order=created_at.asc'); },
+    people: function () {   // бан и т. п. видит только админ; на старой базе — прежнее чтение
+      return sb().compat(function () { return sb().rpc('admin_people'); },
+        function () { return sb().api('GET', '/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at&order=created_at.asc'); });
+    },
     ban: function (id, on) { return sb().rpc('admin_ban', { p_user: id, p_on: on }); }
   } : {
     inviteGet: function () { return Promise.resolve(U.storage.get('mock_invite', cfg.MOCK_INVITE_CODE)); },

@@ -90,7 +90,13 @@
         return s || registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) });
       });
     }).then(function (sub) {
-      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua });
+      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua }).catch(function (e) {
+        // адрес этого браузера записан на другой аккаунт (сменили вход) — берём новый адрес, старый перестанет получать пуши
+        if (!e || e.status !== 409) throw e;
+        return sub.unsubscribe().then(function () {
+          return registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(U.storage.get('push_vapid', '')) });
+        }).then(function (s2) { return fn({ action: 'save', sub: s2.toJSON(), lang: lang, ua: ua }); });
+      });
     }).then(function () { synced = (Store.auth.current() || {}).id + '|' + lang; });
   }
   var synced = null;

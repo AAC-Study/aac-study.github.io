@@ -91,13 +91,18 @@
       var keys = [], ok = /^[A-Za-z0-9._-]{1,80}$/;
       (window.LESSON_INDEX || []).forEach(function (l) {
         if (!ok.test(l.id)) return;
-        keys.push('read:' + l.id);
+        keys.push(['read:' + l.id, 0]);
         var L = window.LESSONS[l.id] || {}, tk = L.tasks || {};
-        (tk.teacher || []).concat(tk.ai || []).forEach(function (t) { if (t && ok.test(String(t.id))) keys.push('solve:' + l.id + ':' + t.id); });
+        /* уровень задачи (AI-задачи 1–3) — база по нему считает очки, браузеру не верит */
+        (tk.teacher || []).concat(tk.ai || []).forEach(function (t) {
+          if (t && ok.test(String(t.id))) keys.push(['solve:' + l.id + ':' + t.id, Math.max(0, Math.min(3, parseInt(t.level, 10) || 0))]);
+        });
       });
+      var seen = {};
+      keys = keys.filter(function (k) { if (seen[k[0]]) return false; seen[k[0]] = 1; return true; });   // один ключ — одна строка (иначе on conflict падает)
       if (!keys.length) { files.keys = ''; return; }
-      files.keys = '\n\n-- за что дают очки (' + keys.length + ')\ndelete from public.award_keys;\ninsert into public.award_keys(key) values\n' +
-        keys.map(function (k) { return "  ('" + k + "')"; }).join(',\n') + '\non conflict do nothing;\n';
+      files.keys = '\n\n-- за что дают очки (' + keys.length + ')\ndelete from public.award_keys;\ninsert into public.award_keys(key, lvl) values\n' +
+        keys.map(function (k) { return "  ('" + k[0] + "', " + k[1] + ")"; }).join(',\n') + '\non conflict (key) do update set lvl = excluded.lvl;\n';
     });
   }
   /* домашние задания для напоминаний + расписание: раз в 10 минут база сама зовёт функцию push (action hw_tick) */
@@ -114,6 +119,8 @@
       }
       var C = window.APP_CONFIG || {}, url = String(C.SUPABASE_URL || ''), key = String(C.SUPABASE_ANON_KEY || '');
       if (/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(url) && /^[A-Za-z0-9._-]+$/.test(key)) {
+        /* адрес проекта: аватарка в профиле — только ссылка на наш бакет */
+        out += "\n-- адрес проекта\ninsert into public.app_secrets(key, value) values ('api_url', '" + url + "') on conflict (key) do update set value = excluded.value;\n";
         out += "\n-- расписание напоминаний (если расширения недоступны — просто пропускаем, остальное уже готово)\n" +
           "do $cron$ begin\n" +
           "  create extension if not exists pg_net with schema extensions;\n" +

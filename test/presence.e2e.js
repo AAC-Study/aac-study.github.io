@@ -38,7 +38,8 @@ async function step(name, fn) {
       const u = new URL(r.request().url()); calls.push(u.pathname);
       const j = o => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
       if (u.pathname === '/auth/v1/user') return j({ id: 'u1', email: 'a@gmail.com' });
-      if (u.pathname === '/rest/v1/profiles') return j([{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }].concat(/id=eq/.test(u.search) ? [] : [{ id: 'u2', name: 'Bob', role: 'student', xp: 0, prefs: {}, frame: 'none' }]));
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j({ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
+      if (u.pathname === '/rest/v1/profiles') return j([{ id: 'u1', name: 'A', role: 'student', xp: 0, pub_prefs: {}, frame: 'none' }, { id: 'u2', name: 'Bob', role: 'student', xp: 0, pub_prefs: {}, frame: 'none' }]);
       if (u.pathname === '/rest/v1/rpc/sc_presence') return j([{ id: 'u2', last_seen: new Date().toISOString() }]);
       if (u.pathname === '/rest/v1/rpc/sc_people') return j([{ user_id: 'u2', name: 'Bob', avatar_url: null, frame: 'none', xp: 0, prefs: {}, rel: 'friend', pinned: false }]);
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(null);

@@ -196,8 +196,8 @@
     if (mk.blocked) return 'blocked';
     if (f.friends[other]) return 'friend';
     if (f.incoming[other]) return 'incoming';
+    if (f.outgoing[other]) return 'outgoing';   // удалённому уже отправлена заявка — показываем как заявку
     if (mk.removed) return 'removed';
-    if (f.outgoing[other]) return 'outgoing';
     return 'none';
   }
   function buildPeople(me, users, f) {
@@ -727,11 +727,14 @@
   function rpc(name, args) { return sb().rpc(name, args || {}); }
   var profCache = null, profAt = 0;
   function sbUser(p) {
-    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: p.prefs || {} };
+    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: p.pub_prefs || p.prefs || {} };
   }
   function profiles(force) {
     if (!force && profCache && Date.now() - profAt < 30000) return Promise.resolve(profCache);
-    return api('GET', '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,prefs&order=created_at.asc').then(function (rows) {
+    // pub_prefs — та часть prefs, что видна всем (титул, стиль ника и сообщений)
+    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}&order=created_at.asc';
+    return sb().compat(function () { return api('GET', q.replace('{p}', 'pub_prefs')); },
+      function () { return api('GET', q.replace('{p}', 'prefs')); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
       var m = {}; (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
       profCache = m; profAt = Date.now(); return m;
     });
@@ -808,7 +811,13 @@
     accept: function (from) { return rpc('sc_friend_accept', { p_from: from }); },
     decline: function (from) { return rpc('sc_friend_decline', { p_from: from }); },
     unfriend: function (other) { return rpc('sc_friend_remove', { p_other: other }); },
-    restore: function (other) { return rpc('sc_friend_restore', { p_other: other }); },
+    restore: function (other) {
+      // «вернуть» без согласия — только 10 минут после удаления; позже та же кнопка шлёт обычную заявку
+      return rpc('sc_friend_restore', { p_other: other }).catch(function (e) {
+        if (normErr(e).code !== 'sc_err_restore_late') throw e;
+        return rpc('sc_friend_request', { p_to: other });
+      });
+    },
     block: function (other, on) { return rpc('sc_block', { p_other: other, p_on: on !== false }); },
     pinUser: function (other, on) { return rpc('sc_pin_user', { p_other: other, p_on: on !== false }); },
 
@@ -859,7 +868,8 @@
       if (kind === 'photo' || kind === 'file') {
         path = chatId + '/' + me + '/' + Date.now() + '-' + rnd() + '.' + (kind === 'photo' ? 'jpg' : extOf(p.file && p.file.name));
         var blob = kind === 'photo' ? dataUrlToBlob(p.photo) : (p.file.blob || dataUrlToBlob(p.file.data));
-        up = api('POST', '/storage/v1/object/chat/' + path, blob, { raw: true, contentType: kind === 'photo' ? 'image/jpeg' : (blob.type || 'application/octet-stream') });
+        // файл — всегда как application/octet-stream: бакет не принимает типы, которые браузер открыл бы как страницу (SVG/HTML)
+        up = api('POST', '/storage/v1/object/chat/' + path, blob, { raw: true, contentType: kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' });
       }
       var row = { chat_id: chatId, kind: kind, body: p.body || null, reply_to: p.reply_to || null };
       if (path) row.media_path = path;
@@ -867,7 +877,7 @@
       return up.then(function () {
         return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } });
       }).then(function (r) { return sbMsg((r || [])[0] || {}, []); }, function (e) {
-        if (path) api('DELETE', '/storage/v1/object/chat/' + path).catch(function () {});
+        if (path) api('DELETE', '/storage/v1/object/chat', { prefixes: [path] }).catch(function () {});   // DELETE без тела Storage не принимает (JSON-заголовок)
         throw e;
       });
     },
@@ -881,7 +891,8 @@
     removeMsg: function (msg) {
       var id = typeof msg === 'object' ? msg.id : msg;
       return rpc('sc_delete_message', { p_msg: id }).then(function () {
-        if (msg && msg.media && msg.sender_id === myId()) api('DELETE', '/storage/v1/object/chat/' + msg.media).catch(function () {});
+        // файл тоже убираем: автору или админу с правом «удалять» это разрешает база (не вышло — уберёт ночная уборка)
+        if (msg && msg.media) api('DELETE', '/storage/v1/object/chat', { prefixes: [msg.media] }).catch(function () {});
         return true;
       });
     },
@@ -1364,7 +1375,8 @@
       sc_err_title: 'צריך שם לקבוצה (עד 64 תווים)', sc_err_empty: 'ההודעה ריקה', sc_err_too_long: 'ההודעה ארוכה מדי',
       sc_err_locked: 'הסגנון עוד נעול', sc_err_storage_full: 'אין מקום בדפדפן (מצב ניסיון). מחקו תמונות ישנות.',
       sc_support: 'תמיכה', sc_support_from: 'תמיכה · {name}', sc_support_sub: 'מנהלי האתר רואים את ההודעות כאן',
-      sc_err_not_image: 'זו לא תמונה', sc_err_file_big: 'הקובץ גדול מדי (עד {n} MB)'
+      sc_err_not_image: 'זו לא תמונה', sc_err_file_big: 'הקובץ גדול מדי (עד {n} MB)',
+      sc_err_day_limit: 'הגעת למגבלת ההודעות להיום. אפשר לכתוב שוב מחר', sc_err_restore_late: 'עבר הזמן להחזרה. שלחו בקשת חברות', sc_err_bad_name: 'אי אפשר להשתמש בכינוי הזה'
     },
     ru: {
       sc_styles_static: 'Стили', sc_styles_anim: 'Анимированные стили', sc_lv_n: 'Ур. {n}', sc_sample_hi: 'Привет! 👋',
@@ -1383,7 +1395,8 @@
       sc_err_title: 'Нужно название группы (до 64 символов)', sc_err_empty: 'Пустое сообщение', sc_err_too_long: 'Слишком длинное сообщение',
       sc_err_locked: 'Этот стиль ещё закрыт', sc_err_storage_full: 'В браузере нет места (пробный режим). Удали старые фото.',
       sc_support: 'Поддержка', sc_support_from: 'Поддержка · {name}', sc_support_sub: 'Здесь сообщения видят админы сайта',
-      sc_err_not_image: 'Это не картинка', sc_err_file_big: 'Файл слишком большой (до {n} МБ)'
+      sc_err_not_image: 'Это не картинка', sc_err_file_big: 'Файл слишком большой (до {n} МБ)',
+      sc_err_day_limit: 'На сегодня лимит сообщений исчерпан. Можно снова завтра', sc_err_restore_late: 'Вернуть уже нельзя. Отправь заявку в друзья', sc_err_bad_name: 'Такой ник нельзя'
     },
     en: {
       sc_styles_static: 'Styles', sc_styles_anim: 'Animated styles', sc_lv_n: 'Lv {n}', sc_sample_hi: 'Hi there! 👋',
@@ -1402,7 +1415,8 @@
       sc_err_title: 'The group needs a name (up to 64 characters)', sc_err_empty: 'The message is empty', sc_err_too_long: 'The message is too long',
       sc_err_locked: 'This style is still locked', sc_err_storage_full: 'Browser storage is full (demo mode). Delete old photos.',
       sc_support: 'Support', sc_support_from: 'Support · {name}', sc_support_sub: 'Site admins see messages here',
-      sc_err_not_image: 'That is not an image', sc_err_file_big: 'The file is too big (up to {n} MB)'
+      sc_err_not_image: 'That is not an image', sc_err_file_big: 'The file is too big (up to {n} MB)',
+      sc_err_day_limit: 'You reached today’s message limit. You can write again tomorrow', sc_err_restore_late: 'Too late to restore. Send a friend request', sc_err_bad_name: 'This nickname is not allowed'
     }
   });
 })();
