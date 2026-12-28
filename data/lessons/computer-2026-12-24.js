@@ -178,6 +178,24 @@ window.LESSONS["computer-2026-12-24"] = {
       }
     },
     {
+      "kind": "board",
+      "title": {
+        "he": "איך פתרנו בכיתה",
+        "ru": "Как решали в классе",
+        "en": "How we solved it in class"
+      },
+      "text": {
+        "he": "1. בתרגיל 2 שמים ב־`SI` את הכתובת `600H`: `mov si,600h`. אחר כך `mov [si],al` כותב לתא `600H`, ו־`mov [si+1],al` כותב לתא הבא, `601H`. ה־`SI` עצמו לא זז: הוא נשאר `600H`.\n2. אי אפשר לעבוד עם שני תאי זיכרון באותה פקודה: `mov [600h],[400h]` לא עובר. קודם מעבירים תא אחד לרגיסטר (`mov ax,[400h]`), ואז עובדים עם הרגיסטר.\n3. בכל תרגיל יש קפיצה נוספת: אם התנאי לא מתקיים, עושים את הפעולות של \"לא\" וקופצים לסוף. אם מתקיים, עושים את הפעולה של \"כן\".\n4. בשבוע הבא מתחילים לולאות.\n```\nmov si,600h\nmov al,0\nmov [si],al\nmov [si+1],al\nret\n```",
+        "ru": "1. В задании 2 кладём в SI адрес 600H: mov si,600h. Потом mov [si],al пишет в ячейку 600H, а mov [si+1],al пишет в следующую, 601H. Сам SI не двигается: он остаётся 600H.\n2. Нельзя работать с двумя ячейками памяти в одной команде: mov [600h],[400h] не пройдёт. Сначала одну ячейку переносим в регистр (mov ax,[400h]), потом работаем с регистром.\n3. В каждом задании есть ещё один переход: если условие не выполнено, делаем действия ветки «нет» и прыгаем в конец. Если выполнено, делаем действие ветки «да».\n4. На следующей неделе начинаем циклы.\n```\nmov si,600h\nmov al,0\nmov [si],al\nmov [si+1],al\nret\n```",
+        "en": "1. In exercise 2 we put the address 600H in SI: mov si,600h. Then mov [si],al writes to cell 600H, and mov [si+1],al writes to the next cell, 601H. SI itself does not move: it stays 600H.\n2. You cannot use two memory cells in one command: mov [600h],[400h] does not work. First move one cell into a register (mov ax,[400h]), then work with the register.\n3. Every exercise has one more jump: if the condition is false, do the \"no\" actions and jump to the end. If it is true, do the \"yes\" action.\n4. Next week we start loops.\n```\nmov si,600h\nmov al,0\nmov [si],al\nmov [si+1],al\nret\n```"
+      },
+      "why": {
+        "he": "מה שבתוך `[ ]` הוא כתובת של תא. `[si+1]` = \"התא שאחרי הכתובת שב־`SI`\". כך כותבים לשני תאים בלי לשנות את `SI`.",
+        "ru": "То, что внутри [ ], это адрес ячейки. [si+1] = «ячейка после адреса из SI». Так пишем в две ячейки и не меняем SI.",
+        "en": "What is inside [ ] is a cell address. [si+1] = \"the cell after the address in SI\". That is how we write two cells without changing SI."
+      }
+    },
+    {
       "kind": "tip",
       "title": {
         "he": "טעויות נפוצות בתרגילים",
@@ -937,6 +955,123 @@ window.LESSONS["computer-2026-12-24"] = {
             "he": "תשובה: 9",
             "ru": "Ответ: 9",
             "en": "Answer: 9"
+          }
+        ]
+      },
+      {
+        "id": "a8",
+        "label": {
+          "he": "שני תאי זיכרון",
+          "ru": "Две ячейки памяти",
+          "en": "Two memory cells"
+        },
+        "kind": "choice",
+        "text": {
+          "he": "איזו שורה לא תעבוד?",
+          "ru": "Какая строка не сработает?",
+          "en": "Which line will not work?"
+        },
+        "options": [
+          "mov ax,[400h]",
+          "add ax,[380h]",
+          "mov [600h],[400h]",
+          "mov [600h],al"
+        ],
+        "example": {
+          "he": "במקום `mov [700h],[300h]` כותבים שתי שורות: `mov al,[300h]` ואז `mov [700h],al`.",
+          "ru": "Вместо mov [700h],[300h] пишем две строки: mov al,[300h], потом mov [700h],al.",
+          "en": "Instead of mov [700h],[300h] write two lines: mov al,[300h], then mov [700h],al."
+        },
+        "answer": {
+          "index": 2
+        },
+        "hints": [
+          {
+            "he": "בכמה מהשורות יש שני תאי זיכרון (שני זוגות `[ ]`)?",
+            "ru": "В какой строке две ячейки памяти (две пары [ ])?",
+            "en": "Which line has two memory cells (two pairs of [ ])?"
+          }
+        ],
+        "solution": [
+          {
+            "he": "`mov ax,[400h]`: תא → רגיסטר ✅",
+            "ru": "mov ax,[400h]: ячейка → регистр ✅",
+            "en": "mov ax,[400h]: cell → register ✅"
+          },
+          {
+            "he": "`add ax,[380h]`: רגיסטר + תא ✅",
+            "ru": "add ax,[380h]: регистр + ячейка ✅",
+            "en": "add ax,[380h]: register + cell ✅"
+          },
+          {
+            "he": "`mov [600h],[400h]`: תא → תא ❌",
+            "ru": "mov [600h],[400h]: ячейка → ячейка ❌",
+            "en": "mov [600h],[400h]: cell → cell ❌"
+          },
+          {
+            "he": "תשובה: `mov [600h],[400h]`",
+            "ru": "Ответ: mov [600h],[400h]",
+            "en": "Answer: mov [600h],[400h]"
+          }
+        ]
+      },
+      {
+        "id": "a9",
+        "label": {
+          "he": "הכתובת שברגיסטר",
+          "ru": "Адрес в SI",
+          "en": "The address in SI"
+        },
+        "kind": "choice",
+        "text": {
+          "he": "מה נכון אחרי התוכנית?\n```\nmov si,600h\nmov al,5\nmov [si+1],al\nret\n```",
+          "ru": "Что верно после программы?\n```\nmov si,600h\nmov al,5\nmov [si+1],al\nret\n```",
+          "en": "What is true after the program?\n```\nmov si,600h\nmov al,5\nmov [si+1],al\nret\n```"
+        },
+        "options": [
+          {
+            "he": "`SI = 600H`, ובתא `601H` יש 5",
+            "ru": "SI = 600H, и в ячейке 601H 5",
+            "en": "SI = 600H, and cell 601H holds 5"
+          },
+          {
+            "he": "`SI = 601H`, ובתא `601H` יש 5",
+            "ru": "SI = 601H, и в ячейке 601H 5",
+            "en": "SI = 601H, and cell 601H holds 5"
+          },
+          {
+            "he": "`SI = 600H`, ובתא `600H` יש 5",
+            "ru": "SI = 600H, и в ячейке 600H 5",
+            "en": "SI = 600H, and cell 600H holds 5"
+          }
+        ],
+        "example": {
+          "he": "`mov si,300h` ואז `mov [si],al`: ה־`AL` נכתב לתא `300H`, ו־`SI` נשאר `300H`.",
+          "ru": "mov si,300h, потом mov [si],al: AL пишется в ячейку 300H, а SI остаётся 300H.",
+          "en": "mov si,300h then mov [si],al: AL is written to cell 300H, and SI stays 300H."
+        },
+        "answer": {
+          "index": 0
+        },
+        "hints": [
+          {
+            "he": "`[si+1]` משנה את `SI` או רק בוחר תא?",
+            "ru": "[si+1] меняет SI или только выбирает ячейку?",
+            "en": "Does [si+1] change SI or only pick a cell?"
+          }
+        ],
+        "solution": [
+          "mov si,600h → SI = 600H",
+          "mov al,5 → AL = 5",
+          {
+            "he": "`[si+1]` = התא `601H` → בו 5",
+            "ru": "[si+1] = ячейка 601H → в ней 5",
+            "en": "[si+1] = cell 601H → it gets 5"
+          },
+          {
+            "he": "`SI` לא השתנה: `600H`",
+            "ru": "SI не изменился: 600H",
+            "en": "SI did not change: 600H"
           }
         ]
       }
