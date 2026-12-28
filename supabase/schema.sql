@@ -266,11 +266,19 @@ end $b$;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
 -- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час.
 -- Это быстрая проверка; точный подсчёт (и одновременные загрузки) — в триггере storage_quota (social.sql).
+-- Загрузка только обычным запросом (как на сайте). Незаконченные загрузки по частям (TUS /upload/resumable, S3 multipart)
+-- в базе не видны и в лимиты не попадают: 70 начатых по 10 МБ при лимите 60 (круг 9, S1). Ключ service_role (панель) — можно.
+create or replace function public.sc_upload_route_ok() returns boolean
+language sql stable set search_path = public, pg_temp as $$
+  select coalesce(auth.role(), '') not in ('authenticated', 'anon')
+      or not (coalesce(current_setting('storage.operation', true), '') ~ '^storage\.(tus|s3)\.'
+              or coalesce(current_setting('request.path', true), '') ~ '(^|/)(upload/resumable|s3)(/|$)');
+$$;
 -- plpgsql: me_ok и banned появляются ниже по файлу
 create or replace function public.avatar_upload_ok() returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
-  return public.me_ok()
+  return public.me_ok() and public.sc_upload_route_ok()
      and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
             and (storage.foldername(o.name))[1] = auth.uid()::text) < 5
      and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
@@ -632,7 +640,7 @@ begin
         end if;
       exception when others then null;   -- нет таблицы/прав — обычное правило
       end;
-      if last is not null then raise exception 'pass_cooldown'; end if;
+      if last is not null then raise exception 'pass_cooldown' using errcode = 'PT429'; end if;   -- PTxxx: 429 вместо 500 (круг 9, S3)
     end if;
     insert into public.pass_changes(user_id, changed_at) values (new.id, now())
       on conflict (user_id) do update set changed_at = excluded.changed_at;

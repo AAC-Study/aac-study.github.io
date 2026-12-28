@@ -399,12 +399,14 @@ Deno.serve(async (req) => {
     if (action === "social") {   // заявка в друзья, принятая заявка, добавление в группу
       const rows: { id: number; user_id: string; kind: string; chat_id: string | null }[] =
         await db(`sc_notifications?actor_id=eq.${uid}&created_at=gt.${ago(5 * 60e3)}&select=id,user_id,kind,chat_id`);
-      // «добавил в группу» — не чаще раза в час на пару человек и группу: «добавить–выгнать» по кругу слало пуш каждый раз (круг 6)
-      const pair = (r: { user_id: string; chat_id: string | null }) => `a:${uid}:${r.user_id}:${r.chat_id}`;
-      const added = rows.filter((r) => r.kind === "added");
-      if (added.length) await db(`push_log?key=in.(${added.map((r) => `"${pair(r)}"`).join(",")})&at=lt.${ago(3600e3)}`, { method: "DELETE" });
-      const got = await claim(rows.map((r) => `n:${r.id}`).concat(added.map(pair)));
-      const todo = rows.filter((r) => got.has(`n:${r.id}`) && (r.kind !== "added" || got.has(pair(r))));
+      // «добавил в группу» и «заявка в друзья» — не чаще раза в час на пару человек (и группу): «добавить–выгнать»
+      // и «заявка–отмена» по кругу слали пуш каждый раз (круги 6 и 9)
+      const pair = (r: { user_id: string; kind: string; chat_id: string | null }) =>
+        r.kind === "added" ? `a:${uid}:${r.user_id}:${r.chat_id}` : `r:${uid}:${r.user_id}`;
+      const once = rows.filter((r) => r.kind === "added" || r.kind === "request");
+      if (once.length) await db(`push_log?key=in.(${once.map((r) => `"${pair(r)}"`).join(",")})&at=lt.${ago(3600e3)}`, { method: "DELETE" });
+      const got = await claim(rows.map((r) => `n:${r.id}`).concat(once.map(pair)));
+      const todo = rows.filter((r) => got.has(`n:${r.id}`) && (r.kind === "accepted" || got.has(pair(r))));
       if (!todo.length) return json({ sent: 0 });
       const name = await nameOf(uid);
       const chatIds = [...new Set(todo.map((r) => r.chat_id).filter(Boolean))];

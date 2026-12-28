@@ -1129,6 +1129,40 @@ step('R4 legacy issue over 4.5 MB and legacy push subscriptions: setup trims or 
   admin("update public.issues set resolved = true where id = " + iss);
   ok(A, "select public.admin_ban(" + q(u) + ", true)"); ok(A, "select public.admin_ban(" + q(u) + ", false)");
 });
+step('S1 uploads in parts (TUS, S3 multipart) are refused for site users: unfinished ones were not counted in the limits', function () {
+  const x = newUser('S1 x'); befriend(P.p, x); const dm = ok(P.p, rpc('sc_open_direct', q(x)));
+  const ctx = function (op, pth) { return "select set_config('request.jwt.claim.role', 'authenticated', false), set_config('storage.operation', '" + op + "', false), set_config('request.path', '" + pth + "', false) \\g /dev/null\n"; };
+  const ins = function (b, n) { return "insert into storage.objects(bucket_id, name, metadata) values ('" + b + "', " + q(n) + ", '{\"size\": 10, \"mimetype\": \"image/jpeg\"}')"; };
+  fails(x, ctx('storage.tus.upload.create', '/upload/resumable') + ins('chat', dm + '/' + x + '/t.jpg'), 'sc_err_generic');
+  fails(x, ctx('storage.tus.upload.create', '/upload/resumable') + ins('avatars', x + '/t.jpg'), 'sc_err_generic');
+  fails(x, ctx('', '/upload/resumable/abc') + ins('avatars', x + '/t2.jpg'), 'sc_err_generic');   // старый Storage без storage.operation
+  fails(x, ctx('storage.s3.multipart.create', '/s3/chat/x') + ins('chat', dm + '/' + x + '/t3.jpg'), 'sc_err_generic');
+  assert.strictEqual(ok(x, ctx('storage.tus.upload.create', '/upload/resumable') + "select public.avatar_upload_ok()::text || public.sc_can_upload(" + q(dm) + ")::text"), 'falsefalse', 'policy pre-checks refuse too');
+  assert.strictEqual(ok(x, ctx('storage.object.upload', '/object/chat/' + dm + '/' + x + '/ok.jpg') + "select public.avatar_upload_ok()::text || public.sc_can_upload(" + q(dm) + ")::text"), 'truetrue', 'a plain upload is fine');
+  ok(x, ctx('storage.object.upload', '/object/chat/' + dm + '/' + x + '/ok.jpg') + ins('chat', dm + '/' + x + '/ok.jpg'));
+  psql(['-d', DB], "select set_config('request.jwt.claim.role', 'service_role', false), set_config('storage.operation', 'storage.tus.upload.create', false) \\g /dev/null\n" + ins('avatars', x + '/svc.jpg'));   // панель (service_role) — можно
+});
+step('S3 second password change within 24 h: error code PT429 (Auth answers 429 with the text, not 500)', function () {
+  const u = newUser('S3 pw');
+  admin("update auth.users set encrypted_password = 'h1' where id = " + q(u)); admin("update auth.users set encrypted_password = 'h2' where id = " + q(u));
+  let err = '';
+  try { psql(['-d', DB], "\\set VERBOSITY verbose\nupdate auth.users set encrypted_password = 'h3' where id = " + q(u)); } catch (e) { err = String(e.stderr || e.message); }
+  assert.ok(/PT429/.test(err) && /pass_cooldown/.test(err), err || 'allowed');
+});
+step('S12 direct chat: no file uploads after block (either way) or unfriend, like messages; support chat unchanged', function () {
+  const x = newUser('S12 x'), y = newUser('S12 y'); befriend(x, y); const dm = ok(x, rpc('sc_open_direct', q(y)));
+  const can = function (u, c) { return ok(u, "select public.sc_can_upload(" + q(c) + ")::text"); };
+  assert.strictEqual(can(x, dm), 'true');
+  ok(y, rpc('sc_block', q(x) + ', true'));
+  assert.strictEqual(can(x, dm) + can(y, dm), 'falsefalse', 'blocked either way');
+  fails(x, "insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/b.jpg') + ")", 'row-level security');
+  ok(y, rpc('sc_block', q(x) + ', false'));
+  assert.strictEqual(can(x, dm), 'true', 'unblocked, still friends');
+  ok(x, rpc('sc_friend_remove', q(y)));
+  assert.strictEqual(can(x, dm) + can(y, dm), 'falsefalse', 'unfriended');
+  const sup = ok(x, rpc('sc_support_open', ''));
+  assert.strictEqual(can(x, sup), 'true', 'support chat unchanged');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

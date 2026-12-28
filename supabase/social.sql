@@ -472,11 +472,14 @@ $$;
 create or replace function public.sc_can_upload(p_chat uuid) returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
-  if auth.uid() is null or not public.me_ok() then return false; end if;
+  if auth.uid() is null or not public.me_ok() or not public.sc_upload_route_ok() then return false; end if;
   return exists(
     select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
     where m.chat_id = p_chat and m.user_id = auth.uid()
-      and (c.kind in ('direct', 'support') or m.role in ('owner', 'admin') or (
+      -- личный чат — как для сообщения: только с другом и без блокировки (после «заблокировать» файлы шли дальше, круг 9)
+      and (c.kind = 'support' or (c.kind = 'direct' and exists(select 1 from public.chat_members o where o.chat_id = c.id
+             and o.user_id <> auth.uid() and public.sc_are_friends(auth.uid(), o.user_id) and not public.sc_blocked_either(auth.uid(), o.user_id)))
+        or (c.kind = 'group' and m.role in ('owner', 'admin')) or (c.kind = 'group' and
         not c.only_admins and (m.restricted_until is null or m.restricted_until <= now()) and (c.p_photos or c.p_files))))
   -- защита от спама файлами (04.11): не больше 60 файлов в час и ~300 МБ всего от одного человека
   and (select count(*) from storage.objects o where o.bucket_id = 'chat'
@@ -1276,6 +1279,7 @@ begin
   -- Коды: Storage отвечает 4xx с нашим текстом только на 42501 (403) и 22P02 (400), на остальные — 500 без текста (круг 7)
   -- Тип и размер — по настройкам бакета, для любой записи: загрузка, замена, копия, перенос, правка metadata.
   -- Storage сам проверяет их только при загрузке (копией клали text/html в chat и PDF в avatars, круги 3–4).
+  if not public.sc_upload_route_ok() then raise exception 'sc_err_generic' using errcode = '42501'; end if;   -- TUS/S3 (круг 9, S1)
   -- Пустые metadata — это проверка прав до загрузки; у настоящей записи они есть.
   if new.metadata is not null then
     select bk.allowed_mime_types, bk.file_size_limit into b from storage.buckets bk where bk.id = new.bucket_id;

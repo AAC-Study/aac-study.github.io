@@ -517,7 +517,8 @@
           if (st.closed) return;
           enable(true);
           save.querySelector('.av__save-l').textContent = tt('av_save');
-          var c = window.Social && Social.normErr(e).code;   // лимит из базы — своим текстом (круг 7); отказ RLS старой базы — это лимит, а не «нет прав» (круг 8)
+          var c = window.Social && Social.normErr(e).code;   // лимит из базы — своим текстом (круг 7); отказ RLS старой базы — это лимит, а не «нет прав» (круги 8–9)
+          if (c === 'sc_err_no_rights' && window.Store && Store.sb && Store.sb.oldDb && Store.sb.oldDb()) c = 'sc_err_upload_rate';
           msgSlot.innerHTML = ''; msgSlot.appendChild(msgBox({ kind: 'bad', text: c && ['sc_err_generic', 'err_network', 'sc_err_no_rights'].indexOf(c) < 0 ? tt(c) : tt('av_err_save') }));
         });
       }

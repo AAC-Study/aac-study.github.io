@@ -191,6 +191,19 @@ await step('round 6: "added to group" push — at most once per hour for the sam
   assert.strictEqual(W.sent.length, 3, 'after an hour it may come again');
   W.notes = null; W.now = null;
 });
+await step('round 9: friend request push — at most once per hour per sender and person; "accepted" is not limited', async () => {
+  reset(); W.subs = [sub('f1', 'ru'), sub('f2', 'ru')]; W.now = new RealDate('2026-11-04T09:00:00Z');
+  const social = () => handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'social' }) }));
+  W.notes = [{ id: 11, user_id: 'f1', kind: 'request', chat_id: null }]; await social();
+  assert.strictEqual(W.sent.length, 1);
+  W.now = new RealDate('2026-11-04T09:05:00Z'); W.notes = [{ id: 12, user_id: 'f1', kind: 'request', chat_id: null }]; await social();
+  assert.strictEqual(W.sent.length, 1, 'request, cancel, request again within the hour: no second push');
+  W.notes = [{ id: 13, user_id: 'f2', kind: 'request', chat_id: null }, { id: 14, user_id: 'f1', kind: 'accepted', chat_id: null }]; await social();
+  assert.strictEqual(W.sent.length, 3, 'another person is a new push; accepted still comes');
+  W.now = new RealDate('2026-11-04T10:10:00Z'); W.notes = [{ id: 15, user_id: 'f1', kind: 'request', chat_id: null }]; await social();
+  assert.strictEqual(W.sent.length, 4, 'after an hour it may come again');
+  W.notes = null; W.now = null;
+});
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
