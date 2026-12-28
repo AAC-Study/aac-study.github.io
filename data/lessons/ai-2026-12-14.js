@@ -11,9 +11,9 @@ window.LESSONS["ai-2026-12-14"] = {
     "en": "Skills: fixed instructions for the AI"
   },
   "summary": {
-    "he": "איך יוצרים סקיל ב־`Gemini` (התאמה אישית ← סקילים ← יצירה), איך מפעילים אותו עם `@` או `/`, נקודות עצירה, הסקיל `Java Debug Mentor` מהשקף ותרגיל הבית: מאמן אלגוריתמים עם טבלת מעקב ומקרי קצה.",
-    "ru": "Как создать скил в Gemini (Персонализация → Скилы → Создать), как вызвать его через @ или /, точки остановки, скил Java Debug Mentor со слайда и домашнее задание: тренер алгоритмов с таблицей трассировки и крайними случаями.",
-    "en": "How to create a skill in Gemini (Personalization → Skills → Create), how to call it with @ or /, stop points, the Java Debug Mentor skill from the slide, and the homework: an algorithm coach with a trace table and edge cases."
+    "he": "איך יוצרים סקיל ב־`Gemini` (התאמה אישית ← סקילים ← יצירה), איך מפעילים אותו עם `@` או `/`, נקודות עצירה, הסקיל `Java Debug Mentor` מהשקף ותרגיל הבית: מאמן אלגוריתמים עם טבלת מעקב ומקרי קצה. בקרוב יתווסף עוד.",
+    "ru": "Как создать скил в Gemini (Персонализация → Скилы → Создать), как вызвать его через @ или /, точки остановки, скил Java Debug Mentor со слайда и домашнее задание: тренер алгоритмов с таблицей трассировки и крайними случаями. Скоро ещё дополнится.",
+    "en": "How to create a skill in Gemini (Personalization → Skills → Create), how to call it with @ or /, stop points, the Java Debug Mentor skill from the slide, and the homework: an algorithm coach with a trace table and edge cases. More coming soon."
   },
   "timeline": [
     {

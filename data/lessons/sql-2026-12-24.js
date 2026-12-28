@@ -11,9 +11,9 @@ window.LESSONS["sql-2026-12-24"] = {
     "en": "Foreign key: customers and orders"
   },
   "summary": {
-    "he": "טבלת אב `lekochot` וטבלת בן `hazmanot`, מפתח זר שמצביע על המפתח הראשי, מה קורה כשמוסיפים הזמנה ללקוח שלא קיים או מוחקים לקוח שיש לו הזמנות, ושאילתות עם `inner join`, `count` ו־`group by`.",
-    "ru": "Таблица-родитель lekochot и таблица-ребёнок hazmanot, внешний ключ, который указывает на первичный ключ, что будет, если добавить заказ несуществующему клиенту или удалить клиента с заказами, и запросы с inner join, count и group by.",
-    "en": "A parent table lekochot and a child table hazmanot, a foreign key that points to the primary key, what happens when you add an order for a customer who does not exist or delete a customer who has orders, and queries with inner join, count and group by."
+    "he": "טבלת אב `lekochot` וטבלת בן `hazmanot`, מפתח זר שמצביע על המפתח הראשי, מה קורה כשמוסיפים הזמנה ללקוח שלא קיים או מוחקים לקוח שיש לו הזמנות, ושאילתות עם `inner join`, `count` ו־`group by`. בקרוב יתווסף עוד.",
+    "ru": "Таблица-родитель lekochot и таблица-ребёнок hazmanot, внешний ключ, который указывает на первичный ключ, что будет, если добавить заказ несуществующему клиенту или удалить клиента с заказами, и запросы с inner join, count и group by. Скоро ещё дополнится.",
+    "en": "A parent table lekochot and a child table hazmanot, a foreign key that points to the primary key, what happens when you add an order for a customer who does not exist or delete a customer who has orders, and queries with inner join, count and group by. More coming soon."
   },
   "timeline": [
     {

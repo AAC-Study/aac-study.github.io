@@ -11,9 +11,9 @@ window.LESSONS["computer-2026-12-24"] = {
     "en": "Conditions: CMP and the jumps JMP, JE, JG and more"
   },
   "summary": {
-    "he": "איך שואלים שאלה באסמבלר: `cmp` משווה, קפיצה מותנית (`je` `jne` `jg` `jl` `jge` `jz` `jnz`) בוחרת לאן להמשיך, ו־`jmp` קופץ תמיד. שתי דוגמאות מהלוח, תבנית \"אם / אחרת\", ושלושת התרגילים מהשקף עם תאי זיכרון.",
-    "ru": "Как задать вопрос на ассемблере: cmp сравнивает, условный переход (je jne jg jl jge jz jnz) выбирает, куда идти дальше, а jmp прыгает всегда. Два примера с доски, шаблон «если / иначе» и три задания со слайда с ячейками памяти.",
-    "en": "How to ask a question in assembly: cmp compares, a conditional jump (je jne jg jl jge jz jnz) picks where to go next, and jmp always jumps. Two board examples, the \"if / else\" template, and the three slide exercises with memory cells."
+    "he": "איך שואלים שאלה באסמבלר: `cmp` משווה, קפיצה מותנית (`je` `jne` `jg` `jl` `jge` `jz` `jnz`) בוחרת לאן להמשיך, ו־`jmp` קופץ תמיד. שתי דוגמאות מהלוח, תבנית \"אם / אחרת\", ושלושת התרגילים מהשקף עם תאי זיכרון. בקרוב יתווסף עוד.",
+    "ru": "Как задать вопрос на ассемблере: cmp сравнивает, условный переход (je jne jg jl jge jz jnz) выбирает, куда идти дальше, а jmp прыгает всегда. Два примера с доски, шаблон «если / иначе» и три задания со слайда с ячейками памяти. Скоро ещё дополнится.",
+    "en": "How to ask a question in assembly: cmp compares, a conditional jump (je jne jg jl jge jz jnz) picks where to go next, and jmp always jumps. Two board examples, the \"if / else\" template, and the three slide exercises with memory cells. More coming soon."
   },
   "timeline": [
     {
