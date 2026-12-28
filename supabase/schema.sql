@@ -16,6 +16,44 @@ language sql stable security definer set search_path = public, pg_temp as $$
       or lower(split_part(coalesce(email, ''), '@', 2)) = any (string_to_array(replace(lower((select value from public.app_secrets where key = 'email_domains')), ' ', ''), ','));
 $$;
 revoke execute on function public.email_domain_ok(text) from public, anon, authenticated;
+-- для сайта: можно ли сменить почту на эту (только вошедшим; список доменов сам не показываем)
+create or replace function public.email_domain_allowed(p_email text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select auth.uid() is not null and public.email_domain_ok(left(p_email, 320));
+$$;
+
+-- ---------- счётчики лимитов (проверка 28.12, круг 2) ----------
+-- Одна строка на человека и вид лимита. Одновременные запросы встают в очередь на этой строке:
+-- «проверить и добавить» больше не проскакивает лимит (было 12 сообщений о проблеме из 10, 62 файла из 60).
+create table if not exists public.sc_quota (
+  user_id uuid not null,
+  kind text not null,
+  win timestamptz not null default now(),
+  n bigint not null default 0,
+  primary key (user_id, kind)
+);
+alter table public.sc_quota enable row level security;
+revoke all on public.sc_quota from anon, authenticated;
+-- счётчик за окно p_win (отсчёт с первого события окна). true = уложились; строка заперта до конца транзакции.
+-- shortcut: окно фиксированное — на стыке двух окон можно успеть почти 2× лимита; хватит против спама.
+create or replace function public.quota_take(p_user uuid, p_kind text, p_add bigint, p_limit bigint, p_win interval) returns boolean
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  insert into public.sc_quota(user_id, kind) values (p_user, p_kind) on conflict do nothing;
+  -- WHERE перепроверяется после ожидания блокировки строки: два запроса не пройдут оба на последнем месте
+  update public.sc_quota set n = case when win <= now() - p_win then 0 else n end + p_add,
+                             win = case when win <= now() - p_win then now() else win end
+   where user_id = p_user and kind = p_kind
+     and case when win <= now() - p_win then 0 else n end + p_add <= p_limit;
+  return found;
+end $$;
+-- только очередь: следующий запрос ждёт, пока предыдущий закончит, и потом считает уже с его строкой
+create or replace function public.quota_lock(p_user uuid, p_kind text) returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  insert into public.sc_quota(user_id, kind) values (p_user, p_kind) on conflict do nothing;
+  perform 1 from public.sc_quota where user_id = p_user and kind = p_kind for update;
+end $$;
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -37,14 +75,21 @@ create policy "profiles: update own" on public.profiles for update to authentica
 revoke update on public.profiles from authenticated, anon;
 grant update (name, avatar_url, frame, prefs) on public.profiles to authenticated;
 
--- Имя: должно быть что-то видимое (не только пробелы/невидимые символы/знаки) и не совпадать с именем админа (проверка 28.12)
+-- Имя: должно быть что-то видимое и не совпадать с именем админа (проверка 28.12, круг 2).
+-- Сравниваем «на вид»: NFKD (𝐀, Ａ → A), без невидимых и форматных символов, без надстрочных знаков,
+-- кириллица/греческий, похожие на латиницу, считаются латиницей (а → a, о → o, р → p…).
 create or replace function public.name_key(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
-  select lower(regexp_replace(coalesce(p, ''), '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFE00-\uFE0F\uFEFF\uFFA0]+', '', 'g'));
+  select translate(lower(regexp_replace(normalize(coalesce(p, ''), NFKD),
+    '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u0300-\u036F\u0483-\u0489\u0591-\u05C7\u0600-\u0605\u0610-\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u070F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u1AB0-\u1AFF\u1DC0-\u1DFF\u2000-\u200F\u2028-\u202F\u205F-\u206F\u20D0-\u20FF\u2800\u3000\u3164\uFE00-\uFE0F\uFE20-\uFE2F\uFEFF\uFFA0\uFFF0-\uFFFB\U000110BD\U000110CD\U0001BCA0-\U0001BCA3\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]+', '', 'g')),
+    'авекмнорстухѕіјԁԛԝүһӏɡοανρτικχυεβ', 'abekmhopctyxsijdqwyhlgoavptikxueb');
 $$;
+-- письмо справа налево «переворачивает» имя на экране: такие символы в имени не принимаем
 create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
+  select char_length(coalesce(p_name, '')) between 1 and 64
+     and p_name !~ '[\u202A-\u202E\u2066-\u2069]'
+     and regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
      and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
                     and public.name_key(a.name) = public.name_key(p_name));
 $$;
@@ -53,7 +98,7 @@ revoke execute on function public.name_ok(text, uuid) from public, anon, authent
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare code text; is_first boolean; nm text;
+declare code text; is_first boolean; nm text; base text;
 begin
   select value into code from public.app_secrets where key = 'invite_code';
   -- без учёта регистра и пробелов: телефон сам делает первую букву большой (проверка 10.12)
@@ -65,7 +110,15 @@ begin
   end if;
   select not exists(select 1 from public.profiles) into is_first;
   nm := left(coalesce(nullif(trim(new.raw_user_meta_data->>'name'), ''), split_part(new.email, '@', 1)), 64);
-  if not public.name_ok(nm, new.id) then nm := left(split_part(new.email, '@', 1), 64); end if;   -- регистрацию не ломаем
+  -- имя не подошло — регистрацию не ломаем: «имя (2)», без невидимых символов (часть почты не показываем другим)
+  if not public.name_ok(nm, new.id) then
+    base := btrim(regexp_replace(nm, '[\u0001-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'));
+    if regexp_replace(public.name_key(base), '[!-/:-@\[-`{-~]+', '', 'g') = '' then base := 'User'; end if;
+    for i in 2..99 loop
+      nm := left(base, 58) || ' (' || i || ')';
+      exit when public.name_ok(nm, new.id);
+    end loop;
+  end if;
   insert into public.profiles(id, name, role)
   values (new.id, nm, case when is_first then 'admin' else 'student' end);
   return new;
@@ -85,6 +138,19 @@ end $$;
 drop trigger if exists check_email_change on auth.users;
 create trigger check_email_change before update of email on auth.users
   for each row execute function public.check_email_change();
+-- а ещё раньше: новый адрес сначала пишется в email_change — отказ сразу, письмо не уходит (проверка 28.12, круг 2)
+create or replace function public.check_email_change_req() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if coalesce(new.email_change, '') <> '' and new.email_change is distinct from old.email_change
+     and not public.email_domain_ok(new.email_change) then
+    raise exception 'bad_email_domain';
+  end if;
+  return new;
+end $$;
+drop trigger if exists check_email_change_req on auth.users;
+create trigger check_email_change_req before update of email_change on auth.users
+  for each row execute function public.check_email_change_req();
 
 -- Очки: за каждый ключ один раз. Сколько очков — решает база, не браузер.
 create table if not exists public.progress (
@@ -157,14 +223,18 @@ insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_typ
 values ('avatars', 'avatars', true, 204800, array['image/jpeg','image/png','image/webp'])
 on conflict (id) do nothing;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
--- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час
+-- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час.
+-- Это быстрая проверка; точный подсчёт (и одновременные загрузки) — в триггере storage_quota (social.sql).
+-- plpgsql: me_ok и banned появляются ниже по файлу
 create or replace function public.avatar_upload_ok() returns boolean
-language sql stable security definer set search_path = public, pg_temp as $$
-  select (select count(*) from storage.objects o where o.bucket_id = 'avatars'
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  return public.me_ok()
+     and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
             and (storage.foldername(o.name))[1] = auth.uid()::text) < 5
      and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
             and (storage.foldername(o.name))[1] = auth.uid()::text and o.created_at > now() - interval '1 hour') < 20;
-$$;
+end $$;
 revoke execute on function public.avatar_upload_ok() from public, anon;
 grant execute on function public.avatar_upload_ok() to authenticated;
 drop policy if exists "avatars: upload own" on storage.objects;
@@ -267,6 +337,10 @@ create policy "push: own insert" on public.push_subs for insert to authenticated
 drop policy if exists "push: own update" on public.push_subs;
 create policy "push: own update" on public.push_subs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
 
+-- забаненный со старым токеном видит только себя (проверка 28.12, круг 2)
+drop policy if exists "profiles: read by members" on public.profiles;
+create policy "profiles: read by members" on public.profiles for select to authenticated using (id = auth.uid() or public.me_ok());
+
 -- ---------- что из профиля видят другие (проверка 28.12) ----------
 -- Другим видны только эти столбцы; last_seen (в сети ли) — только через sc_presence, где учтена блокировка.
 -- Из prefs другим нужны только титул и стили ника/сообщений: их копию база держит в pub_prefs.
@@ -319,6 +393,7 @@ revoke all on public.drafts from anon;
 create or replace function public.drafts_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  perform public.quota_lock(new.user_id, 'drafts');   -- одновременные черновики — по очереди (проверка 28.12, круг 2)
   if exists(select 1 from public.drafts where user_id = new.user_id and key = new.key) then return new; end if;   -- это обновление
   if (select count(*) from public.drafts where user_id = new.user_id) >= 500 then raise exception 'too_many_drafts'; end if;
   return new;
@@ -329,6 +404,7 @@ create trigger drafts_limit before insert on public.drafts for each row execute 
 create or replace function public.drafts_total() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  perform public.quota_lock(new.user_id, 'drafts');
   if (select coalesce(sum(octet_length(d.data::text)), 0) from public.drafts d where d.user_id = new.user_id and d.key <> new.key)
      + octet_length(new.data::text) > 15000000 then raise exception 'too_many_drafts'; end if;
   return new;
@@ -376,6 +452,8 @@ begin
     new.src := null;
     if coalesce(new.info->>'type', '') = 'guest' then raise exception 'bad_report'; end if;
   end if;
+  -- одновременные сообщения одного человека — по очереди, иначе все видят «ещё 9» (проверка 28.12, круг 2)
+  if new.user_id is not null then perform public.quota_lock(new.user_id, 'issues'); end if;
   -- ручные сообщения и автоматические (ошибки, непонятый ответ) считаем отдельно, чтобы авто не съели лимит человека (10.12)
   if (select count(*) from public.issues where user_id = new.user_id and created_at > now() - interval '1 hour'
         and (coalesce(info->>'type', '') = 'user') = manual) >= 10 then raise exception 'too_many_reports'; end if;
@@ -400,6 +478,7 @@ begin
   if p is null or jsonb_typeof(p) <> 'object' then raise exception 'bad_report'; end if;
   if octet_length(p::text) > 1600000 then raise exception 'report_too_big'; end if;
   if auth.uid() is not null then raise exception 'bad_report'; end if;   -- вошедшие пишут через issues (там свои лимиты и бан)
+  perform public.quota_lock('00000000-0000-0000-0000-000000000000', 'guest_issues');   -- гости — по очереди
   begin hdr := nullif(current_setting('request.headers', true), '')::jsonb; exception when others then hdr := null; end;
   -- первый адрес в X-Forwarded-For пишет сам браузер; последний добавил ближайший к нам прокси (проверка 28.12)
   -- shortcut: общий лимит 30 в час на всех гостей один человек может выбрать сам (принято 28.12)
@@ -446,9 +525,13 @@ alter table public.award_keys enable row level security;   -- без полит�
 revoke all on public.award_keys from anon, authenticated;
 create or replace function public.award_key_ok(p_key text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists(select 1 from public.award_keys where key = p_key)
-      or (p_key like 'download:%' and exists(select 1 from public.award_keys where key = 'read:' || split_part(p_key, ':', 2))
-          and split_part(p_key, ':', 3) in ('he', 'ru', 'offline'));
+  -- каждый вид ключа — строго своей формы: лишние части («:he:1», «:he:2»…) давали бесконечные очки (проверка 28.12, круг 2)
+  select case
+    when p_key ~ '^(read:[A-Za-z0-9._-]{1,80}|solve:[A-Za-z0-9._-]{1,80}:[A-Za-z0-9._-]{1,80})$'
+      then exists(select 1 from public.award_keys where key = p_key)
+    when p_key ~ '^download:[A-Za-z0-9._-]{1,80}:(he|ru|offline)$'
+      then exists(select 1 from public.award_keys where key = 'read:' || split_part(p_key, ':', 2))
+    else false end;
 $$;
 revoke execute on function public.award_key_ok(text) from public, anon, authenticated;
 
@@ -516,7 +599,7 @@ drop policy if exists "hw_done: read own" on public.hw_done;
 create policy "hw_done: read own" on public.hw_done for select to authenticated using (user_id = auth.uid());
 drop policy if exists "hw_done: add own" on public.hw_done;
 create policy "hw_done: add own" on public.hw_done for insert to authenticated
-  with check (user_id = auth.uid() and exists (select 1 from public.hw_items i where i.id = hw_id));
+  with check (user_id = auth.uid() and public.me_ok() and exists (select 1 from public.hw_items i where i.id = hw_id));
 drop policy if exists "hw_done: remove own" on public.hw_done;
 create policy "hw_done: remove own" on public.hw_done for delete to authenticated using (user_id = auth.uid());
 revoke all on public.hw_done from anon;

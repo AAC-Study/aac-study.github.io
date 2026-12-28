@@ -118,9 +118,12 @@
         out += 'delete from public.hw_items where id not in (' + list.map(function (h) { return q(h.id); }).join(', ') + ');\n';
       }
       var C = window.APP_CONFIG || {}, url = String(C.SUPABASE_URL || ''), key = String(C.SUPABASE_ANON_KEY || '');
-      if (/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(url) && /^[A-Za-z0-9._-]+$/.test(key)) {
-        /* адрес проекта: аватарка в профиле — только ссылка на наш бакет */
+      /* адрес проекта: аватарка в профиле — только ссылка на наш бакет (без него база аватарки не принимает).
+         127.0.0.1 — тестовая копия сайта с локальной базой */
+      if (/^(https:\/\/[a-z0-9]+\.supabase\.co|http:\/\/127\.0\.0\.1:\d{2,5})$/.test(url)) {
         out += "\n-- адрес проекта\ninsert into public.app_secrets(key, value) values ('api_url', '" + url + "') on conflict (key) do update set value = excluded.value;\n";
+      }
+      if (/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(url) && /^[A-Za-z0-9._-]+$/.test(key)) {
         out += "\n-- расписание напоминаний (если расширения недоступны — просто пропускаем, остальное уже готово)\n" +
           "do $cron$ begin\n" +
           "  create extension if not exists pg_net with schema extensions;\n" +

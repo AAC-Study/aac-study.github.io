@@ -381,8 +381,8 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   ok(C, "do $x$ begin for i in 1..10 loop update public.messages set body = 'e' || i where id = " + mid + "; end loop; end $x$");
   fails(C, "update public.messages set body = 'e11' where id = " + mid, 'sc_err_rate');
   // reactions
-  ok(A, "do $x$ begin for i in 1..20 loop perform public.sc_react(" + mid + ", case when i % 2 = 0 then '👍' else '❤' end); end loop; end $x$");
-  fails(A, rpc('sc_react', mid + ", '😀'"), 'sc_err_rate');
+  ok(A, "do $x$ begin for i in 1..20 loop perform public.sc_react(" + mid + ", case when i % 2 = 0 then '👍' else '❤️' end); end loop; end $x$");
+  fails(A, rpc('sc_react', mid + ", '👀'"), 'sc_err_rate');
   // friend requests: burst of 10
   admin("insert into public.sc_rate(user_id, kind, tokens) values (" + q(D) + ", 'friend', 0.5)");
   fails(D, rpc('sc_friend_request', q(C)), 'sc_err_rate');
@@ -395,15 +395,15 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   fails(C, "delete from public.sc_rate", 'permission denied');
   fails(C, "select public.sc_rate_take('msg', 1000, 0.001)", 'permission denied');
   // chat files: 60 per hour
-  admin("insert into storage.objects(bucket_id, name) select 'chat', " + q(cid + '/' + C + '/f') + " || g from generate_series(1, 60) g");
+  admin("set session_replication_role = replica; insert into storage.objects(bucket_id, name) select 'chat', " + q(cid + '/' + C + '/f') + " || g from generate_series(1, 60) g");   // уже лежащие файлы (без счётчика)
   fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/x.jpg') + ")", 'row-level security');
   ok(A, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + A + '/x.jpg') + ")");
   // chat files: ~300 MB total
   admin("update storage.objects set created_at = now() - interval '2 hours', metadata = '{\"size\":6000000}' where name like " + q(cid + '/' + C + '/f%'));
-  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/y.jpg') + ")", 'row-level security');
+  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/y.jpg') + ")", 'sc_err_storage_full');   // триггер раньше политики
   // avatars: at most 5 files in own folder
   for (let i = 0; i < 5; i++) ok(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-' + i + '.jpg') + ")");
-  fails(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-9.jpg') + ")", 'row-level security');
+  fails(D, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(D + '/avatar-9.jpg') + ")", 'sc_err_rate');
 });
 step('account can be deleted even with messages (text, system, deleted); messages stay without author', function () {
   const E = admin("insert into auth.users(email, raw_user_meta_data) values ('del1@gmail.com', '{\"name\":\"E\",\"invite\":\"TEST\"}') returning id");
@@ -480,9 +480,17 @@ step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
   admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
   fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'one more')", 'sc_err_day_limit');
   admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
-  admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', repeat('y', 4000) from generate_series(1, 750)");
-  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'z')", 'sc_err_day_limit');
-  admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
+  // байты — суточным счётчиком: почти полный → короткое ещё можно, длинное уже нет
+  admin("insert into public.sc_quota(user_id, kind, n) values (" + q(P.r) + ", 'msg_bytes', 2999990) on conflict (user_id, kind) do update set n = 2999990, win = now()");
+  const m = ok(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'z') returning id");
+  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", repeat('z', 20))", 'sc_err_day_limit');
+  // R5: правка, которая растит текст, идёт в тот же лимит; укоротить можно
+  admin("update public.sc_rate set tokens = 10 where user_id = " + q(P.r));
+  fails(P.r, "update public.messages set body = repeat('я', 2000) where id = " + m, 'sc_err_day_limit');
+  assert.strictEqual(admin("select body from public.messages where id = " + m), 'z');
+  ok(P.r, "update public.messages set body = 'y' where id = " + m);
+  // окно прошло — снова можно
+  admin("update public.sc_quota set win = now() - interval '25 hours' where user_id = " + q(P.r) + " and kind = 'msg_bytes'");
   ok(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'fine again')");
   P.g = g;
 });
@@ -503,6 +511,9 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(P.p + '/avatar-1.jpg') + ")");
   fails(P.p, "update public.profiles set avatar_url = " + q(own.replace(P.p + '/', P.r + '/')) + " where id = " + q(P.p), 'sc_err_generic');
   fails(P.p, "update public.profiles set avatar_url = 'data:image/png;base64,' || repeat('A', 1000) where id = " + q(P.p), 'sc_err_generic');
+  // R4: адреса проекта нет (setup.html не запускали) — аватарку не принимаем вообще
+  fails(P.p, "update public.profiles set avatar_url = " + q(own) + " where id = " + q(P.p), 'sc_err_generic');
+  admin("insert into public.app_secrets(key, value) values ('api_url', 'http://127.0.0.1:54321') on conflict (key) do update set value = excluded.value");
   ok(P.p, "update public.profiles set avatar_url = " + q(own) + " where id = " + q(P.p));
   admin("insert into public.app_secrets(key, value) values ('api_url', 'https://proj.supabase.co') on conflict (key) do update set value = excluded.value");
   fails(P.p, "update public.profiles set avatar_url = " + q(own + '?x') + " where id = " + q(P.p), 'sc_err_generic');
@@ -517,10 +528,20 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   fails(P.p, "update public.profiles set name = E'\\u202e\\u200b ' where id = " + q(P.p), 'sc_err_bad_name');
   fails(P.p, "update public.profiles set name = '...' where id = " + q(P.p), 'sc_err_bad_name');
   ok(P.p, "update public.profiles set name = 'Пётр 🦊' where id = " + q(P.p));
+  // R3: похожие на имя админа «A»: кириллица, полная ширина, математический шрифт, надстрочный знак, тег-символы;
+  // невидимые целиком и «справа налево»
+  ["E'\\u0410'", "'Ａ'", "'𝐀'", "E'a\\u0301'", "E'A\\U000E0020'", "E'\\u0391'", "E'\\U000E0041\\U000E0042'", "E'\\u3164\\u2800'",
+   "E'\\u202Eabc'", "E'abc\\u2066'", "repeat('x', 200000)"].forEach(function (n) {
+    fails(P.p, "update public.profiles set name = " + n + " where id = " + q(P.p), 'sc_err_bad_name');
+  });
+  ok(P.p, "update public.profiles set name = 'Анна' where id = " + q(P.p));
+  ok(P.p, "update public.profiles set name = E'\\u05E9\\u05C1\\u05B8\\u05DC\\u05D5\\u05B9\\u05DD' where id = " + q(P.p));   // иврит с огласовками
   fails(P.p, "insert into public.push_subs(endpoint, user_id, p256dh, auth, ua) values ('https://fcm.googleapis.com/fcm/send/ua28', " + q(P.p) + ", 'k', 'a', repeat('u', 1000))", 'push_subs_lang_ok');
-  // регистрация с именем админа — не падает, берётся имя из почты
+  // регистрация с именем админа — не падает: «имя (2)» (часть почты другим не показываем)
   const imp = newUser('A');
-  assert.strictEqual(admin("select name from public.profiles where id = " + q(imp)), 's28u' + nU);
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(imp)), 'A (2)');
+  const inv = newUser('\\u200b\\u3164');
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(inv)), 'User (2)');
 });
 step('P8 issues: time, resolved and src set by the database; signed-in cannot fake a guest report', function () {
   const id = ok(P.p, "insert into public.issues(info, created_at, resolved, src) values ('{\"type\":\"user\",\"text\":\"t\"}', '2000-01-01', true, 'fake') returning id");
@@ -605,9 +626,8 @@ step('P16 chat files: author or admin with delete right may delete; orphans list
   assert.strictEqual(ok(P.p, "delete from storage.objects where name = " + q(f) + " returning name"), f, 'owner (delete right) can');
   fails(P.p, "select public.sc_orphan_files(10)", 'permission denied');
 });
-step('P17 upload check takes a per-user lock (volatile, so the count sees the other upload)', function () {
-  assert.strictEqual(admin("select provolatile from pg_proc where proname = 'sc_can_upload'"), 'v');
-  assert.ok(/pg_advisory_xact_lock/.test(admin("select prosrc from pg_proc where proname = 'sc_can_upload'")));
+step('P17/R6 uploads are counted in the transaction that writes the file (trigger on storage.objects)', function () {
+  assert.strictEqual(admin("select count(*) from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'aac_storage_quota'"), '1');
 });
 step('P18 + P24 bucket types: no SVG/HTML in chat, only images in avatars', function () {
   admin("insert into storage.buckets(id, name, public) values ('chat', 'chat', false) on conflict do nothing");
@@ -622,6 +642,109 @@ step('P23 file message: the file must exist; its size comes from Storage and mus
   const id = ok(P.r, "insert into public.messages(chat_id, kind, media_path, file_name, file_size) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/real.pdf') + ", 'a.pdf', -5) returning id");
   assert.strictEqual(admin("select file_size from public.messages where id = " + id), '1234');
   fails(P.r, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(P.g) + ", 'file', " + q(P.g + '/' + P.r + '/big.pdf') + ", 'b.pdf')", 'sc_err_generic');
+});
+/* ---------- проверка 28.12, круг 2 (R1–R13) ---------- */
+// N одновременных подключений, каждое — как вошедший пользователь; возвращает, сколько прошло
+function parallel(uid, n, sqlOf) {
+  const dir = execFileSync('mktemp', ['-d'], { encoding: 'utf8' }).trim();
+  for (let i = 0; i < n; i++) require('fs').writeFileSync(dir + '/' + i + '.sql',
+    "set role authenticated; select set_config('request.jwt.claim.sub', '" + uid + "', false) \\g /dev/null\n" + sqlOf(i) + ";\n");
+  const out = execFileSync('bash', ['-c', 'for f in ' + dir + '/*.sql; do (psql ' + base.join(' ') + ' -d ' + DB + ' -f "$f" >/dev/null 2>&1 && echo ok) & done; wait'],
+    { encoding: 'utf8', env: process.env });
+  execFileSync('rm', ['-rf', dir]);
+  return (out.match(/ok/g) || []).length;
+}
+step('R1 award keys: every family has one exact shape (no ":he:1" endless points)', function () {
+  const x = newUser('S28 keys');
+  assert.strictEqual(JSON.parse(ok(x, "select public.award('download:lvl-l:he')")).added, 5);
+  ['download:lvl-l:he:1', 'download:lvl-l:he:', 'download:lvl-l:en', 'download:lvl-l', 'read:lvl-l:x', 'solve:lvl-l:t2:x', 'solve:lvl-l', 'read:lvl-l\n']
+    .forEach(function (k) { fails(x, "select public.award(" + q(k) + ")", 'bad_key'); });
+});
+step('R2 only the site\'s own functions are callable (helpers like sc_has_banned are not)', function () {
+  fails(P.p, "select public.sc_has_banned(array['a'], repeat('b', 200000))", 'permission denied');
+  fails(P.p, "select public.name_key('x')", 'permission denied');
+  fails(P.p, "select public.quota_take(" + q(P.p) + ", 'x', 1, 1, interval '1 hour')", 'permission denied');
+  fails(P.p, "select public.sc_level(5)", 'permission denied');
+  assert.strictEqual(admin("select string_agg(proname, ',') from pg_proc where pronamespace = 'public'::regnamespace and has_function_privilege('anon', oid, 'execute')"), 'report_issue_guest');
+  // профиль всё ещё сохраняется (вычисляемый столбец pub_prefs)
+  ok(P.p, "update public.profiles set prefs = '{\"title\":\"newbie\"}' where id = " + q(P.p));
+});
+step('R6 limits hold under real concurrency: 40 parallel reports → 10, parallel drafts stop at 15 MB', function () {
+  const x = newUser('S28 race');
+  const n = parallel(x, 40, function (i) { return "insert into public.issues(info) values ('{\"type\":\"user\",\"text\":\"race " + i + "\"}')"; });
+  assert.strictEqual(n, 10, 'reports passed: ' + n);
+  assert.strictEqual(admin("select count(*) from public.issues where user_id = " + q(x)), '10');
+  const pad = 'y'.repeat(390000);
+  const d = parallel(x, 60, function (i) { return "insert into public.drafts(key, data) values ('race-" + i + "', '{\"v\":\"" + pad + "\"}')"; });
+  const total = Number(admin("select coalesce(sum(octet_length(data::text)), 0) from public.drafts where user_id = " + q(x)));
+  assert.ok(total <= 15000000 && d === Number(admin("select count(*) from public.drafts where user_id = " + q(x))), d + ' drafts, ' + total + ' bytes');
+  assert.ok(d >= 38, 'not too strict: ' + d);
+});
+step('R6/R10 files: 80 parallel chat uploads → 60; avatar uploads counted even when deleted', function () {
+  const x = newUser('S28 up'); befriend(P.p, x);
+  const dm = ok(P.p, rpc('sc_open_direct', q(x)));
+  const n = parallel(x, 80, function (i) { return "insert into storage.objects(bucket_id, name, metadata) values ('chat', '" + dm + "/" + x + "/r" + i + ".bin', '{\"size\": 10}')"; });
+  assert.strictEqual(n, 60, 'chat uploads passed: ' + n);
+  for (let i = 0; i < 20; i++) {
+    ok(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a' + i + '.jpg') + ")");
+    admin("delete from storage.objects where name = " + q(x + '/a' + i + '.jpg'));
+  }
+  fails(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a20.jpg') + ")", 'sc_err_rate');
+  const y = newUser('S28 ava');
+  const a = parallel(y, 20, function (i) { return "insert into storage.objects(bucket_id, name) values ('avatars', '" + y + "/p" + i + ".jpg')"; });
+  assert.strictEqual(a, 5, 'parallel avatars passed: ' + a);
+});
+step('R7 banned with a valid token: no uploads, no marks, no reading friends/notifications/people', function () {
+  const x = newUser('S28 ban2'); befriend(P.p, x);
+  const dm = ok(P.p, rpc('sc_open_direct', q(x)));
+  admin("insert into public.hw_items(id) values ('r7-hw') on conflict do nothing");
+  ok(A, rpc('admin_ban', q(x) + ', true'));
+  fails(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a.jpg') + ")", 'sc_err_banned');
+  fails(x, "insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/a.jpg') + ")", 'sc_err_banned');
+  assert.strictEqual(ok(x, "select public.avatar_upload_ok()::text || public.sc_can_upload(" + q(dm) + ")::text"), 'falsefalse', 'policy pre-checks refuse too');
+  ok(x, rpc('sc_mute', q(dm) + ', true')); ok(x, rpc('sc_here', q(dm) + ', true'));
+  admin("update public.chat_members set last_read_at = '2001-01-01' where chat_id = " + q(dm) + " and user_id = " + q(x));
+  ok(x, rpc('sc_mark_read', q(dm)));
+  assert.strictEqual(admin("select muted || '|' || (here_at is null) || '|' || (last_read_at < '2002-01-01') from public.chat_members where chat_id = " + q(dm) + " and user_id = " + q(x)), 'false|true|true');
+  assert.strictEqual(ok(x, "select (select count(*) from public.friendships) + (select count(*) from public.sc_notifications) + (select count(*) from public.friend_requests) + (select count(*) from public.user_marks)"), '0');
+  assert.strictEqual(ok(x, "select string_agg(id::text, ',') from public.profiles"), x, 'only own profile');
+  assert.strictEqual(ok(x, "select coalesce(public.sc_public_stats(" + q(P.p) + ")::text, 'none')"), 'none');
+  fails(x, "insert into public.hw_done(hw_id) values ('r7-hw')", 'row-level security');
+  // как файл записывает сам Storage (без проверки прав) — триггер всё равно не пускает
+  try { admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/b.jpg') + ")"); assert.fail('trigger let it in'); }
+  catch (e) { assert.ok(/sc_err_banned/.test(String(e.stderr || e.message)), String(e.stderr || e.message)); }
+});
+step('R8 + R9 reactions and stickers only from the site\'s sets', function () {
+  const mid = ok(P.r, "insert into public.messages(chat_id, body) values (" + q(P.g) + ", 'react me') returning id");
+  admin("delete from public.sc_rate where kind = 'react'");
+  ['x', 'evil.com', '🤡', 'ⓔⓥⓘⓛ'].forEach(function (e) { fails(P.p, rpc('sc_react', mid + ', ' + q(e)), 'sc_err_generic'); });
+  assert.strictEqual(ok(P.p, rpc('sc_react', mid + ", '❤️'")), 'added');
+  admin("update public.sc_rate set tokens = 10 where user_id = " + q(P.r));
+  ['ⓔⓥⓘⓛ', '🄴🅅🄸🄻', '①②', '🤡', '🦊🦊'].forEach(function (b) {
+    fails(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', " + q(b) + ")", 'sc_err_generic');
+  });
+  ok(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', '🫡')");
+});
+step('R11 sweep lists avatars nobody uses (changed, removed, deleted account), older than 1 h', function () {
+  const x = newUser('S28 sweep');
+  admin("insert into public.app_secrets(key, value) values ('api_url', 'http://127.0.0.1:54321') on conflict (key) do update set value = excluded.value");
+  const cur = x + '/avatar-2.jpg', old = x + '/avatar-1.jpg', fresh = x + '/avatar-3.jpg', gone = '00000000-0000-0000-0000-00000000dead/avatar-1.jpg';
+  admin("insert into storage.objects(bucket_id, name, created_at) values ('avatars', " + q(cur) + ", now() - interval '2 hours'), ('avatars', " + q(old) + ", now() - interval '2 hours'), ('avatars', " + q(fresh) + ", now()), ('avatars', " + q(gone) + ", now() - interval '2 hours')");
+  admin("update public.profiles set avatar_url = 'http://127.0.0.1:54321/storage/v1/object/public/avatars/" + cur + "' where id = " + q(x));
+  const list = admin("select string_agg(n, ',' order by n) from public.sc_orphan_avatars(1000) n where n like " + q(x + '/%') + " or n = " + q(gone)).split(',').sort();
+  assert.deepStrictEqual(list, [gone, old].sort());
+  fails(x, "select public.sc_orphan_avatars(10)", 'permission denied');
+});
+step('R12 email change: allowed-domain check for the site; a not-allowed new address is refused before any mail', function () {
+  admin("update public.app_secrets set value = 'gmail.com' where key = 'email_domains'");
+  assert.strictEqual(ok(P.p, "select public.email_domain_allowed('x@evil.example')"), 'f');
+  assert.strictEqual(ok(P.p, "select public.email_domain_allowed('x@gmail.com')"), 't');
+  assert.strictEqual(ok('', "select public.email_domain_allowed('x@gmail.com')"), 'f', 'not for guests');
+  try { admin("update auth.users set email_change = 'x@evil.example' where id = " + q(P.p)); assert.fail('allowed'); }
+  catch (e) { assert.ok(/bad_email_domain/.test(String(e.stderr || e.message))); }
+  admin("update auth.users set email_change = 'x@gmail.com' where id = " + q(P.p));
+  admin("update auth.users set email_change = null where id = " + q(P.p));
+  admin("update public.app_secrets set value = '' where key = 'email_domains'");
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

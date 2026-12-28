@@ -82,13 +82,13 @@ begin
     select s.lvl into need from public.sc_style_levels s where s.kind = 'frame' and s.id = new.frame;
     if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
   end if;
-  if new.name is distinct from old.name and not public.name_ok(new.name, new.id) then raise exception 'sc_err_bad_name'; end if;
+  if new.name is distinct from old.name and (char_length(new.name) > 64 or not public.name_ok(new.name, new.id)) then raise exception 'sc_err_bad_name'; end if;
   -- аватарка — только свой файл в нашем бакете avatars (иначе чужая ссылка-счётчик или 50 МБ data:)
   if new.avatar_url is distinct from old.avatar_url and new.avatar_url is not null then
     api := (select value from public.app_secrets where key = 'api_url');   -- адрес проекта, его пишет setup.html
     if char_length(new.avatar_url) > 400
        or new.avatar_url !~ ('^https?://[^/?#]+/storage/v1/object/public/avatars/' || new.id::text || '/[A-Za-z0-9._-]{1,100}$')
-       or (coalesce(api, '') <> '' and left(new.avatar_url, char_length(api) + 1) <> api || '/')
+       or coalesce(api, '') = '' or left(new.avatar_url, char_length(api) + 1) <> api || '/'   -- нет адреса — не пускаем (круг 2)
        or not exists(select 1 from storage.objects o where o.bucket_id = 'avatars'
                      and o.name = new.id::text || '/' || substring(new.avatar_url from '[^/]+$')) then
       raise exception 'sc_err_generic';
@@ -155,17 +155,17 @@ alter table public.sc_notifications enable row level security;
 
 drop policy if exists "requests: own" on public.friend_requests;
 create policy "requests: own" on public.friend_requests for select to authenticated
-  using (from_id = auth.uid() or to_id = auth.uid());
+  using ((from_id = auth.uid() or to_id = auth.uid()) and public.me_ok());
 drop policy if exists "friendships: own" on public.friendships;
 create policy "friendships: own" on public.friendships for select to authenticated
-  using (auth.uid() in (user_a, user_b));
+  using (auth.uid() in (user_a, user_b) and public.me_ok());
 drop policy if exists "marks: own" on public.user_marks;
-create policy "marks: own" on public.user_marks for select to authenticated using (owner_id = auth.uid());
+create policy "marks: own" on public.user_marks for select to authenticated using (owner_id = auth.uid() and public.me_ok());
 drop policy if exists "notif: own read" on public.sc_notifications;
-create policy "notif: own read" on public.sc_notifications for select to authenticated using (user_id = auth.uid());
+create policy "notif: own read" on public.sc_notifications for select to authenticated using (user_id = auth.uid() and public.me_ok());
 drop policy if exists "notif: own seen" on public.sc_notifications;
 create policy "notif: own seen" on public.sc_notifications for update to authenticated
-  using (user_id = auth.uid()) with check (user_id = auth.uid());
+  using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
 drop policy if exists "notif: own delete" on public.sc_notifications;
 create policy "notif: own delete" on public.sc_notifications for delete to authenticated using (user_id = auth.uid());
 
@@ -316,7 +316,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
     'read', (select count(*) from public.progress where user_id = p_user and key like 'read:%'),
     'solved', (select count(*) from public.progress where user_id = p_user and key like 'solve:%'),
     'friends', (select count(*) from public.friendships where p_user in (user_a, user_b)))
-  where auth.uid() is not null and not public.sc_blocked_either(auth.uid(), p_user);
+  where public.me_ok() and not public.sc_blocked_either(auth.uid(), p_user);
 $$;
 
 -- =====================================================================
@@ -450,12 +450,12 @@ language sql immutable as $$
   select coalesce(p_text ~* '(https?://|www\.)\S+|\m[a-z0-9-]+\.(com|net|org|io|ru|il|co|me|app|dev|info|ly|gg|tv|xyz|link)\M', false);
 $$;
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
--- volatile + блокировка на человека: одновременные загрузки идут по очереди и видят друг друга в подсчёте (проверка 28.12)
+-- Быстрая проверка. Storage проверяет права в отдельной транзакции, которую откатывает, поэтому очередь здесь
+-- не помогает: точный подсчёт одновременных загрузок — в триггере storage_quota ниже (проверка 28.12, круг 2).
 create or replace function public.sc_can_upload(p_chat uuid) returns boolean
-language plpgsql volatile security definer set search_path = public, pg_temp as $$
+language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
-  if auth.uid() is null then return false; end if;
-  perform pg_advisory_xact_lock(hashtext('sc_upload:' || auth.uid()::text));
+  if auth.uid() is null or not public.me_ok() then return false; end if;
   return exists(
     select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
     where m.chat_id = p_chat and m.user_id = auth.uid()
@@ -519,6 +519,22 @@ grant update (body) on public.messages to authenticated;   -- редактиро
 revoke all on public.chats, public.chat_members, public.chat_bans, public.messages, public.reactions,
   public.friend_requests, public.friendships, public.user_marks, public.sc_notifications from anon;
 
+-- ---------- стикеры и реакции: только из набора сайта (проверка 28.12, круг 2) ----------
+create table if not exists public.sc_emoji (
+  kind text not null check (kind in ('sticker', 'reaction')),
+  id text not null,
+  primary key (kind, id)
+);
+alter table public.sc_emoji enable row level security;
+revoke all on public.sc_emoji from anon, authenticated;
+-- держать в синхронизации с js/social.js (STICKERS, REACTIONS)
+insert into public.sc_emoji(kind, id) values
+  ('sticker','🦊'),('sticker','🐼'),('sticker','🐸'),('sticker','🐙'),('sticker','🦄'),('sticker','🐝'),('sticker','🌵'),
+  ('sticker','🍩'),('sticker','☕'),('sticker','📚'),('sticker','🧠'),('sticker','💡'),('sticker','🚀'),('sticker','🎉'),
+  ('sticker','🔥'),('sticker','💯'),('sticker','👏'),('sticker','😴'),('sticker','🤯'),('sticker','🫡'),
+  ('reaction','👍'),('reaction','❤️'),('reaction','😂'),('reaction','😮'),('reaction','🔥'),('reaction','🎉'),('reaction','🙏'),('reaction','👀')
+on conflict do nothing;
+
 -- ---------- триггер: каждое новое сообщение проходит все правила ----------
 -- ---------- защита от спама (04.11): «ведро жетонов» на человека и действие ----------
 -- p_burst действий можно сразу, дальше одно в p_gap секунд. Иначе ошибка sc_err_rate (hint = сколько секунд ждать).
@@ -548,7 +564,7 @@ revoke execute on function public.sc_rate_take(text, real, real) from public, an
 
 create or replace function public.sc_msg_before_insert() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; bytes bigint; md jsonb;
+declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb;
 begin
   select * into c from public.chats where id = new.chat_id;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
@@ -563,16 +579,20 @@ begin
     new.sender_id := me;
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
     if m.user_id is null then raise exception 'sc_err_not_member'; end if;
-    -- за сутки от одного человека не больше 1500 сообщений и ~3 МБ текста: иначе один аккаунт забьёт базу (проверка 28.12)
-    select count(*), coalesce(sum(octet_length(x.body)), 0) into cnt, bytes from public.messages x
-      where x.sender_id = me and x.created_at > now() - interval '1 day';
-    if cnt >= 1500 or bytes + coalesce(octet_length(new.body), 0) > 3000000 then raise exception 'sc_err_day_limit'; end if;
+    -- за сутки от одного человека не больше 1500 сообщений и ~3 МБ текста: иначе один аккаунт забьёт базу (проверка 28.12).
+    -- Сообщения одного человека уже идут по очереди (sc_rate_take выше), поэтому подсчёт точный.
+    select count(*) into cnt from public.messages x where x.sender_id = me and x.created_at > now() - interval '1 day';
+    if cnt >= 1500 then raise exception 'sc_err_day_limit'; end if;
+    -- байты — счётчиком: в него же идёт и рост при правке (круг 2)
+    if not public.quota_take(me, 'msg_bytes', coalesce(octet_length(new.body), 0), 3000000, interval '1 day') then
+      raise exception 'sc_err_day_limit';
+    end if;
     -- форма сообщения
     if new.kind in ('text', 'photo', 'file', 'sticker') and new.body is not null and btrim(new.body) = '' then new.body := null; end if;
     if new.kind = 'text' and new.body is null then raise exception 'sc_err_empty'; end if;
     if new.kind = 'sticker' and (new.body is null or char_length(new.body) > 16) then raise exception 'sc_err_empty'; end if;
-    -- стикер — только эмодзи: без букв, цифр и частей ссылок
-    if new.kind = 'sticker' and new.body ~ '[[:alnum:].:/\u00C0-\u024F\u0370-\u052F\u0590-\u06FF\uFF01-\uFF5E]' then raise exception 'sc_err_generic'; end if;
+    -- стикер — только из набора сайта (буквы в кружках и т. п. проходили мимо любого «запрета букв»)
+    if new.kind = 'sticker' and not exists(select 1 from public.sc_emoji e where e.kind = 'sticker' and e.id = new.body) then raise exception 'sc_err_generic'; end if;
     if new.kind in ('photo', 'file') then
       if new.media_path is null or new.media_path not like (new.chat_id::text || '/' || me::text || '/%') then raise exception 'sc_err_generic'; end if;
       -- файл должен лежать в бакете; размер берём у Storage, а не у браузера (проверка 28.12)
@@ -661,6 +681,11 @@ begin
      and not exists(select 1 from public.chat_members where chat_id = c.id and user_id = old.sender_id and role in ('owner', 'admin')) then
     raise exception 'sc_err_no_links';
   end if;
+  -- то, на сколько текст вырос, идёт в суточный лимит ~3 МБ (иначе правкой старых сообщений лимит обходили, круг 2)
+  if coalesce(octet_length(new.body), 0) > coalesce(octet_length(old.body), 0)
+     and not public.quota_take(old.sender_id, 'msg_bytes', octet_length(new.body) - coalesce(octet_length(old.body), 0), 3000000, interval '1 day') then
+    raise exception 'sc_err_day_limit';
+  end if;
   -- менять можно только текст
   new.id := old.id; new.chat_id := old.chat_id; new.sender_id := old.sender_id; new.kind := old.kind;
   new.media_path := old.media_path; new.file_name := old.file_name; new.file_size := old.file_size; new.reply_to := old.reply_to;
@@ -704,18 +729,18 @@ $$;
 
 create or replace function public.sc_mute(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
-  update public.chat_members set muted = coalesce(p_on, true) where chat_id = p_chat and user_id = auth.uid();
+  update public.chat_members set muted = coalesce(p_on, true) where chat_id = p_chat and user_id = auth.uid() and public.me_ok();
 $$;
 
 create or replace function public.sc_here(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
   update public.chat_members set here_at = case when coalesce(p_on, true) then now() else null end
-  where chat_id = p_chat and user_id = auth.uid();
+  where chat_id = p_chat and user_id = auth.uid() and public.me_ok();
 $$;
 
 create or replace function public.sc_mark_read(p_chat uuid) returns void
 language sql security definer set search_path = public, pg_temp as $$
-  update public.chat_members set last_read_at = now() where chat_id = p_chat and user_id = auth.uid();
+  update public.chat_members set last_read_at = now() where chat_id = p_chat and user_id = auth.uid() and public.me_ok();
 $$;
 
 -- личный чат: только между взаимными друзьями
@@ -1001,7 +1026,7 @@ begin
   select * into c from public.chats where id = mm.chat_id;
   select * into m from public.chat_members where chat_id = mm.chat_id and user_id = me;
   if m.user_id is null then raise exception 'sc_err_not_member'; end if;
-  if p_emoji is null or char_length(p_emoji) < 1 or char_length(p_emoji) > 16 then raise exception 'sc_err_generic'; end if;
+  if not exists(select 1 from public.sc_emoji e where e.kind = 'reaction' and e.id = p_emoji) then raise exception 'sc_err_generic'; end if;   -- только из набора сайта
   perform public.sc_rate_take('react', 20, 1);
   if c.kind = 'direct' then
     select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
@@ -1025,7 +1050,7 @@ end $$;
 
 create or replace function public.sc_notif_seen() returns void
 language sql security definer set search_path = public, pg_temp as $$
-  update public.sc_notifications set seen = true where user_id = auth.uid() and not seen and kind <> 'request';
+  update public.sc_notifications set seen = true where user_id = auth.uid() and not seen and kind <> 'request' and public.me_ok();
 $$;
 
 -- функции для сайта: только вошедшим
@@ -1096,6 +1121,53 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 revoke execute on function public.sc_orphan_files(int) from public, anon, authenticated;
 grant execute on function public.sc_orphan_files(int) to service_role;
+
+-- Лимиты файлов, точно и для одновременных загрузок (проверка 28.12, круг 2).
+-- Storage проверяет права в транзакции, которую откатывает, а файл записывает потом отдельно —
+-- поэтому считаем здесь, в той транзакции, где файл правда появляется. Загрузки считаются счётчиком,
+-- а не по лежащим файлам: удалённые тоже были загрузками («20 в час» иначе обходили удалением).
+create or replace function public.storage_quota() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare u uuid; sz bigint := case when new.metadata->>'size' ~ '^[0-9]+$' then (new.metadata->>'size')::bigint else 0 end;
+begin
+  if new.bucket_id = 'avatars' then
+    u := public.sc_try_uuid((storage.foldername(new.name))[1]);
+    if u is null then return new; end if;
+    if exists(select 1 from public.profiles where id = u and banned) then raise exception 'sc_err_banned'; end if;
+    if not public.quota_take(u, 'avatar_up', 1, 20, interval '1 hour') then raise exception 'sc_err_rate'; end if;
+    if (select count(*) from storage.objects o where o.bucket_id = 'avatars' and (storage.foldername(o.name))[1] = u::text) >= 5 then
+      raise exception 'sc_err_rate';
+    end if;
+  elsif new.bucket_id = 'chat' then
+    u := public.sc_try_uuid((storage.foldername(new.name))[2]);
+    if u is null then return new; end if;
+    if exists(select 1 from public.profiles where id = u and banned) then raise exception 'sc_err_banned'; end if;
+    if not public.quota_take(u, 'chat_up', 1, 60, interval '1 hour') then raise exception 'sc_err_rate'; end if;
+    if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]+$' then (o.metadata->>'size')::bigint else 0 end), 0)
+          from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = u::text) + sz > 300000000 then
+      raise exception 'sc_err_storage_full';
+    end if;
+  end if;
+  return new;
+end $$;
+-- если Storage не даёт вешать триггеры — остаются быстрые проверки в политиках (без точности при одновременных)
+do $t$ begin
+  drop trigger if exists aac_storage_quota on storage.objects;
+  create trigger aac_storage_quota before insert on storage.objects for each row execute function public.storage_quota();
+exception when others then raise notice 'storage trigger: %', sqlerrm;
+end $t$;
+
+-- аватарки, которые уже не стоят ни у кого в профиле (сменили, убрали, аккаунт удалён), старше часа.
+-- Удаляет их функция push (hw_tick) через Storage API, как и файлы чата.
+create or replace function public.sc_orphan_avatars(p_limit int default 500) returns setof text
+language sql stable security definer set search_path = public, pg_temp as $$
+  select o.name from storage.objects o
+  where o.bucket_id = 'avatars' and o.created_at < now() - interval '1 hour'
+    and not exists(select 1 from public.profiles p where strpos(p.avatar_url, '/avatars/' || o.name) > 0)
+  order by o.created_at limit least(greatest(coalesce(p_limit, 500), 1), 1000);
+$$;
+revoke execute on function public.sc_orphan_avatars(int) from public, anon, authenticated;
+grant execute on function public.sc_orphan_avatars(int) to service_role;
 
 -- =====================================================================
 -- АВТОУДАЛЕНИЕ. Просроченные сообщения уже скрыты политикой чтения (expires_at).
@@ -1207,3 +1279,32 @@ begin
 end $$;
 revoke insert, update, delete on public.progress, public.app_secrets, public.award_keys from authenticated;
 revoke delete on public.issues from authenticated;
+
+-- Функции (проверка 28.12, круг 2): снаружи можно звать только то, что зовёт сайт, и помощники политик
+-- (политики выполняются с правами вошедшего). Остальное — внутреннее: например, sc_has_banned на 200 КБ текста
+-- занимал базу на 3 с за вызов. Новую функцию для сайта — добавить в список.
+do $$
+declare f text;
+  site text[] := array['award(text,text,integer)', 'admin_invite_get()', 'admin_invite_set(text)', 'admin_ban(uuid,boolean)',
+    'admin_people()', 'me_profile()', 'email_domain_allowed(text)', 'report_issue_guest(jsonb)',
+    'sc_friend_request(uuid)', 'sc_friend_cancel(uuid)', 'sc_friend_accept(uuid)', 'sc_friend_decline(uuid)',
+    'sc_friend_remove(uuid)', 'sc_friend_restore(uuid)', 'sc_block(uuid,boolean)', 'sc_pin_user(uuid,boolean)',
+    'sc_public_stats(uuid)', 'sc_my_chats()', 'sc_mark_read(uuid)', 'sc_open_direct(uuid)', 'sc_create_group(text,uuid[])',
+    'sc_group_add(uuid,uuid[])', 'sc_member_action(uuid,uuid,text,timestamp with time zone,jsonb)', 'sc_leave(uuid)',
+    'sc_group_delete(uuid)', 'sc_group_update(uuid,jsonb)', 'sc_pin_message(uuid,bigint)', 'sc_delete_message(bigint)',
+    'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
+    'sc_seen()', 'sc_presence(uuid[])',
+    -- в политиках и в вычисляемом столбце pub_prefs
+    'me_ok()', 'is_admin()', 'sc_is_member(uuid)', 'sc_msg_chat(bigint)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
+    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)'];
+begin
+  for f in select p.oid::regprocedure::text from pg_proc p
+           where p.pronamespace = 'public'::regnamespace
+             and not exists(select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e') loop
+    execute format('revoke execute on function %s from public, anon, authenticated', f);
+  end loop;
+  foreach f in array site loop
+    execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+  grant execute on function public.report_issue_guest(jsonb) to anon;
+end $$;

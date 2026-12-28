@@ -77,6 +77,8 @@ async function currentUser(req: Request): Promise<string | null> {
   const res = await fetch(`${URL}/auth/v1/user`, { headers: { apikey: SECRET, Authorization: auth } });
   if (!res.ok) return null;
   const u = await res.json();
+  // забаненный: старый токен ещё живёт до часа — пуши и подписки ему уже не нужны (проверка 28.12, круг 2)
+  if (u?.banned_until && Date.parse(u.banned_until) > Date.now()) return null;
   return u && u.id ? u.id : null;
 }
 
@@ -257,11 +259,12 @@ async function hwTick() {
   return { sent, open: open.length };
 }
 
-// Файлы чата без живого сообщения (удалены, истекли, группа удалена) — убираем через Storage API (проверка 28.12)
-async function sweepChatFiles() {
-  const names: string[] = await db("rpc/sc_orphan_files", { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
+// Файлы чата без живого сообщения (удалены, истекли, группа удалена) и аватарки, которых нет ни в одном профиле
+// (сменили, убрали, аккаунт удалён) — убираем через Storage API (проверка 28.12)
+async function sweep(bucket: string, fn: string) {
+  const names: string[] = await db(`rpc/${fn}`, { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
   if (!names?.length) return 0;
-  const res = await fetch(`${URL}/storage/v1/object/chat`, {
+  const res = await fetch(`${URL}/storage/v1/object/${bucket}`, {
     method: "DELETE",
     headers: { apikey: SECRET, ...(SECRET.startsWith("eyJ") ? { Authorization: `Bearer ${SECRET}` } : {}), "Content-Type": "application/json" },
     body: JSON.stringify({ prefixes: names }),
@@ -269,6 +272,7 @@ async function sweepChatFiles() {
   if (!res.ok) throw new Error(`storage ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return names.length;
 }
+const sweepFiles = (bucket: string, fn: string) => sweep(bucket, fn).catch((e) => { console.error("sweep", bucket, String(e)); return 0; });
 
 async function nameOf(uid: string) {
   const r = await db(`profiles?id=eq.${uid}&select=name`);
@@ -298,7 +302,7 @@ Deno.serve(async (req) => {
     if (!uid && body.action === "hw_tick") {
       const k = await db("app_secrets?key=eq.cron_key&select=value");
       if (!k.length || typeof body.key !== "string" || body.key.length < 32 || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
-      const swept = await sweepChatFiles().catch((e) => { console.error("sweep", String(e)); return 0; });
+      const swept = (await sweepFiles("chat", "sc_orphan_files")) + (await sweepFiles("avatars", "sc_orphan_avatars"));
       const r = await hwTick();
       console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, убрано файлов ${swept}, ${Date.now() - t0} мс`);
       return json(r);

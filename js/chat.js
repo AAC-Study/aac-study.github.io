@@ -743,7 +743,7 @@
     }
     var polling = false;
     function poll() {
-      if (!S.alive || polling) return Promise.resolve();
+      if (!S.alive || polling || !S.chat) return Promise.resolve();   // чат не открылся (не участник) — показана ошибка, опрашивать нечего
       polling = true;
       S.polls++;
       /* «прочитано» ✓✓ проверяем при каждом опросе (лёгкий запрос), остальное о чате — раз в 10 секунд */
