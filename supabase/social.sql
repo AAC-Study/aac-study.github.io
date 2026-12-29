@@ -424,6 +424,9 @@ create table if not exists public.messages (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+-- id сообщения от браузера: «Отправить ещё раз» после потерянного ответа не создаёт второе (круг 23, AV1).
+-- Тип uuid — ничего другого туда не положить. Сразу после таблицы, до индексов: без повышения блокировки.
+alter table public.messages add column if not exists client_id uuid;
 create index if not exists messages_chat_id on public.messages(chat_id, id);
 create index if not exists messages_chat_upd on public.messages(chat_id, updated_at);
 create index if not exists messages_expires on public.messages(expires_at) where expires_at is not null;
@@ -435,6 +438,7 @@ do $i$ begin
   end if;
 end $i$;
 create index if not exists messages_media on public.messages using hash (media_path) where media_path is not null;
+create unique index if not exists messages_client_id on public.messages(sender_id, client_id) where client_id is not null;
 
 create table if not exists public.reactions (
   message_id bigint not null references public.messages(id) on delete cascade,

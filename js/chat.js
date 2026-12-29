@@ -651,7 +651,11 @@
       var pre = Social.sendCheck(S.chat, S.myId, 'text', txt, null, S.chat.ctx);
       if (pre) { onSendErr(Social.normErr({ code: pre.code, n: pre.n, message: pre.code })); if (pre.code === 'sc_err_slow') startCooldown(pre.n); return; }
       ta.value = ''; autosize(); syncSend(); clearCtx();
-      Social.send(S.id, { kind: 'text', body: txt, reply_to: reply }).then(afterSent, function (e) {
+      // тот же текст после неудачи — то же сообщение: «Отправить ещё раз» не создаёт второе (круг 23, AV1)
+      var sp = S.again && S.again.chat === S.id && S.again.body === txt ? S.again : { kind: 'text', body: txt, reply_to: reply, chat: S.id };
+      S.again = null;
+      Social.send(S.id, sp).then(afterSent, function (e) {
+        S.again = sp;
         if (!ta.value) { ta.value = txt; autosize(); syncSend(); }
         onSendErr(e);
       });
@@ -702,12 +706,14 @@
       var pv = p.kind === 'photo' ? el('div', { class: 'sc-mpv' }, el('img', { src: p.photo, alt: '' }))
         : el('div', { class: 'sc-file sc-file--pv' }, [el('span', { class: 'sc-file__ic', html: ic('file') }), el('span', { class: 'sc-file__t' }, [el('bdi', { dir: 'auto' }, p.file.name), el('small', null, fmtSize(p.file.size))])]);
       var m = App.modal({ title: p.kind === 'photo' ? t('sc_send_photo') : t('sc_send_file'), content: el('div', { class: 'sc-mpvbox' }, [pv, cap, send]) });
+      var sp = { kind: p.kind, photo: p.photo, file: p.file };   // один на окно: повтор — то же сообщение и тот же файл (круг 23, AV1)
       function go() {
         var body = cap.value.trim() || null;
         var pre = Social.sendCheck(S.chat, S.myId, p.kind, body, p.file ? p.file.name : null, S.chat.ctx);
         if (pre) { if (pre.code === 'sc_err_slow') startCooldown(pre.n); fail(Social.normErr({ code: pre.code, n: pre.n })); return; }
         send.disabled = true;
-        Social.send(S.id, { kind: p.kind, photo: p.photo, file: p.file, body: body, reply_to: S.reply ? S.reply.id : null }).then(function (msg) {
+        sp.body = body; sp.reply_to = S.reply ? S.reply.id : null;
+        Social.send(S.id, sp).then(function (msg) {
           m.close(); clearCtx(); afterSent(msg);
         }, function (e) { send.disabled = false; onSendErr(e); });
       }

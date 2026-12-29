@@ -1431,6 +1431,21 @@ step('AS1 friendship clears "declined": a later real request rings again (accept
   psql(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]);
   assert.strictEqual(marks(x, y), '0', 'setup clears marks of current friends');
 });
+step('AV1 client_id: one message per (sender, id); only a uuid; others may use the same id; not editable', function () {
+  const o = newUser('AV own'), m = newUser('AV mem');
+  befriend(o, m);
+  const g = ok(o, "select public.sc_create_group('AV group', array[" + q(m) + "]::uuid[])");
+  const id = '6f1c2d3e-4b5a-4c6d-8e9f-0a1b2c3d4e5f';
+  admin('delete from public.sc_rate');
+  ok(m, "insert into public.messages(chat_id, body, client_id) values (" + q(g) + ", 'one', " + q(id) + ")");
+  fails(m, "insert into public.messages(chat_id, body, client_id) values (" + q(g) + ", 'one again', " + q(id) + ")", 'duplicate key');
+  assert.strictEqual(ok(m, "select count(*) from public.messages where client_id = " + q(id)), '1');
+  ok(o, "insert into public.messages(chat_id, body, client_id) values (" + q(g) + ", 'other sender', " + q(id) + ")");
+  fails(m, "insert into public.messages(chat_id, body, client_id) values (" + q(g) + ", 'junk', 'not-a-uuid <script>')", 'invalid input syntax for type uuid');
+  ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'no id')");
+  ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'no id')");
+  fails(m, "update public.messages set client_id = gen_random_uuid() where client_id = " + q(id) + " and sender_id = auth.uid()", 'permission denied');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

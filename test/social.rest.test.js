@@ -156,6 +156,7 @@ async function step(name, fn) {
     assert.strictEqual(c.length, 1);
     assert.strictEqual(c[0].method, 'POST');
     assert.ok(c[0].path.indexOf('/rest/v1/messages?select=id,chat_id') === 0);
+    assert.ok(/^[0-9a-f-]{36}$/.test(c[0].body.client_id), 'client id (round 23)'); delete c[0].body.client_id;
     assert.deepStrictEqual(c[0].body, { chat_id: 'c1', kind: 'text', body: 'hi', reply_to: 4 });
     assert.strictEqual(c[0].opts.headers.Prefer, 'return=representation');
     assert.strictEqual(m.id, 9);
@@ -191,20 +192,39 @@ async function step(name, fn) {
     assert.strictEqual(c[0].opts.contentType, 'application/octet-stream', 'file uploaded as octet-stream, not its own type');
   });
 
-  await step('send(file): lost reply keeps the file and finds the saved message by its path (round 22, AS2)', async () => {
+  await step('send(file): lost reply keeps the file and finds the saved message (round 22, AS2)', async () => {
     await reset([{ match: '^/rest/v1/messages', method: 'POST', net: true },
-                 { match: '^/rest/v1/messages.*media_path=eq', method: 'GET', value: [{ id: 77, chat_id: 'c1', kind: 'file', file_name: 'a.pdf' }] }]);
+                 { match: '^/rest/v1/messages.*client_id=eq', method: 'GET', value: [{ id: 77, chat_id: 'c1', kind: 'file', file_name: 'a.pdf' }] }]);
     const r = await page.evaluate(() => Social.send('c1', { kind: 'file', file: { name: 'a.pdf', size: 3, data: 'data:application/pdf;base64,JVBERi0=' } })
       .then(m => m.id, e => 'error ' + e.message));
     const c = await calls();
     assert.strictEqual(r, 77);
-    assert.ok(c[2].method === 'GET' && c[2].path.indexOf('media_path=eq.' + encodeURIComponent(c[0].path.replace('/storage/v1/object/chat/', ''))) > 0, c[2].path);
+    assert.ok(c[2].method === 'GET' && c[2].path.indexOf('client_id=eq.' + c[1].body.client_id) > 0, c[2].path);   // с круга 23 — по id сообщения
     assert.ok(!c.some(x => x.method === 'DELETE'), 'file not deleted');
     await reset([{ match: '^/rest/v1/messages', method: 'POST', net: true }]);
     const e2 = await page.evaluate(() => Social.send('c1', { kind: 'file', file: { name: 'a.pdf', size: 3, data: 'data:application/pdf;base64,JVBERi0=' } })
       .then(() => null, e => e.code));
     assert.strictEqual(e2, 'err_network');
     assert.ok(!(await calls()).some(x => x.method === 'DELETE'), 'not saved either: file stays for the nightly cleanup');
+  });
+
+  await step('send: retry with the same object reuses the id and the uploaded file; 409 shows the saved row (round 23, AV1)', async () => {
+    await reset([{ match: '^/rest/v1/messages', method: 'POST', net: true }]);
+    const r = await page.evaluate(() => { window.__sp = { kind: 'file', file: { name: 'a.pdf', size: 3, data: 'data:application/pdf;base64,JVBERi0=' } };
+      return Social.send('c1', window.__sp).then(() => 'sent', e => e.code); });
+    assert.strictEqual(r, 'err_network');
+    const c1 = await calls(), cid = c1[1].body.client_id;
+    assert.ok(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cid), cid);
+    assert.ok(/client_id=eq\./.test(c1[2].path) && /sender_id=eq\./.test(c1[2].path), 'check by client id: ' + c1[2].path);
+    await reset([{ match: '^/rest/v1/messages', method: 'POST', error: { status: 409, code: '23505', message: 'duplicate key value violates unique constraint "messages_client_id"' } },
+                 { match: '^/rest/v1/messages.*client_id=eq', method: 'GET', value: [{ id: 91, chat_id: 'c1', kind: 'file', file_name: 'a.pdf' }] }]);
+    const r2 = await page.evaluate(() => Social.send('c1', window.__sp).then(m => m.id, e => e.code));
+    const c2 = await calls();
+    assert.strictEqual(r2, 91);
+    assert.ok(!c2.some(x => /storage\/v1\/object\/chat\//.test(x.path)), 'no second upload');
+    assert.strictEqual(c2[0].body.client_id, cid, 'same id');
+    assert.strictEqual(c2[0].body.media_path, c1[0].path.replace('/storage/v1/object/chat/', ''), 'same file');
+    assert.ok(!c2.some(x => x.method === 'DELETE'), 'saved file not deleted on 409');
   });
 
   await step('normErr: slow-mode hint becomes n; RLS -> sc_err_no_rights; network -> err_network', async () => {
