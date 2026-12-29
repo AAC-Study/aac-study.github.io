@@ -177,10 +177,20 @@
       return fetch(URL + path, { method: method, headers: h, body: b, keepalive: !!opts.keepalive }).then(function (res) {
         return res.text().then(function (txt) {
           var data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = txt; }
-          if (!res.ok) { var e = new Error((data && (data.msg || data.message || data.error_description || data.error)) || ('HTTP ' + res.status)); e.status = res.status; e.data = data; throw e; }
+          if (!res.ok) {
+            // вход закрыт на сервере (пароль сменили или вышли на другом устройстве): выходим сразу, а не через час (круг 14, AD1)
+            if (sess && h.Authorization === 'Bearer ' + sess.access_token && data &&
+                ((res.status === 401 && data.code === 'PT401') || (res.status === 403 && data.error_code === 'session_not_found'))) gone();
+            var e = new Error((data && (data.msg || data.message || data.error_description || data.error)) || ('HTTP ' + res.status)); e.status = res.status; e.data = data; throw e;
+          }
           return data;
         });
       });
+    }
+    function gone() {
+      saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear();
+      Store.linkNote = 'auth_expired'; emit();
+      Store.ready.then(function () { document.dispatchEvent(new CustomEvent('authexpired')); }, function () {});
     }
     /* токен живёт час: обновляем заранее */
     function fresh() {
@@ -338,6 +348,8 @@
         return x;
       }, function () { return x; });
     }
+    // при открытии: вход ещё жив? (если база старая и сама не отказывает закрытому входу) — ответ 403 обработает http()
+    function liveCheck() { if (sess) fresh().then(function () { return http('GET', '/auth/v1/user'); }).catch(function () {}); }
     function fastStart() {
       if (!sess || Policy.expired() || jwtSetPass()) return false;
       if (/(access_token|error_code|error)=/.test(location.hash || '')) return false;
@@ -349,9 +361,9 @@
     }
     if (fastStart()) {
       Store.ready = Promise.resolve(me);
-      loadMe().then(function () { setTimeout(flushAwards, 2000); emit(); }, function () { if (!sess || !me) emit(); });
+      loadMe().then(function () { setTimeout(flushAwards, 2000); emit(); liveCheck(); }, function () { if (!sess || !me) emit(); });
     } else {
-      Store.ready = expireAtStart().then(fromLink).then(loadMe).then(checkSetPass).then(function (x) { setTimeout(flushAwards, 2000); return x; })
+      Store.ready = expireAtStart().then(fromLink).then(loadMe).then(checkSetPass).then(function (x) { setTimeout(flushAwards, 2000); liveCheck(); return x; })
         .catch(function () { /* нет сети или сессия истекла */ });
     }
 

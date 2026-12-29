@@ -666,7 +666,7 @@ step('R2 only the site\'s own functions are callable (helpers like sc_has_banned
   fails(P.p, "select public.name_key('x')", 'permission denied');
   fails(P.p, "select public.quota_take(" + q(P.p) + ", 'x', 1, 1, interval '1 hour')", 'permission denied');
   fails(P.p, "select public.sc_level(5)", 'permission denied');
-  assert.strictEqual(admin("select string_agg(proname, ',') from pg_proc where pronamespace = 'public'::regnamespace and has_function_privilege('anon', oid, 'execute')"), 'report_issue_guest');
+  assert.strictEqual(admin("select string_agg(proname, ',') from pg_proc where pronamespace = 'public'::regnamespace and has_function_privilege('anon', oid, 'execute')"), 'api_pre_request,report_issue_guest');   // api_pre_request зовёт PostgREST перед каждым запросом (круг 14)
   // профиль всё ещё сохраняется (вычисляемый столбец pub_prefs)
   ok(P.p, "update public.profiles set prefs = '{\"title\":\"newbie\"}' where id = " + q(P.p));
 });
@@ -1218,6 +1218,36 @@ step('AA1 no MFA factors; AA3 admin-created confirmed user keeps password; AA2 c
   assert.strictEqual(n('/object/authenticated/chat/' + dm + '/' + x + '/aa4.jpg') + n('/object/list/chat'), '11', 'member reads and lists');
   assert.strictEqual(n('/object/sign/chat/' + dm + '/' + x + '/aa4.jpg') + n('/storage/v1/object/sign/chat'), '00', 'sign refused');
   assert.strictEqual(n('/object/authenticated/chat/' + dm + '/object/sign/x.jpg'), '1', 'only the route start counts');
+});
+step('AC1/AC2 closed session: no admin issues, no own avatars; AC3 admin password reset not limited; AC4 invite confirmation = sign-up', function () {
+  const x = newUser('AC x'), gone = '21111111-2222-4333-8444-555555555555';
+  const live = admin("insert into auth.sessions(user_id) values (" + q(x) + ") returning id");
+  const sess = function (sid) { return "select set_config('request.jwt.claims', '{\"session_id\":\"" + sid + "\"}', false) \\g /dev/null\n"; };
+  admin("update public.profiles set role = 'admin' where id = " + q(x));
+  admin("insert into public.issues(user_id, info) values (" + q(A) + ", '{\"t\":\"ac1\"}')");
+  assert.notStrictEqual(ok(x, sess(live) + "select count(*) from public.issues"), '0', 'live admin reads issues');
+  assert.strictEqual(ok(x, sess(gone) + "select count(*) from public.issues"), '0', 'closed admin session reads nothing');
+  assert.strictEqual(ok(x, sess(gone) + "delete from public.issues returning id"), '', 'and deletes nothing');
+  admin("insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/ac.jpg') + ")");
+  assert.strictEqual(ok(x, sess(live) + "select count(*) from storage.objects where bucket_id = 'avatars'"), '1');
+  assert.strictEqual(ok(x, sess(gone) + "select count(*) from storage.objects where bucket_id = 'avatars'"), '0');
+  assert.strictEqual(ok(x, sess(gone) + "delete from storage.objects where bucket_id = 'avatars' returning id"), '');
+  assert.ok(/PT401/.test(fails(x, sess(gone) + "\\set VERBOSITY verbose\nselect public.api_pre_request()")), 'pre-request refuses a closed session');
+  ok(x, sess(live) + "select public.api_pre_request()"); ok(x, "select public.api_pre_request()");
+  // AC3: журнал Auth в той же транзакции: админ — только user_modified, человек — ещё и user_updated_password
+  const pw = function (h, acts) {
+    return psql(['-d', DB], "\\set VERBOSITY verbose\nbegin;\n" + acts.map(function (a) { return "insert into auth.audit_log_entries(payload) values ('{\"action\":\"" + a + "\"}');\n"; }).join('') +
+      "update auth.users set encrypted_password = '" + h + "' where id = " + q(x) + ";\ncommit;");
+  };
+  pw('c1', []); pw('c2', []);   // первый пароль и одна смена
+  pw('c3', ['user_modified']); pw('c4', ['user_modified']);   // два сброса админом подряд
+  assert.throws(function () { pw('c5', ['user_updated_password', 'user_modified']); }, /PT429/);
+  assert.throws(function () { pw('c6', []); }, /PT429/, 'no audit log: the 24 h rule');
+  assert.strictEqual(admin("select encrypted_password from auth.users where id = " + q(x)), 'c4');
+  // AC4: приглашение из Dashboard
+  const v = admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, invited_at) values ('ac4@x.y', '{\"name\":\"AC4 v\",\"invite\":\"TEST\"}', 'hashI', null, now()) returning id");
+  admin("update auth.users set email_confirmed_at = now() where id = " + q(v));
+  assert.strictEqual(admin("select encrypted_password || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(v)), '|true');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

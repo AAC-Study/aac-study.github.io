@@ -1248,8 +1248,8 @@ create policy "chat files: upload own" on storage.objects for insert to authenti
 -- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12)
 create or replace function public.sc_file_del_ok(p_name text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select (storage.foldername(p_name))[2] = auth.uid()::text
-      or coalesce(public.sc_can(public.sc_try_uuid((storage.foldername(p_name))[1]), auth.uid(), 'delete'), false);
+  select public.sess_ok() and ((storage.foldername(p_name))[2] = auth.uid()::text
+      or coalesce(public.sc_can(public.sc_try_uuid((storage.foldername(p_name))[1]), auth.uid(), 'delete'), false));
 $$;
 revoke execute on function public.sc_file_del_ok(text) from public, anon;
 grant execute on function public.sc_file_del_ok(text) to authenticated;
@@ -1471,7 +1471,7 @@ declare f text;
     'sc_seen()', 'sc_presence(uuid[])',
     -- в политиках и в вычисляемом столбце pub_prefs
     'me_ok()', 'sc_is_member(uuid)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
-    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)'];
+    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()'];
 begin
   for f in select p.oid::regprocedure::text from pg_proc p
            where p.pronamespace = 'public'::regnamespace
@@ -1482,4 +1482,19 @@ begin
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
   grant execute on function public.report_issue_guest(jsonb) to anon;
+end $$;
+-- Закрытый вход (выход, смена пароля) — сразу без доступа ко всему API, а не через час, когда истечёт токен:
+-- PostgREST вызывает эту функцию перед каждым запросом (Supabase: Securing your API → pre-request). Одна проверка
+-- на запрос вместо проверки в каждой политике (круг 14, AC1/AC2). Файлы (Storage) проверяют свои политики.
+create or replace function public.api_pre_request() returns void
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not public.sess_ok() then raise exception 'session_revoked' using errcode = 'PT401'; end if;
+end $$;
+revoke execute on function public.api_pre_request() from public;
+grant execute on function public.api_pre_request() to anon, authenticated;
+do $$ begin
+  alter role authenticator set pgrst.db_pre_request = 'public.api_pre_request';
+  notify pgrst, 'reload config';
+exception when others then raise notice 'pre-request: % (old tokens keep working up to 1 hour)', sqlerrm;
 end $$;

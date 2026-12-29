@@ -164,8 +164,9 @@ drop table if exists public.signup_repeat;
 create or replace function public.signup_guard() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  -- только подтверждение по письму: аккаунт, созданный админом сразу подтверждённым, пароль сохраняет (круг 13, AA3)
-  if old.email_confirmed_at is null and new.email_confirmed_at is not null and old.confirmation_sent_at is not null then
+  -- только подтверждение по письму (и по приглашению из Dashboard, круг 14 AC4): аккаунт, созданный админом
+  -- сразу подтверждённым, пароль сохраняет (круг 13, AA3)
+  if old.email_confirmed_at is null and new.email_confirmed_at is not null and (old.confirmation_sent_at is not null or old.invited_at is not null) then
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
     delete from public.push_subs where user_id = new.id;
@@ -193,6 +194,13 @@ begin
   raise exception 'mfa_disabled' using errcode = 'PT403';
 end $$;
 revoke execute on function public.mfa_block() from public, anon, authenticated;
+-- факторы, добавленные до этой защиты, удаляем: с ними хозяин аккаунта не сменит пароль никогда (круг 14, AD2)
+do $$ declare n int; begin
+  delete from auth.mfa_factors;   -- вызовы (mfa_challenges) удаляются вместе с ними
+  get diagnostics n = row_count;
+  if n > 0 then raise notice 'mfa: % factor(s) deleted', n; end if;
+exception when others then raise notice 'mfa: factors not deleted: % (check: select count(*) from auth.mfa_factors)', sqlerrm;
+end $$;
 do $$ begin
   drop trigger if exists mfa_block on auth.mfa_factors;
   create trigger mfa_block before insert on auth.mfa_factors for each row execute function public.mfa_block();
@@ -310,6 +318,23 @@ do $b$ begin
   on conflict (id) do nothing;
 exception when others then raise notice 'avatars bucket: %', sqlerrm;
 end $b$;
+-- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
+-- Нет доступа к auth.sessions (Supabase может закрыть) — никого не блокируем, только NOTICE ниже.
+create or replace function public.sess_ok() returns boolean
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare sid text := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
+begin
+  if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
+  return exists(select 1 from auth.sessions where id = sid::uuid);
+end $$;
+revoke execute on function public.sess_ok() from public, anon;
+grant execute on function public.sess_ok() to authenticated;   -- зовут политики Storage (круг 14)
+do $$ begin
+  if not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then
+    raise notice 'auth.sessions: no access, an old token keeps working up to 1 hour after a password change';
+  end if;
+end $$;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
 -- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час.
 -- Это быстрая проверка; точный подсчёт (и одновременные загрузки) — в триггере storage_quota (social.sql).
@@ -338,14 +363,14 @@ create policy "avatars: upload own" on storage.objects for insert to authenticat
   with check (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text and public.avatar_upload_ok());
 drop policy if exists "avatars: update own" on storage.objects;
 create policy "avatars: update own" on storage.objects for update to authenticated
-  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text and (select public.sess_ok()));
 drop policy if exists "avatars: delete own" on storage.objects;
 create policy "avatars: delete own" on storage.objects for delete to authenticated
-  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text and (select public.sess_ok()));
 -- без SELECT Storage не даёт удалить файл: старые аватарки копились, после 5 смен фото не менялось (проверка 28.12)
 drop policy if exists "avatars: read own" on storage.objects;
 create policy "avatars: read own" on storage.objects for select to authenticated
-  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text);
+  using (bucket_id = 'avatars' and (storage.foldername(name))[1] = auth.uid()::text and (select public.sess_ok()));   -- закрытый вход: круг 14, AC2
 -- типы файлов — и для бакета, созданного раньше (если Storage не даёт менять бакет из SQL — выставить в Dashboard)
 do $b$ begin
   update storage.buckets set allowed_mime_types = array['image/jpeg','image/png','image/webp'] where id = 'avatars';
@@ -380,22 +405,6 @@ revoke insert, update, delete on public.push_subs from anon, authenticated;
 -- banned меняет только админ (через admin_ban); сам человек его поменять не может (update разрешён только на name, avatar_url, frame, prefs).
 alter table public.profiles add column if not exists banned boolean not null default false;
 
--- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
--- Нет доступа к auth.sessions (Supabase может закрыть) — никого не блокируем, только NOTICE ниже.
-create or replace function public.sess_ok() returns boolean
-language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare sid text := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
-begin
-  if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-     or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
-  return exists(select 1 from auth.sessions where id = sid::uuid);
-end $$;
-revoke execute on function public.sess_ok() from public, anon, authenticated;
-do $$ begin
-  if not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then
-    raise notice 'auth.sessions: no access, an old token keeps working up to 1 hour after a password change';
-  end if;
-end $$;
 create or replace function public.me_ok() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.profiles where id = auth.uid() and not banned) and public.sess_ok();
@@ -450,6 +459,16 @@ end $$;
 -- забаненный не пишет о проблемах и не получает очки
 drop policy if exists "issues: anyone signed in can report" on public.issues;
 create policy "issues: anyone signed in can report" on public.issues for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+-- админ — ещё и me_ok(): не забанен и вход не закрыт (раньше смотрели только role, круг 14 AC1)
+drop policy if exists "issues: admin reads" on public.issues;
+create policy "issues: admin reads" on public.issues for select to authenticated
+  using ((select public.me_ok()) and exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
+drop policy if exists "issues: admin deletes" on public.issues;
+create policy "issues: admin deletes" on public.issues for delete to authenticated
+  using ((select public.me_ok()) and exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
+drop policy if exists "issues: admin updates" on public.issues;
+create policy "issues: admin updates" on public.issues for update to authenticated
+  using ((select public.me_ok()) and exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
 -- и не меняет профиль, не подписывает устройства на пуши (токен живёт ещё до часа после бана, проверка 28.12)
 drop policy if exists "profiles: update own" on public.profiles;
 create policy "profiles: update own" on public.profiles for update to authenticated
@@ -707,7 +726,8 @@ begin
         end if;
       exception when others then null;   -- нет таблицы/прав — обычное правило
       end;
-      if last is not null then raise exception 'pass_cooldown' using errcode = 'PT429'; end if;   -- PTxxx: 429 вместо 500 (круг 9, S3)
+      -- решение — в конце транзакции (pass_cooldown_end): сброс админом (Dashboard, admin API) ждать не должен (круг 14, AC3)
+      if last is not null then perform set_config('aac.pass_cooldown', new.id::text, true); end if;
     end if;
     insert into public.pass_changes(user_id, changed_at) values (new.id, now())
       on conflict (user_id) do update set changed_at = excluded.changed_at;
@@ -718,6 +738,25 @@ revoke execute on function public.pass_cooldown() from public, anon, authenticat
 drop trigger if exists pass_cooldown on auth.users;
 create trigger pass_cooldown before update of encrypted_password on auth.users
   for each row execute function public.pass_cooldown();
+-- Supabase Auth меняет пароль одним и тем же UPDATE и для человека, и для админа. Различаются они только журналом
+-- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Журнала нет — правило 24 ч.
+create or replace function public.pass_cooldown_end() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare acts text[];
+begin
+  if coalesce(current_setting('aac.pass_cooldown', true), '') <> new.id::text then return null; end if;
+  begin
+    select array_agg(payload->>'action') into acts from auth.audit_log_entries
+      where xmin::text = (pg_current_xact_id()::xid)::text;
+  exception when others then acts := null;
+  end;
+  if 'user_modified' = any(acts) and not 'user_updated_password' = any(acts) then return null; end if;
+  raise exception 'pass_cooldown' using errcode = 'PT429';
+end $$;
+revoke execute on function public.pass_cooldown_end() from public, anon, authenticated;
+drop trigger if exists pass_cooldown_end on auth.users;
+create constraint trigger pass_cooldown_end after update of encrypted_password on auth.users
+  deferrable initially deferred for each row execute function public.pass_cooldown_end();
 
 -- Проверка безопасности 03.11: настройки профиля не больше ~8 КБ.
 alter table public.profiles drop constraint if exists profiles_prefs_size;
