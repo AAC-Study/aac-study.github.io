@@ -214,7 +214,7 @@ step('locked styles cannot be saved from the console', function () {
 step('storage: only members read, upload only into own folder', function () {
   ok(B, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + B + '/p.jpg') + ")");
   fails(B, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + A + '/p.jpg') + ")", 'row-level security');
-  fails(D, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + D + '/p.jpg') + ")", 'row-level security');
+  fails(D, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + D + '/p.jpg') + ")", 'sc_err_not_member');   // причина словами (K7)
   assert.strictEqual(ok(D, "select count(*) from storage.objects where bucket_id = 'chat'"), '0');
   assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '1');
 });
@@ -398,7 +398,7 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   fails(C, "select public.sc_rate_take('msg', 1000, 0.001)", 'permission denied');
   // chat files: 60 per hour
   admin("set session_replication_role = replica; insert into storage.objects(bucket_id, name) select 'chat', " + q(cid + '/' + C + '/f') + " || g from generate_series(1, 60) g");   // уже лежащие файлы (без счётчика)
-  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/x.jpg') + ")", 'row-level security');
+  fails(C, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + C + '/x.jpg') + ")", 'sc_err_upload_rate');
   ok(A, "insert into storage.objects(bucket_id, name) values ('chat', " + q(cid + '/' + A + '/x.jpg') + ")");
   // chat files: ~300 MB total
   admin("update storage.objects set created_at = now() - interval '2 hours', metadata = '{\"size\":6000000,\"mimetype\":\"application/pdf\"}' where name like " + q(cid + '/' + C + '/f%'));
@@ -703,7 +703,7 @@ step('R7 banned with a valid token: no uploads, no marks, no reading friends/not
   ok(A, rpc('admin_ban', q(x) + ', true'));
   fails(x, "insert into storage.objects(bucket_id, name) values ('avatars', " + q(x + '/a.jpg') + ")", 'sc_err_banned');
   fails(x, "insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/a.jpg') + ")", 'sc_err_banned');
-  assert.strictEqual(ok(x, "select public.avatar_upload_ok()::text || public.sc_can_upload(" + q(dm) + ")::text"), 'falsefalse', 'policy pre-checks refuse too');
+  fails(x, "select public.avatar_upload_ok()", 'sc_err_banned'); fails(x, "select public.sc_can_upload(" + q(dm) + ")", 'sc_err_banned');   // проверки политик — тоже, с причиной (K7)
   ok(x, rpc('sc_mute', q(dm) + ', true')); ok(x, rpc('sc_here', q(dm) + ', true'));
   admin("update public.chat_members set last_read_at = '2001-01-01' where chat_id = " + q(dm) + " and user_id = " + q(x));
   ok(x, rpc('sc_mark_read', q(dm)));
@@ -1151,15 +1151,16 @@ step('S3 second password change within 24 h: error code PT429 (Auth answers 429 
 });
 step('S12 direct chat: no file uploads after block (either way) or unfriend, like messages; support chat unchanged', function () {
   const x = newUser('S12 x'), y = newUser('S12 y'); befriend(x, y); const dm = ok(x, rpc('sc_open_direct', q(y)));
-  const can = function (u, c) { return ok(u, "select public.sc_can_upload(" + q(c) + ")::text"); };
+  // отказ — с причиной (K7)
+  const can = function (u, c) { const r = as(u, "select public.sc_can_upload(" + q(c) + ")::text"); return r.ok ? r.out : (r.err.match(/sc_err_[a-z_]+/) || [r.err])[0]; };
   assert.strictEqual(can(x, dm), 'true');
   ok(y, rpc('sc_block', q(x) + ', true'));
-  assert.strictEqual(can(x, dm) + can(y, dm), 'falsefalse', 'blocked either way');
-  fails(x, "insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/b.jpg') + ")", 'row-level security');
+  assert.strictEqual(can(x, dm) + can(y, dm), 'sc_err_blockedsc_err_blocked', 'blocked either way');
+  fails(x, "insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/b.jpg') + ")", 'sc_err_blocked');
   ok(y, rpc('sc_block', q(x) + ', false'));
   assert.strictEqual(can(x, dm), 'true', 'unblocked, still friends');
   ok(x, rpc('sc_friend_remove', q(y)));
-  assert.strictEqual(can(x, dm) + can(y, dm), 'falsefalse', 'unfriended');
+  assert.strictEqual(can(x, dm) + can(y, dm), 'sc_err_not_friendssc_err_not_friends', 'unfriended');
   const sup = ok(x, rpc('sc_support_open', ''));
   assert.strictEqual(can(x, sup), 'true', 'support chat unchanged');
 });
@@ -1497,6 +1498,127 @@ step('AZ2 restricted member reaction → sc_err_restricted (not "reactions off")
   const mid = ok(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'x') returning id");
   ok(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'restrict')");
   fails(m, "select public.sc_react(" + mid + ", '👍')", 'sc_err_restricted');
+});
+step('K1 «Поддержка/Support/תמיכה» (look-alikes, with digits/signs) reserved for names and group titles', function () {
+  const u = newUser('K1 user'), f = newUser('K1 f'); befriend(u, f);
+  const setName = (n) => as(u, "update public.profiles set name = " + q(n) + " where id = auth.uid()");
+  for (const n of ['Поддержка', 'SUPPORT', 'S u p p o r t', '\u0405upport', 'תמיכה', '🛟 Поддержка 2', 'support!!', 'Пoддepжкa'])
+    assert.ok(/sc_err_bad_name/.test(setName(n).err || ''), 'reserved: ' + n);
+  for (const n of ['Поддержка друзей', 'Supporter', 'Миша']) assert.ok(setName(n).ok, 'allowed: ' + n);
+  admin("delete from public.sc_rate where kind = 'group'");
+  fails(u, rpc('sc_create_group', "'Support', array[" + q(f) + "]::uuid[]"), 'sc_err_title_taken');
+  const g = ok(u, rpc('sc_create_group', "'Study', array[" + q(f) + "]::uuid[]"));
+  fails(u, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'תמיכה' }))), 'sc_err_title_taken');
+  assert.strictEqual(admin("select public.profile_name('{\"name\":\"Поддержка\"}'::jsonb, 'x@y.z', " + q(u) + ") like 'User %'"), 't', 'sign-up fallback');
+});
+step('K2 award: at most 1000 points per user per day; refused award is not stored; next day works', function () {
+  const u = newUser('K2 user');
+  admin("insert into public.award_keys(key) select 'read:k2-' || g from generate_series(1, 120) g on conflict do nothing");
+  admin("delete from public.sc_rate where user_id = " + q(u));
+  let got = 0, refused = 0;
+  for (let i = 1; i <= 120; i++) {
+    if (i % 25 === 0) admin("delete from public.sc_rate where user_id = " + q(u));   // частотный лимит — не про это
+    const r = as(u, "select public.award('read:k2-" + i + "')");
+    if (r.ok) got++; else { assert.ok(/xp_day_limit/.test(r.err), r.err); refused++; }
+  }
+  assert.strictEqual(got, 100); assert.strictEqual(refused, 20);
+  assert.strictEqual(admin("select xp || '|' || (select count(*) from public.progress where user_id = " + q(u) + ") from public.profiles where id = " + q(u)), '1000|100');
+  admin("update public.sc_quota set win = now() - interval '25 hours' where user_id = " + q(u) + " and kind = 'xp_day'");
+  ok(u, "select public.award('read:k2-101')");
+  assert.strictEqual(admin("select xp from public.profiles where id = " + q(u)), '1010');
+});
+step('K4 block / pin / member action: empty or unknown person → sc_err_no_user, nothing stored', function () {
+  const u = newUser('K4 u'), f = newUser('K4 f'); befriend(u, f);
+  admin("delete from public.sc_rate where kind = 'group'");
+  const g = ok(u, rpc('sc_create_group', "'K4', array[" + q(f) + "]::uuid[]"));
+  const ghost = '6f1c2d3e-4b5a-4c6d-8e9f-0a1b2c3d4e5f';
+  for (const x of ['null', q(ghost)]) {
+    fails(u, rpc('sc_block', x + ', true'), 'sc_err_no_user');
+    fails(u, rpc('sc_pin_user', x + ', true'), 'sc_err_no_user');
+    for (const a of ['ban', 'kick', 'promote', 'restrict']) fails(u, "select public.sc_member_action(" + q(g) + ", " + x + ", " + q(a) + ")", 'sc_err_no_user');
+  }
+  assert.strictEqual(admin("select count(*) from public.user_marks where owner_id = " + q(u)) + admin("select count(*) from public.chat_bans where chat_id = " + q(g)), '00');
+});
+step('K5 group restriction survives leave/rejoin, kick/re-add, ban/unban/re-add, demote; only unrestrict or a promote by someone allowed lifts it', function () {
+  const o = newUser('K5 own'), m = newUser('K5 mem'), a = newUser('K5 adm'); befriend(o, m); befriend(o, a); befriend(a, m);
+  admin("delete from public.sc_rate where kind in ('group', 'gadd')");
+  const g = ok(o, rpc('sc_create_group', "'K5', array[" + q(m) + "," + q(a) + "]::uuid[]"));
+  const act = (who, t, what, r) => as(who, "select public.sc_member_action(" + q(g) + ", " + q(t) + ", " + q(what) + ", null, " + q(r || '{}') + "::jsonb)");
+  const send = () => as(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi')");
+  const add = (who) => { admin("delete from public.sc_rate where kind = 'gadd'"); return as(who, rpc('sc_group_add', q(g) + ", array[" + q(m) + "]::uuid[]")); };
+  const restricted = (why) => { admin("delete from public.sc_rate where kind = 'msg'"); assert.ok(/sc_err_restricted/.test(send().err || ''), 'still restricted after ' + why); };
+  assert.ok(act(o, a, 'promote', '{"add":true,"promote":true}').ok);
+  assert.ok(act(o, m, 'restrict').ok); restricted('restrict');
+  assert.ok(as(m, rpc('sc_leave', q(g))).ok); assert.ok(add(o).ok); restricted('leave + re-add');
+  assert.ok(act(o, m, 'kick').ok); assert.ok(add(a).ok); restricted('kick + re-add by an admin');
+  assert.ok(act(o, m, 'ban').ok); assert.ok(act(o, m, 'unban').ok); assert.ok(add(o).ok); restricted('ban + unban + re-add');
+  assert.ok(act(o, m, 'demote').ok); restricted('demote');
+  assert.ok(/sc_err_no_rights/.test(act(a, m, 'promote', '{"add":true}').err || ''), 'admin without "ban" cannot promote a restricted member');
+  restricted('refused promote');
+  assert.ok(act(o, m, 'unrestrict').ok); admin("delete from public.sc_rate where kind = 'msg'"); assert.ok(send().ok, 'unrestrict lifts');
+  assert.ok(act(o, m, 'restrict').ok); assert.ok(act(o, m, 'promote', '{}').ok); admin("delete from public.sc_rate where kind = 'msg'"); assert.ok(send().ok, 'owner promote lifts');
+  assert.strictEqual(admin("select count(*) from public.chat_restrictions where chat_id = " + q(g)), '0');
+  // время вышло — снова можно, и после выхода тоже
+  assert.ok(act(o, m, 'demote').ok); assert.ok(as(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'restrict', " + q(new Date(Date.now() + 3600e3).toISOString()) + ")").ok);
+  admin("update public.chat_restrictions set until = now() - interval '1 minute' where chat_id = " + q(g));
+  assert.ok(as(m, rpc('sc_leave', q(g))).ok); assert.ok(add(o).ok); admin("delete from public.sc_rate where kind = 'msg'"); assert.ok(send().ok, 'expired restriction is gone');
+  fails(m, "update public.chat_members set restricted_until = null where chat_id = " + q(g), 'permission denied');
+});
+step('K6 one storage budget per person, daily write budget, sign-up data cap, admin DB size', function () {
+  const u = newUser('K6 u'), f = newUser('K6 f'); befriend(u, f);
+  const store = () => admin("select coalesce((select n from public.sc_quota where user_id = " + q(u) + " and kind = 'store'), 0)");
+  const real = () => admin("select coalesce(sum(b), 0) from (select octet_length(to_jsonb(m)::text) b from public.messages m where sender_id = " + q(u) +
+    " union all select octet_length(to_jsonb(d)::text) from public.drafts d where user_id = " + q(u) +
+    " union all select octet_length((to_jsonb(p) - 'pub_prefs')::text) from public.profiles p where id = " + q(u) +
+    " union all select octet_length(to_jsonb(c)::text) from public.chats c where owner_id = " + q(u) + ") x");
+  admin("delete from public.sc_rate where kind = 'group'");
+  const g = ok(u, rpc('sc_create_group', "'K6', array[" + q(f) + "]::uuid[]"));
+  const big = "jsonb_build_object('text', repeat('x', 20000))";
+  ok(u, "insert into public.drafts(key, data) values ('k6', " + big + ")");
+  for (let i = 0; i < 3; i++) ok(u, "insert into public.drafts(key, data) values ('k6', " + big + ") on conflict (user_id, key) do update set data = excluded.data");
+  admin("delete from public.sc_rate where user_id = " + q(u)); ok(u, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hello')");
+  assert.strictEqual(store(), real(), 'counter follows real size (upsert counted once)');
+  // полно: новое не пишется, удалить можно, служба/Dashboard не упирается
+  admin("update public.sc_quota set n = 50000000 - 100 where user_id = " + q(u) + " and kind = 'store'");
+  fails(u, "insert into public.drafts(key, data) values ('k6b', " + big + ")", 'sc_err_store_full');
+  admin("delete from public.sc_rate where user_id = " + q(u)); fails(u, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'more')", 'sc_err_store_full');
+  fails(u, "update public.drafts set data = jsonb_build_object('text', repeat('y', 40000)) where key = 'k6'", 'sc_err_store_full');
+  assert.strictEqual(admin("select count(*) from public.drafts where user_id = " + q(u)), '1');
+  const before = +store(); ok(u, "delete from public.drafts where key = 'k6'"); assert.ok(+store() < before - 20000, 'delete frees space');
+  admin("insert into public.drafts(user_id, key, data) values (" + q(u) + ", 'dash', " + big + ")");
+  admin("delete from public.drafts where user_id = " + q(u) + " and key = 'dash'");
+  // перезапись по кругу: 1 ГБ в сутки
+  ok(u, "insert into public.drafts(key, data) values ('k6', '{}')");
+  admin("update public.sc_quota set n = 1000000000 - 10 where user_id = " + q(u) + " and kind = 'write_day'");
+  fails(u, "update public.drafts set data = '{\"a\":1}' where key = 'k6'", 'sc_err_write_budget');
+  fails(u, rpc('sc_group_update', q(g) + ", '{\"about\":\"x\"}'"), 'sc_err_write_budget');
+  admin("update public.sc_quota set win = now() - interval '25 hours' where user_id = " + q(u) + " and kind = 'write_day'");
+  ok(u, "update public.drafts set data = '{\"a\":1}' where key = 'k6'");
+  // каждый запуск setup пересчитывает по факту
+  admin("update public.sc_quota set n = 123 where user_id = " + q(u) + " and kind = 'store'");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(store(), real(), 'setup recounts');
+  // данные регистрации — до 4 КБ
+  assert.throws(() => admin("insert into auth.users(email, raw_user_meta_data) values ('k6big@x.y', jsonb_build_object('name', 'Big', 'invite', 'TEST', 'junk', repeat('z', 5000)))"), /bad_signup_data/);
+  assert.throws(() => admin("update auth.users set raw_user_meta_data = jsonb_build_object('junk', repeat('z', 5000)) where id = " + q(u)), /bad_signup_data/);
+  admin("update auth.users set email = email where id = " + q(u));
+  // размер базы — только админу
+  fails(u, rpc('admin_db_size', ''), 'not_admin');
+  assert.ok(+ok(A, rpc('admin_db_size', '')) > 1000000);
+});
+step('K8/K9 confirm by link: neutral name from the email start; another letter for a taken Gmail variant is refused', function () {
+  const u = admin("insert into auth.users(email, raw_user_meta_data, email_confirmed_at, confirmation_sent_at) values ('k8.neutral@x.y', '{\"name\":\"Evil Name\",\"invite\":\"TEST\"}', null, now()) returning id");
+  admin("update auth.users set email_confirmed_at = now() where id = " + q(u));
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(u)), 'k8.neutral');
+  admin("update public.app_secrets set value = 'gmail.com,x.y' where key = 'email_domains'");
+  try {
+    const g = (em) => admin("insert into auth.users(email, raw_user_meta_data, email_confirmed_at, confirmation_sent_at) values ('" + em + "', '{\"name\":\"K9 g\",\"invite\":\"TEST\"}', null, now() - interval '1 hour') returning id");
+    const v1 = g('k9.dup@gmail.com'), v2 = g('k9dup+b@gmail.com');
+    admin("update auth.users set confirmation_sent_at = now() where id = " + q(v2));   // ящик ещё свободен — письмо можно
+    admin("update auth.users set email_confirmed_at = now() where id = " + q(v1));
+    assert.throws(() => admin("update auth.users set confirmation_sent_at = now() where id = " + q(v2)), /email_already_registered/);
+    admin("update auth.users set email = email where id = " + q(v2));   // остальное не трогаем
+  } finally { admin("update public.app_secrets set value = '' where key = 'email_domains'"); }
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

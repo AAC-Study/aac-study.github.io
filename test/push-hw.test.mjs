@@ -212,6 +212,15 @@ await step('round 25: banned only in the database (profiles.banned) cannot save 
   W.profiles = W.profiles.filter((x) => x.id !== 'u1');
   assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: 'p', auth: 'a' } } }), 200, 'not banned: saves');
 });
+await step('round 26 (AE1): odd hwRemind values are skipped or read as default; the rest still get the reminder', async () => {
+  reset(); W.now = new RealDate('2026-11-04T09:05:00Z');
+  const odd = [{ hwRemind: 'x' }, { hwRemind: 5 }, { hwRemind: [1] }, { hwRemind: { time: {}, tz: 5, on: 'no' } }, { hwRemind: { tz: 'Mars/Base' } }, null, 'prefs'];
+  odd.forEach((pr, i) => { W.subs.push(sub('odd' + i, 'ru')); W.profiles.push({ id: 'odd' + i, prefs: pr }); });
+  W.profiles.push({ id: 'zz', prefs: {} }); W.subs.push(sub('zz', 'ru'));
+  const r = await tick();
+  assert.strictEqual(r.status, 200);
+  assert.ok(who().includes('dflt') && who().includes('zz'), JSON.stringify(who()));
+});
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);

@@ -88,15 +88,24 @@ $$;
 -- что показывается как имя или название — ник, название и описание группы, имя файла (круг 19, AM3)
 create or replace function public.has_bidi(p text) returns boolean
 language sql immutable as $$ select coalesce(p ~ '[\u202A-\u202E\u2066-\u2069]', false) $$;
+-- «Поддержка/Support/תמיכה» (похожими буквами, со знаками и цифрами вокруг) — только у чата поддержки: иначе пуш от такого
+-- имени или группы выглядел как от поддержки (круг 26, K1/AY3). Если база не знает букв (не UTF-8) — ничего не запрещаем.
+create or replace function public.name_reserved(p text) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select regexp_replace(public.name_key(p), '[^[:alpha:]]+', '', 'g')
+         in (public.name_key('поддержка'), public.name_key('support'), public.name_key('תמיכה'));
+$$;
 create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select char_length(coalesce(p_name, '')) between 1 and 64
      and not public.has_bidi(p_name)
+     and not public.name_reserved(p_name)
      and regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
      and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
                     and public.name_key(a.name) = public.name_key(p_name));
 $$;
 revoke execute on function public.name_ok(text, uuid) from public, anon, authenticated;
+revoke execute on function public.name_reserved(text) from public, anon, authenticated;
 
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.profile_name(p_meta jsonb, p_email text, p_id uuid) returns text
@@ -112,6 +121,7 @@ begin
       nm := left(base, 58) || ' (' || i || ')';
       exit when public.name_ok(nm, p_id);
     end loop;
+    if not public.name_ok(nm, p_id) then nm := 'User ' || left(p_id::text, 4); end if;   -- «Поддержка (2)» тоже нельзя (круг 26)
   end if;
   return nm;
 end $$;
@@ -141,6 +151,8 @@ begin
   if not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
+  -- один ящик — по очереди: две одновременные регистрации «+меток» одного Gmail иначе проходили обе (круг 26, K3/AI1)
+  perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));
   if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
   if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 or not public.name_ok(btrim(coalesce(new.raw_user_meta_data->>'name', '')), new.id) then
@@ -156,6 +168,20 @@ end $$;
 -- уже существующие профили остаются видны (по умолчанию true): старые записи по почте не сверяем —
 -- в копии живых данных у всех email_confirmed_at пустой, сверка спрятала бы всех
 alter table public.profiles add column if not exists confirmed boolean not null default true;
+-- данные регистрации (имя, код) — маленькие; без предела в auth.users можно было класть мегабайты (круг 26, K6).
+-- Проверяем только новое/изменённое: старые записи и служебные обновления GoTrue не трогаем
+create or replace function public.meta_cap() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if (tg_op = 'INSERT' or new.raw_user_meta_data is distinct from old.raw_user_meta_data)
+     and octet_length(coalesce(new.raw_user_meta_data::text, '')) > 4096 then
+    raise exception 'bad_signup_data' using errcode = 'PT400';
+  end if;
+  return new;
+end $$;
+drop trigger if exists meta_cap on auth.users;
+create trigger meta_cap before insert or update of raw_user_meta_data on auth.users
+  for each row execute function public.meta_cap();
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
@@ -164,7 +190,11 @@ create or replace function public.handle_user_confirmed() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if old.email_confirmed_at is null and new.email_confirmed_at is not null then
-    update public.profiles set confirmed = true, name = public.profile_name(new.raw_user_meta_data, new.email, new.id)
+    -- по ссылке из письма: имя из регистрации мог ввести не хозяин почты (Y1) — ставим нейтральное из начала почты.
+    -- Браузер, где регистрировались, после пароля сам вернёт введённое там имя (W4); хозяин меняет имя в настройках (круг 26, K8)
+    update public.profiles set confirmed = true,
+           name = public.profile_name(case when old.confirmation_sent_at is not null or old.invited_at is not null
+                                           then '{}'::jsonb else new.raw_user_meta_data end, new.email, new.id)
      where id = new.id and not confirmed;
   end if;
   return new;
@@ -181,10 +211,17 @@ drop table if exists public.signup_repeat;
 create or replace function public.signup_guard() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  -- ещё одно письмо «подтверди» на второй вариант Gmail, когда ящик уже занят: подтвердить его всё равно нельзя —
+  -- отказ сразу, сайт скажет «на этот ящик уже есть аккаунт» вместо круга «отправить ещё раз» (круг 26, K9/AH3)
+  if old.email_confirmed_at is null and new.email_confirmed_at is null and new.confirmation_sent_at is distinct from old.confirmation_sent_at
+     and new.confirmation_sent_at is not null and public.gmail_taken(new.email, new.id) then
+    raise exception 'email_already_registered' using errcode = 'PT400';
+  end if;
   -- только подтверждение по письму (и по приглашению из Dashboard, круг 14 AC4): аккаунт, созданный админом
   -- сразу подтверждённым, пароль сохраняет (круг 13, AA3)
   if old.email_confirmed_at is null and new.email_confirmed_at is not null and (old.confirmation_sent_at is not null or old.invited_at is not null) then
     -- несколько «+меток» одного Gmail зарегистрировали до подтверждения: подтвердить можно только одну (AE3)
+    perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));   -- одновременные подтверждения — по очереди (K3/AI1)
     if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
@@ -232,6 +269,7 @@ begin
   if new.email is distinct from old.email and not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
+  if new.email is distinct from old.email then perform pg_advisory_xact_lock(hashtext(public.email_key(new.email))); end if;   -- K3/AI1
   if new.email is distinct from old.email and public.gmail_taken(new.email, new.id) then
     raise exception 'email_already_registered' using errcode = 'PT400';
   end if;
@@ -286,6 +324,9 @@ begin
     select xp into new_xp from public.profiles where id = auth.uid();
     return json_build_object('added', 0, 'xp', new_xp);
   end if;
+  -- не больше 1000 очков в сутки: очки «без работы» (тысячи ключей подряд) иначе копились без конца (круг 26, K2).
+  -- Ошибка откатывает и запись в progress: сайт отложит эти очки и пришлёт позже.
+  if not public.quota_take(auth.uid(), 'xp_day', pts, 1000, interval '1 day') then raise exception 'xp_day_limit'; end if;
   update public.profiles set xp = xp + pts where id = auth.uid() returning xp into new_xp;
   return json_build_object('added', pts, 'xp', new_xp);
 end $$;
@@ -412,11 +453,16 @@ $$;
 create or replace function public.avatar_upload_ok() returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
-  return public.me_ok() and public.sc_upload_route_ok()
-     and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
-            and (storage.foldername(o.name))[1] = auth.uid()::text) < 5
-     and (select count(*) from storage.objects o where o.bucket_id = 'avatars'
-            and (storage.foldername(o.name))[1] = auth.uid()::text and o.created_at > now() - interval '1 hour') < 20;
+  if auth.uid() is null or not public.sess_ok() or not public.sc_upload_route_ok() then return false; end if;
+  -- причина — своим кодом, как в чате (круг 26, K7)
+  if not public.me_ok() then raise exception 'sc_err_banned' using errcode = '42501'; end if;
+  if (select count(*) from storage.objects o where o.bucket_id = 'avatars'
+        and (storage.foldername(o.name))[1] = auth.uid()::text) >= 5
+     or (select count(*) from storage.objects o where o.bucket_id = 'avatars'
+        and (storage.foldername(o.name))[1] = auth.uid()::text and o.created_at > now() - interval '1 hour') >= 20 then
+    raise exception 'sc_err_upload_rate' using errcode = '42501';
+  end if;
+  return true;
 end $$;
 revoke execute on function public.avatar_upload_ok() from public, anon;
 grant execute on function public.avatar_upload_ok() to authenticated;
@@ -638,6 +684,7 @@ update public.push_subs set lang = case when lang is null or lang in ('he', 'ru'
 create or replace function public.push_subs_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  perform public.quota_lock(new.user_id, 'push_subs');   -- одновременные устройства — по очереди: не больше 10 (круг 26, K3)
   if (select count(*) from public.push_subs where user_id = new.user_id and endpoint <> new.endpoint) >= 10 then
     delete from public.push_subs where endpoint = (select endpoint from public.push_subs where user_id = new.user_id order by created_at limit 1);
   end if;

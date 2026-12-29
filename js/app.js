@@ -299,7 +299,7 @@
     app.innerHTML = '';
     document.title = t('app_name');
     var errBox = el('div', { class: 'form-error', role: 'alert', style: 'display:none' });
-    if (mode === 'forgot') return renderForgot(app, errBox);
+    if (mode === 'forgot') return renderForgot(app, errBox, opts);
     var isReg = mode === 'register';
     function field(id, label, type, extra) {
       var input = el('input', { class: 'input', id: id, name: id, type: type, autocomplete: extra && extra.ac, required: true, dir: extra && extra.dir });
@@ -352,6 +352,7 @@
         busy = false; cfReset();
         // вход до подтверждения почты: показываем «проверь почту» с кнопкой «отправить ещё раз»
         if (!isReg && er.code === 'err_not_confirmed') { checkMail(String(v('f-email')).trim().toLowerCase()); return; }
+        if (er.noPass) { renderAuth('forgot', { note: 'pw_none_note', email: String(v('f-email')).trim() }); return; }
         var code = er.code || (isReg ? 'err_signup' : 'err_login');
         if (isReg && code === 'err_login') code = 'err_signup';
         fillErr(errBox, t(code), er, isReg ? 'R' : 'L');
@@ -382,7 +383,12 @@
         rBtn.disabled = true;
         Store.auth.resend({ email: email, captcha: cf.token }).then(function () {
           cfReset(); U.toast(t('auth_resent')); tick(60);
-        }, function (er) { cfReset(); rBtn.disabled = false; fillErr(rErr, t(er.code || 'err_recover'), er, 'M'); });
+        }, function (er) {
+          cfReset();
+          // второй вариант уже занятого Gmail: письмо не поможет — сразу «Забыли пароль» для того аккаунта (K9/AH3)
+          if (er.code === 'err_exists') { renderAuth('forgot', { note: 'pw_gmail_taken', email: email }); return; }
+          rBtn.disabled = false; fillErr(rErr, t(er.code || 'err_recover'), er, 'M');
+        });
       });
       form.appendChild(el('div', { class: 'auth-resend', style: 'margin-top:14px;text-align:center' }, [el('p', { class: 'muted', style: 'margin:0 0 6px' }, t('auth_resend_q')), rBox, rBtn, rErr]));
       if (fresh) tick(60);
@@ -420,13 +426,15 @@
     ]));
     return card;
   }
-  function renderForgot(app, errBox) {
+  function renderForgot(app, errBox, opts) {
+    opts = opts || {};
     document.title = t('app_name');
     var email = el('input', { class: 'input', id: 'f-email', type: 'email', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', autocomplete: 'email', dir: 'ltr', required: true });
+    if (opts.email) email.value = opts.email;
     function showErr(txt) { errBox.textContent = txt; errBox.style.display = 'block'; }
     var form = el('form', { novalidate: true }, [
       errBox,
-      el('p', { class: 'muted' }, t('pw_forgot_hint')),
+      el('p', { class: 'muted' }, t(opts.note || 'pw_forgot_hint')),   // пришли сюда из тупика — почему (K9)
       el('label', { class: 'field', for: 'f-email' }, [el('span', { class: 'field__label' }, t('email')), email]),
       cfBox(showErr),
       el('button', { class: 'btn btn--primary', type: 'submit', style: 'width:100%;margin-top:6px' }, t('pw_send'))
@@ -504,8 +512,10 @@
       var yes = el('button', { type: 'button', class: 'btn btn--primary btn--block' }, t('pw_link_yes'));
       var no = el('button', { type: 'button', class: 'btn btn--block' }, t('pw_link_no'));
       yes.addEventListener('click', function () { yes.disabled = no.disabled = true; Store.linkAccept().then(function () { render(); }, function () { render(); }); });
-      no.addEventListener('click', function () { yes.disabled = no.disabled = true; Store.linkReject().then(function () { App.go('/'); render(); }); });
       var su = Store.linkKind === 'signup';   // ссылка «подтверди почту» — свои слова (круг 12)
+      // «Нет» на подтверждении: почта уже подтверждена, а пароля нет — не «войди с паролем», а «Забыли пароль» (K9/Z2)
+      var lEmail = Store.pendingLink.user.email || '';
+      no.addEventListener('click', function () { yes.disabled = no.disabled = true; Store.linkReject().then(function () { App.go('/'); render(); if (su) renderAuth('forgot', { note: 'pw_link_no_note', email: lEmail }); }); });
       authShell(app, [
         el('h1', { style: 'font-size:24px' }, t(su ? 'pw_link_hs' : 'pw_link_h')),
         el('p', null, t(su ? 'pw_link_1s' : 'pw_link_1')),
@@ -688,7 +698,7 @@
       el('div', { class: 'profile-top' }, [
         avaSlot,
         el('div', { class: 'profile-top__info' }, [
-          el('h1', { class: 'profile-top__name' }, u.name),
+          el('h1', { class: 'profile-top__name' }, [u.name, window.Social && Social.adminBadge ? Social.adminBadge(u) : null]),
           titleSlot,
           el('div', { style: 'margin-top:14px;display:flex;gap:8px;flex-wrap:wrap' }, [
             el('button', { class: 'btn btn--primary', type: 'button', html: Icons.get('camera') + '<span>' + U.esc(t('change_avatar')) + '</span>',
@@ -967,8 +977,11 @@
 
   function linkNote() {
     if (!Store.linkNote) return;
-    var n = Store.linkNote; Store.linkNote = null;
-    U.toast(t(n), n === 'auth_link_bad' ? 'err' : undefined);
+    var n = Store.linkNote, f = Store.linkForgot; Store.linkNote = null; Store.linkForgot = null;
+    // ссылка не сработала: не вошёл — сразу «Забыли пароль» с причиной; уже внутри — без «войди с паролем» (K9/Z2)
+    if (f && !Store.auth.current() && !Store.pendingLink) { renderAuth('forgot', { note: f }); return; }
+    if (f) n = 'auth_link_old';
+    U.toast(t(n), n === 'auth_link_bad' || n === 'auth_link_old' ? 'err' : undefined);
   }
   document.addEventListener('authexpired', function () { render(); linkNote(); });
   document.addEventListener('DOMContentLoaded', function () { I18N.init(); Store.ready.then(function () { render(); linkNote(); }, render); });

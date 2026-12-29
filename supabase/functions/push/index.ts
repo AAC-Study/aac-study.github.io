@@ -252,8 +252,8 @@ async function hwTick() {
   const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAllIn(withPush, (l) => `profiles?banned=is.false&id=in.(${l})&select=id,prefs&order=id`);
   const done: { user_id: string; hw_id: string }[] = await dbAllIn(withPush, (l) => `hw_done?user_id=in.(${l})&select=user_id,hw_id&order=user_id,hw_id`);
   let sent = 0;
-  for (const p of people) {
-    const c: HwCfg = (p.prefs && p.prefs.hwRemind) || {};
+  for (const p of people) try {   // один странный профиль пропускаем, остальным напоминание всё равно уходит (круг 26, K4/AE1)
+    const c: HwCfg = (p.prefs && typeof p.prefs.hwRemind === "object" && p.prefs.hwRemind) || {};
     if (c.on === false) continue;
     const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(c.time || "")) ? String(c.time) : HW_TIME;
     const now = localNow(typeof c.tz === "string" && /^[A-Za-z_]+(\/[A-Za-z_+-]+){0,2}$/.test(c.tz) ? c.tz : HW_TZ) || localNow(HW_TZ)!;
@@ -264,7 +264,7 @@ async function hwTick() {
     if (!left.length) continue;
     if (!(await claim([`hw:${p.id}:${now.day}`])).size) continue;   // не чаще раза в день
     sent += await sendTo([p.id], "hw", { n: left.length, hwt: pickLangs(left[0].title, 80) });
-  }
+  } catch (e) { console.error("hw_tick skip", p.id, String(e)); }
   return { sent, open: open.length };
 }
 

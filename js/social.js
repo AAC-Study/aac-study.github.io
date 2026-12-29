@@ -805,6 +805,16 @@
   }
   function extOf(name) { var m = String(name || '').match(/\.([a-z0-9]{1,8})$/i); return m ? m[1].toLowerCase() : 'bin'; }
   var mediaCache = Object.create(null);
+  /* Старая база отказывает в загрузке общим «нарушает RLS» без причины (новая называет её сама): узнаём причину
+     по свежему чату. Ничего не нашли — значит лимит файлов: его отсюда не видно (круг 26, K7) */
+  function upWhy(chatId, kind) {
+    var me = myId();
+    return api('GET', '/rest/v1/profiles?select=banned&id=eq.' + enc(me)).then(function (r) {
+      if (r && r[0] && r[0].banned) return { code: 'sc_err_banned' };
+      return SB.chat(chatId).then(function (c) { return sendCheck(c, me, kind, '', null, c.ctx); });
+    }).then(function (w) { return w; }, function (x) { return normErr(x).code === 'sc_err_not_member' ? { code: 'sc_err_not_member' } : null; })
+      .then(function (w) { throw scErr(w && w.code !== 'sc_err_empty' ? w.code : 'sc_err_upload_limit'); });
+  }
 
   var SB = {
     users: function () { return profiles(); },
@@ -893,9 +903,9 @@
         var blob = kind === 'photo' ? dataUrlToBlob(p.photo) : (p.file.blob || dataUrlToBlob(p.file.data));
         // файл — всегда как application/octet-stream: бакет не принимает типы, которые браузер открыл бы как страницу (SVG/HTML)
         up = api('POST', '/storage/v1/object/chat/' + path, blob, { raw: true, contentType: kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' })
-          .then(function () { p.media_path = path; }, function (e) {   // старая база отвечает на лимит файлов отказом RLS: это не «нет прав», а лимит (круг 8)
-            if (sb().oldDb && sb().oldDb() && /row-level security/i.test(String((e && e.data && e.data.message) || (e && e.message) || ''))) throw scErr('sc_err_upload_limit');
-            throw e;
+          .then(function () { p.media_path = path; }, function (e) {
+            if (!/row-level security/i.test(String((e && e.data && e.data.message) || (e && e.message) || ''))) throw e;
+            return upWhy(chatId, kind);
           });
       }
       var row = { chat_id: chatId, kind: kind, body: p.body || null, reply_to: p.reply_to || null };
@@ -1097,6 +1107,8 @@
   }
   function motionOff() { return U.reducedMotion() || document.documentElement.getAttribute('data-motion') === 'reduce'; }
   var RANK_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.2l1.4 2.9 3.2.4-2.3 2.2.6 3.1L6 8.3 3.1 9.8l.6-3.1L1.4 4.5l3.2-.4z" fill="currentColor"/></svg>';
+  // значок «админ» у имени админа сайта: имя «как у админа» иначе не отличить (круг 26, K1)
+  function adminBadge(u) { return u && u.role === 'admin' ? el('span', { class: 'chip sc-chip sc-adm' }, t('sc_site_admin')) : null; }
   function levelBadge(lvl) {
     var tier = lvl >= 90 ? 'max' : lvl >= 60 ? 'gold' : lvl >= 30 ? 'violet' : lvl >= 10 ? 'teal' : 'base';
     var b = el('span', { class: 'sc-lvl sc-lvl--' + tier, title: t('level', { n: lvl }), 'aria-label': t('level', { n: lvl }) });
@@ -1131,7 +1143,7 @@
     var track = el('span', { class: 'sc-name__track' }, nick);
     var clip = el('span', { class: 'sc-name__clip', dir: dir }, track);
     var root = el('span', { class: 'sc-name' + (opts.size ? ' sc-name--' + opts.size : '') + (opts.red ? ' sc-name--red' : '') + (STYLE_BY.nick[style].anim ? ' sc-name--anim' : ''),
-      title: name }, [clip, opts.badge === false ? null : levelBadge(levelOf(user))]);
+      title: name }, [clip, opts.badge === false ? null : levelBadge(levelOf(user)), opts.badge === false ? null : adminBadge(user)]);
     if (opts.marquee !== false) queueFit(root);
     return root;
   }
@@ -1177,6 +1189,7 @@
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { setTimeout(refitAll, 50); });
 
   Social.nameEl = nameEl;
+  Social.adminBadge = adminBadge;
   Social.levelBadge = levelBadge;
   Social.refitNames = refitAll;
   Social.textDir = textDir;
@@ -1353,7 +1366,7 @@
           Social.markNotificationsSeen();
         } }, [
           n.user ? App.avatar(n.user, 36) : el('span', { class: 'sc-notif__ic', html: Icons.get('chat') }),
-          el('span', { class: 'sc-notif__text' }, [el('span', null, n.text), el('small', { class: 'muted' }, fmtAgo(n.at))])
+          el('span', { class: 'sc-notif__text' }, [el('span', null, [n.text, adminBadge(n.user)]), el('small', { class: 'muted' }, fmtAgo(n.at))])
         ]));
       });
       box.appendChild(el('a', { class: 'sc-notif__all', href: '#/notifications' }, t('sc_n_all')));
@@ -1416,7 +1429,7 @@
       sc_err_no_text: 'אסור לשלוח טקסט בקבוצה הזו', sc_err_no_photos: 'אסור לשלוח תמונות בקבוצה הזו', sc_err_no_files: 'אסור לשלוח קבצים בקבוצה הזו',
       sc_err_no_stickers: 'אסור לשלוח מדבקות בקבוצה הזו', sc_err_no_links: 'אסור לשלוח קישורים בקבוצה הזו', sc_err_no_reactions: 'תגובות כבויות בקבוצה הזו',
       sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה',
-      sc_err_not_all_added: 'לא כולם נוספו', sc_err_add_friends: 'אפשר להוסיף רק חברים',
+      sc_err_not_all_added: 'לא כולם נוספו', sc_err_title_taken: 'אי אפשר להשתמש בשם הזה', sc_site_admin: 'מנהל', sc_err_store_full: 'נגמר המקום שלך באתר: מחקו הודעות או קבצים ישנים', sc_err_write_budget: 'יותר מדי שמירות היום. נסו שוב מחר', sc_err_add_friends: 'אפשר להוסיף רק חברים',
       sc_err_slow_m: 'מצב איטי: אפשר לכתוב שוב בעוד {n} דק׳', sc_err_rate_m: 'יותר מדי מהר. אפשר שוב בעוד {n} דק׳',
       sc_err_group_full: 'בקבוצה יכולים להיות עד 50 משתתפים', sc_err_user_banned: 'המשתמש חסום בקבוצה', sc_err_owner: 'אי אפשר עם יוצר הקבוצה',
       sc_err_title: 'צריך שם לקבוצה (עד 64 תווים)', sc_err_bidi: 'יש בטקסט תווים נסתרים של כיוון כתיבה (מגיעים בהעתקה). מחקו אותם או הקלידו מחדש', sc_err_empty: 'ההודעה ריקה', sc_err_too_long: 'ההודעה ארוכה מדי',
@@ -1438,7 +1451,7 @@
       sc_err_no_text: 'В этой группе нельзя отправлять текст', sc_err_no_photos: 'В этой группе нельзя отправлять фото', sc_err_no_files: 'В этой группе нельзя отправлять файлы',
       sc_err_no_stickers: 'В этой группе нельзя отправлять стикеры', sc_err_no_links: 'В этой группе нельзя отправлять ссылки', sc_err_no_reactions: 'Реакции в этой группе выключены',
       sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово',
-      sc_err_not_all_added: 'Не всех удалось добавить', sc_err_add_friends: 'Добавлять можно только друзей',
+      sc_err_not_all_added: 'Не всех удалось добавить', sc_err_title_taken: 'Такое название нельзя использовать', sc_site_admin: 'админ', sc_err_store_full: 'Твоё место на сайте закончилось: удали старые сообщения или файлы', sc_err_write_budget: 'Сегодня слишком много сохранений. Попробуй завтра', sc_err_add_friends: 'Добавлять можно только друзей',
       sc_err_slow_m: 'Медленный режим: следующее сообщение через {n} мин', sc_err_rate_m: 'Слишком быстро. Можно снова через {n} мин',
       sc_err_group_full: 'В группе может быть до 50 участников', sc_err_user_banned: 'Пользователь заблокирован в группе', sc_err_owner: 'Нельзя с создателем группы',
       sc_err_bidi: 'В тексте скрытые знаки направления письма (попадают при копировании). Убери их или набери заново', sc_err_title: 'Нужно название группы (до 64 символов)', sc_err_empty: 'Пустое сообщение', sc_err_too_long: 'Слишком длинное сообщение',
@@ -1460,7 +1473,7 @@
       sc_err_no_text: 'Text messages are off in this group', sc_err_no_photos: 'Photos are off in this group', sc_err_no_files: 'Files are off in this group',
       sc_err_no_stickers: 'Stickers are off in this group', sc_err_no_links: 'Links are off in this group', sc_err_no_reactions: 'Reactions are off in this group',
       sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group',
-      sc_err_not_all_added: 'Not everyone could be added', sc_err_add_friends: 'You can only add friends',
+      sc_err_not_all_added: 'Not everyone could be added', sc_err_title_taken: 'This name cannot be used', sc_site_admin: 'admin', sc_err_store_full: 'Your space on the site is full: delete old messages or files', sc_err_write_budget: 'Too many saves today. Try again tomorrow', sc_err_add_friends: 'You can only add friends',
       sc_err_slow_m: 'Slow mode: you can write again in {n} min', sc_err_rate_m: 'Too fast. You can try again in {n} min',
       sc_err_group_full: 'A group can have up to 50 members', sc_err_user_banned: 'This user is banned from the group', sc_err_owner: 'Not possible with the group owner',
       sc_err_title: 'The group needs a name (up to 64 characters)', sc_err_bidi: 'The text has hidden text-direction characters (they come with copied text). Remove them or type it again', sc_err_empty: 'The message is empty', sc_err_too_long: 'The message is too long',

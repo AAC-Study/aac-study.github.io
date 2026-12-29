@@ -288,7 +288,9 @@
       });
       if (!q.access_token && !q.error && !q.error_code) return Promise.resolve();
       try { history.replaceState(null, '', location.pathname + location.search + '#/'); } catch (e) { location.hash = '#/'; }
-      if (!q.access_token) { Store.linkNote = 'auth_link_bad'; return Promise.resolve(); }
+      // ссылка не сработала: сразу «Забыли пароль» со словами, почему (круг 26, K9). Отказ при подтверждении у нас один —
+      // второй вариант того же Gmail (AH3): ящик уже занят
+      if (!q.access_token) { Store.linkNote = 'auth_link_bad'; Store.linkForgot = q.error_code === 'unexpected_failure' || /confirming user/i.test(q.error_description || '') ? 'pw_gmail_taken' : 'pw_link_dead'; return Promise.resolve(); }
       return fetch(URL + '/auth/v1/user', { headers: { apikey: KEY, Authorization: 'Bearer ' + q.access_token } })
         .then(function (r) { if (!r.ok) throw new Error('bad'); return r.json(); })
         .then(function (u) {
@@ -298,6 +300,7 @@
           var mine = asked && String(asked.email || '').toLowerCase() === String(u.email || '').toLowerCase() && Date.now() - (asked.at || 0) < (asked.su ? 24 : 3) * 3600 * 1000;
           // при подтверждении база стирает пароль, введённый до него (его мог ввести не хозяин почты): сразу «новый пароль» (круги 10–11)
           var setPass = q.type !== 'recovery' && u.app_metadata && u.app_metadata.aac_set_pass;
+          if (u.app_metadata && u.app_metadata.aac_set_pass) U.storage.set('pw_none', { email: String(u.email || '').toLowerCase() });   // пароля нет, пока не задан (K9)
           if (q.type !== 'recovery' && !setPass) {
             // почта подтверждена — входить человек будет сам; вход из ссылки отзываем
             Store.linkNote = 'auth_confirmed'; Store.loginEmail = u.email;
@@ -313,7 +316,7 @@
           saveSess(linkSess);
           Store.pendingReset = true; Policy.start(false);   // ссылка «сменить пароль»: короткий вход
         })
-        .catch(function () { Store.linkNote = 'auth_link_bad'; });
+        .catch(function () { Store.linkNote = 'auth_link_bad'; Store.linkForgot = 'pw_link_dead'; });
     }
     /* выход (сам или по сроку): пуши этого аккаунта на этот браузер больше не идут (круг 13, AB3). Пока вход действует,
        функция push удаляет подписку; не вышло — отписываемся в браузере. При следующем входе push.js запишет её снова. */
@@ -396,6 +399,7 @@
         // если в Supabase включено подтверждение почты: ссылка из письма вернёт человека сюда же
         var back = location.origin + location.pathname;
         U.storage.set('rec_req', { email: email, at: Date.now(), su: true, name: String(p.name).trim() });   // ссылка «подтверди почту» ведёт к «новому паролю» здесь же (круги 10–11)
+        U.storage.set('pw_none', { email: email });   // подтверждение по ссылке сотрёт этот пароль (K9)
         return http('POST', '/auth/v1/signup?redirect_to=' + encodeURIComponent(back), body, { auth: false })
           .then(function (r) {
             // почта уже занята: при включённом подтверждении Supabase не пишет ошибку, а отдаёт «пустого» пользователя без identities
@@ -403,7 +407,7 @@
             if (!r || !r.access_token) return { confirm: true, email: email };   // ждём, пока подтвердит почту
             // сразу не входим: человек входит сам на экране «Вход». Выданный сервером вход отзываем.
             return fetch(URL + '/auth/v1/logout?scope=local', { method: 'POST', headers: { apikey: KEY, Authorization: 'Bearer ' + r.access_token } })
-              .catch(function () {}).then(function () { return { registered: true, email: email }; });
+              .catch(function () {}).then(function () { U.storage.set('pw_none', null); return { registered: true, email: email }; });
           }, function (e) {
             var er = mapAuthErr(e);
             var m = String((e && e.message) || '').toLowerCase() + ' ' + String((e && e.data && e.data.error_code) || '');
@@ -419,7 +423,12 @@
         var body = { email: email, password: p.password };
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
         return http('POST', '/auth/v1/token?grant_type=password', body, { auth: false })
-          .then(function (r) { saveSess(sessFrom(r)); Policy.start(p.remember); return loadMe(); }, function (e) { throw mapAuthErr(e); })
+          .then(function (r) { saveSess(sessFrom(r)); Policy.start(p.remember); U.storage.set('pw_none', null); return loadMe(); }, function (e) {
+            var er = mapAuthErr(e), pn = U.storage.get('pw_none', null);
+            // пароль из регистрации стёрт при подтверждении (или пароля ещё нет): «неверный пароль» — тупик, ведём к «Забыли пароль» (K9)
+            if (er.code === 'err_login' && pn && pn.email === email) er.noPass = true;
+            throw er;
+          })
           .then(function () { emit(); return toPub(me); });
       },
       /* «Забыл пароль?»: Supabase присылает письмо со ссылкой; ссылка возвращает сюда же */
@@ -465,7 +474,7 @@
         if (!sess) return err('no_session');
         if (String(pw || '').length < 6) return err('err_short_pass');
         return fresh().then(function () { return http('PUT', '/auth/v1/user', { password: pw }); }).then(function () {
-          Store.pendingReset = false;
+          Store.pendingReset = false; U.storage.set('pw_none', null);
           try { document.dispatchEvent(new Event('passchange')); } catch (x) { /* */ }   // база удалила пуш-устройства: это устройство записывается снова
           var nm = Store.signupName; Store.signupName = null;
           if (nm) return Store.profile.update({ name: nm }).catch(function () {});   // имя из своей регистрации, а не из чужой (W4)
@@ -542,7 +551,9 @@
           return { added: r.added, xp: r.xp, level: after, leveledUp: after > before };
         }, function (e) {
           // нет сети, сбой сервера или урок ещё не внесён в базу (bad_key до setup.html): очки не теряем — запоминаем и отправим ещё раз позже
-          if (!e || !e.status || e.status >= 500 || /bad_key|sc_err_rate/.test(e.message || '')) { awardQ(key, { points: points, meta: meta || null }); throw e; }
+          // 1000 очков за сутки (круг 26, K2): эти — завтра, и одна понятная подсказка
+          if (/xp_day_limit/.test(e && e.message || '') && !xpCapSaid) { xpCapSaid = true; U.toast(t('xp_day_limit')); }
+          if (!e || !e.status || e.status >= 500 || /bad_key|sc_err_rate|xp_day_limit/.test(e.message || '')) { awardQ(key, { points: points, meta: meta || null }); throw e; }
           awardQ(key, null); delete done[key]; throw e;
         });
       }
@@ -555,7 +566,7 @@
       if (val) q[key] = val; else if (q[key]) delete q[key]; else return;
       U.storage.set(awardQKey(), q);
     }
-    var flushing = false;
+    var flushing = false, xpCapSaid = false;
     function flushAwards() {
       if (!me || flushing || (navigator.onLine === false)) return;
       var q = U.storage.get(awardQKey(), {}) || {};

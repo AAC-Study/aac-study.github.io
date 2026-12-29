@@ -100,6 +100,7 @@
 .sc-chip--ok { background: var(--ok-soft); color: var(--ok); }
 .sc-chip--bad { background: var(--bad-soft); color: var(--bad); }
 .sc-chip--gold { background: #fff1c7; color: #8a5a00; }
+.sc-adm { flex: none; padding: 0 7px; font-size: 11px; line-height: 17px; margin-inline-start: 4px; }   /* значок «админ» у имени (круг 26) */
 :root[data-theme="dark"] .sc-chip--gold { background: #3a2c0a; color: #ffd36b; }
 .sc-hidden-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; overflow: hidden; }
 .switch.is-disabled { opacity: .45; }

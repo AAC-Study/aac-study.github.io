@@ -260,7 +260,7 @@
         host.appendChild(el('a', { class: 'sc-row sc-nrow' + (n.seen ? '' : ' is-new'), href: n.href }, [
           el('span', { class: 'sc-row__main' }, [
             el('span', { class: 'sc-row__ava' }, n.user ? App.avatar(n.user, 44) : el('span', { class: 'sc-gava', html: ic('users') })),
-            el('span', { class: 'sc-row__text' }, [el('span', { class: 'sc-nrow__t' }, n.text), el('small', { class: 'muted' }, Social.fmt.ago(n.at))])
+            el('span', { class: 'sc-row__text' }, [el('span', { class: 'sc-nrow__t' }, [n.text, Social.adminBadge(n.user)]), el('small', { class: 'muted' }, Social.fmt.ago(n.at))])
           ]),
           el('span', { class: 'sc-row__side', html: ic('chevron') })
         ]));

@@ -294,6 +294,39 @@ async function step(name, fn) {
     assert.deepStrictEqual(r, ['sc_err_not_all_added', 'sc_err_add_friends']);
   });
 
+  await step('K7 upload refused: new DB names the reason itself; old DB (bare RLS) → reason from the chat, else the file limit', async () => {
+    const RLS = { message: 'new row violates row-level security policy', statusCode: '403', status: 403 };
+    const up = { match: '^/storage/v1/object/chat/', method: 'POST' };
+    const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQ==';
+    const tryUp = (chat) => page.evaluate(([c, d]) => Social.send(c, { kind: 'photo', photo: d }).then(() => 'sent', e => e.code), [chat, jpeg]);
+    const dm = (fr, mk) => [{ match: '^/rest/v1/chats', value: [{ id: 'd9', kind: 'direct' }] },
+      { match: '^/rest/v1/chat_members', value: [{ user_id: me, role: 'member' }, { user_id: 'o9', role: 'member' }] },
+      { match: '^/rest/v1/friendships', value: fr ? [{ user_a: me, user_b: 'o9', created_at: '2026-01-01T00:00:00Z' }] : [] },
+      { match: '^/rest/v1/user_marks', value: mk ? [{ target_id: 'o9', blocked: true }] : [] }];
+    const grp = (row, mem) => [{ match: '^/rest/v1/chats', value: [Object.assign({ id: 'g9', kind: 'group', p_text: true, p_photos: true, p_files: true }, row)] },
+      { match: '^/rest/v1/chat_members', value: [Object.assign({ user_id: me, role: 'member' }, mem)] }];
+    // новая база: код уже в ответе Storage
+    for (const code of ['sc_err_not_friends', 'sc_err_blocked', 'sc_err_upload_rate', 'sc_err_upload_full', 'sc_err_banned', 'sc_err_no_rights', 'sc_err_restricted', 'sc_err_only_admins', 'sc_err_not_member']) {
+      await reset([Object.assign({ error: { message: code, statusCode: '403', status: 403 } }, up)]);
+      assert.strictEqual(await tryUp('c1'), code, 'new DB ' + code);
+    }
+    // старая база: голое «нарушает RLS»
+    const cases = [
+      ['not friends', dm(false, false), 'd9', 'sc_err_not_friends'], ['block', dm(true, true), 'd9', 'sc_err_blocked'],
+      ['restricted', grp({}, { restricted_until: new Date(Date.now() + 3600e3).toISOString() }), 'g9', 'sc_err_restricted'],
+      ['only admins', grp({ only_admins: true }, {}), 'g9', 'sc_err_only_admins'], ['no photos', grp({ p_photos: false }, {}), 'g9', 'sc_err_no_photos'],
+      ['not a member', [{ match: '^/rest/v1/chats', value: [] }], 'g9', 'sc_err_not_member'],
+      ['banned', [{ match: '^/rest/v1/profiles\\?select=banned', value: [{ banned: true }] }], 'g9', 'sc_err_banned'],
+      ['limit / no space', grp({}, {}), 'g9', 'sc_err_upload_limit']];
+    for (const [why, ans, chat, code] of cases) {
+      await reset([Object.assign({ error: RLS }, up)].concat(ans));
+      await page.evaluate(() => Social.invalidate());
+      assert.strictEqual(await tryUp(chat), code, 'old DB ' + why);
+    }
+    const t = await page.evaluate(() => ['sc_err_not_friends', 'sc_err_blocked', 'sc_err_upload_rate', 'sc_err_upload_full', 'sc_err_upload_limit', 'sc_err_banned', 'sc_err_no_rights', 'sc_err_restricted', 'sc_err_only_admins', 'sc_err_not_member', 'sc_err_no_photos'].map(c => Social.errText({ code: c })));
+    assert.strictEqual(new Set(t).size, t.length, 'each reason has its own text: ' + t.join(' | '));
+  });
+
   await step('chat(): reads chats/members/bans by id and maps p_*/r_* columns', async () => {
     await reset([
       { match: '^/rest/v1/chats', value: [{ id: 'g1', kind: 'group', title: 'G', p_text: true, p_links: false, only_admins: true, slow_sec: 10, banned_words: ['x'] }] },

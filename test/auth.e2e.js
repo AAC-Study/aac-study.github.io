@@ -218,12 +218,14 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.screenshot({ path: require('os').tmpdir() + '/guest-report.png' });
     await ctx.close();
   });
-  await step('expired link -> login page + message', async () => {
+  await step('expired link -> straight to «Forgot password» with why (round 26, K9)', async () => {
     const { ctx, p, errs } = await mk({ key: false });
     await p.goto('http://localhost:8765/index.html'); await p.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); });
     await p.goto('http://localhost:8765/index.html#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired');
-    await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/не действует/.test(await p.locator('.toast').first().innerText()));
+    await p.waitForSelector('#f-email');
+    const txt = await p.locator('#app').innerText();
+    assert(txt.includes(await p.evaluate(() => t('pw_forgot_title'))) && /не действует/.test(txt), txt.slice(0, 300));
+    assert(!(await p.$('#f-pass')), 'not the login form');
     assert.strictEqual(await p.evaluate(() => location.hash), '#/');
     await ctx.close();
   });
