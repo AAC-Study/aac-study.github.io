@@ -150,9 +150,32 @@ const okEndpoint = (u: unknown) => {
 };
 // один и тот же адрес по-разному (E#, E?, Fcm.GoogleApis.com) — одно устройство (круг 30, BG4)
 const normEndpoint = (u: string) => { try { const x = new globalThis.URL(u); x.hash = ""; if (!x.search) x.search = ""; return x.href; } catch (_) { return u; } };
+// сохраняем адрес только в том виде, как его даёт браузер (Chrome/FCM, Firefox, Safari, Edge/WNS): «E?x=1», «E/», «//send/», «%62», «%23»
+// чужого адреса иначе были «новым устройством» (круг 31, BI2). Запрос, «%» и «/» в конце — только у WNS (…/w/?token=…%3d)
+const FCM = /^(fcm|android)\.googleapis\.com$/;
+const canonEndpoint = (u: string) => {
+  if (!okEndpoint(u) || /[#\s]/.test(u) || /%(3[0-9]|[46][1-9a-f]|[57][0-9a]|2d|2e|5f|7e)/i.test(u)) return false;
+  const x = new globalThis.URL(u), wns = /(^|\.)notify\.windows\.com$/.test(x.hostname);
+  if (x.href !== u || x.pathname.includes("//") || (wns ? u.includes("?") && x.search.length < 2 : /[?%]/.test(u) || x.pathname.endsWith("/"))) return false;
+  if (/\.(fcm|android)\.googleapis\.com$/.test(x.hostname)) return false;
+  return !FCM.test(x.hostname) || /^\/((fcm|gcm)\/send|wp)\/[^/]+$/.test(x.pathname);   // новый Chrome — /wp/<токен>
+};
+// у Google один токен — одно устройство, по какому бы из адресов (fcm/send, gcm/send, wp) его ни прислали
+const fcmAliases = (u: string) => {
+  const x = new globalThis.URL(u); if (!FCM.test(x.hostname)) return [];
+  const t = x.pathname.split("/").pop();
+  return ["fcm", "android"].flatMap((h) => ["fcm/send", "gcm/send", "wp"].map((p) => `https://${h}.googleapis.com/${p}/${t}`));
+};
 const host = (u: string) => { try { return new globalThis.URL(u).host; } catch (_) { return "?"; } };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const runtime = () => (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime;
+// пуш другим людям: ответ всегда один и сразу, доставка — в фоне. Иначе «sent: 0/1» и время ответа выдавали отправителю
+// чужое «без звука», «сейчас в чате» (и через блок) и есть ли у человека устройства (круг 31, BI1)
+const quiet = (work: () => Promise<unknown>) => {
+  const job = work().catch((e) => console.error("push failed", String(e)));
+  const rt = runtime();
+  return rt ? (rt.waitUntil(job), Promise.resolve(json({ ok: true }))) : job.then(() => json({ ok: true }));
+};
 
 // Защита от спама: сколько ждать перед пушем этому человеку (0 = сразу, -1 = не слать). См. push_take в social.sql.
 async function takeSlot(uid: string): Promise<number> {
@@ -304,13 +327,14 @@ Deno.serve(async (req) => {
       if (badId) return json({ error: "bad id" }, 400);
       const rows = await db(`issues?id=eq.${id}&user_id=is.null&created_at=gt.${ago(2 * 60e3)}&select=info`);
       if (!rows.length || rows[0].info?.type !== "guest") return json({ error: "not found" }, 404);
-      if (!(await claim([`i:${id}`])).size) return json({ sent: 0 });
-      const info = rows[0].info || {};
-      const admins = (await db("profiles?role=eq.admin&select=id")).map((x: { id: string }) => x.id);
-      const pics = info.images?.length ? ` 📷${info.images.length}` : "";
-      const who = "👤 " + String(info.email || "?").slice(0, 60) + (info.err ? " [" + String(info.err).slice(0, 60) + "]" : "") + ": ";
-      const sent = await sendTo(admins, "issue", { text: clip(who + String(info.text || "")) + pics });
-      return json({ sent });
+      return quiet(async () => {
+        if (!(await claim([`i:${id}`])).size) return;
+        const info = rows[0].info || {};
+        const admins = (await db("profiles?role=eq.admin&select=id")).map((x: { id: string }) => x.id);
+        const pics = info.images?.length ? ` 📷${info.images.length}` : "";
+        const who = "👤 " + String(info.email || "?").slice(0, 60) + (info.err ? " [" + String(info.err).slice(0, 60) + "]" : "") + ": ";
+        await sendTo(admins, "issue", { text: clip(who + String(info.text || "")) + pics });
+      });
     }
     // расписание (pg_cron) — без пользователя, но со своим ключом из app_secrets
     if (!uid && body.action === "hw_tick") {
@@ -341,7 +365,14 @@ Deno.serve(async (req) => {
           || (body.ua != null && typeof body.ua !== "string") || (body.lang != null && typeof body.lang !== "string")) {
         return json({ error: "bad subscription" }, 400);
       }
-      s.endpoint = normEndpoint(s.endpoint);
+      if (!canonEndpoint(s.endpoint)) return json({ error: "bad subscription" }, 400);
+      const alias = fcmAliases(s.endpoint);
+      if (alias.length) {
+        const same = await db(`push_subs?endpoint=in.(${encodeURIComponent(alias.map((a) => `"${a}"`).join(","))})&select=user_id,endpoint`);
+        if (same.some((r: { user_id: string }) => r.user_id !== uid)) return json({ error: "endpoint taken" }, 409);
+        // своё устройство под другим адресом — одна строка, не два пуша
+        for (const r of same) if (r.endpoint !== s.endpoint) await db(`push_subs?endpoint=eq.${encodeURIComponent(r.endpoint)}&user_id=eq.${uid}`, { method: "DELETE" });
+      }
       const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
         lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
         origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
@@ -397,68 +428,71 @@ Deno.serve(async (req) => {
       if (badId) return json({ error: "bad id" }, 400);
       const rows = await db(`issues?id=eq.${id}&user_id=eq.${uid}&created_at=gt.${ago(10 * 60e3)}&select=info,profiles(name)`);
       if (!rows.length) return json({ error: "not found" }, 404);
-      if (!(await claim([`i:${id}`])).size) return json({ sent: 0 });
-      const info = rows[0].info || {};
-      const who = rows[0].profiles?.name ? rows[0].profiles.name + ": " : "";
-      const admins = (await db("profiles?role=eq.admin&banned=is.false&select=id")).map((x: { id: string }) => x.id);
-      const pics = info.images?.length ? ` 📷${info.images.length}` : "";
-      const sent = await sendTo(admins, "issue", { text: clip(who + String(info.text || "")) + pics });
-      return json({ sent });
+      return quiet(async () => {
+        if (!(await claim([`i:${id}`])).size) return;
+        const info = rows[0].info || {};
+        const who = rows[0].profiles?.name ? rows[0].profiles.name + ": " : "";
+        const admins = (await db("profiles?role=eq.admin&banned=is.false&select=id")).map((x: { id: string }) => x.id);
+        const pics = info.images?.length ? ` 📷${info.images.length}` : "";
+        await sendTo(admins, "issue", { text: clip(who + String(info.text || "")) + pics });
+      });
     }
     if (action === "social") {   // заявка в друзья, принятая заявка, добавление в группу
-      const rows: { id: number; user_id: string; kind: string; chat_id: string | null }[] =
-        await db(`sc_notifications?actor_id=eq.${uid}&created_at=gt.${ago(5 * 60e3)}&select=id,user_id,kind,chat_id`);
-      // «добавил в группу» и «заявка в друзья» — не чаще раза в час на пару человек (и группу): «добавить–выгнать»
-      // и «заявка–отмена» по кругу слали пуш каждый раз (круги 6 и 9)
-      const pair = (r: { user_id: string; kind: string; chat_id: string | null }) =>
-        r.kind === "added" ? `a:${uid}:${r.user_id}:${r.chat_id}` : `r:${uid}:${r.user_id}`;
-      const once = rows.filter((r) => r.kind === "added" || r.kind === "request");
-      if (once.length) await db(`push_log?key=in.(${once.map((r) => `"${pair(r)}"`).join(",")})&at=lt.${ago(3600e3)}`, { method: "DELETE" });
-      const got = await claim(rows.map((r) => `n:${r.id}`).concat(once.map(pair)));
-      const todo = rows.filter((r) => got.has(`n:${r.id}`) && (r.kind === "accepted" || got.has(pair(r))));
-      if (!todo.length) return json({ sent: 0 });
-      const name = await nameOf(uid);
-      const chatIds = [...new Set(todo.map((r) => r.chat_id).filter(Boolean))];
-      const titles: Record<string, string> = {};
-      if (chatIds.length) for (const c of await db(`chats?id=in.(${chatIds.join(",")})&select=id,title`)) titles[c.id] = c.title || "";
-      const counts = await Promise.all(todo.map((r) => sendTo([r.user_id], r.kind, {
-        name, chat: r.chat_id ? titles[r.chat_id] : null,
-        url: r.kind === "added" && r.chat_id ? `#/chat/${r.chat_id}` : (r.kind === "request" ? "#/people" : `#/user/${uid}`),
-      })));
-      return json({ sent: counts.reduce((a, b) => a + b, 0) });
+      return quiet(async () => {
+        const rows: { id: number; user_id: string; kind: string; chat_id: string | null }[] =
+          await db(`sc_notifications?actor_id=eq.${uid}&created_at=gt.${ago(5 * 60e3)}&select=id,user_id,kind,chat_id`);
+        // «добавил в группу» и «заявка в друзья» — не чаще раза в час на пару человек (и группу): «добавить–выгнать»
+        // и «заявка–отмена» по кругу слали пуш каждый раз (круги 6 и 9)
+        const pair = (r: { user_id: string; kind: string; chat_id: string | null }) =>
+          r.kind === "added" ? `a:${uid}:${r.user_id}:${r.chat_id}` : `r:${uid}:${r.user_id}`;
+        const once = rows.filter((r) => r.kind === "added" || r.kind === "request");
+        if (once.length) await db(`push_log?key=in.(${once.map((r) => `"${pair(r)}"`).join(",")})&at=lt.${ago(3600e3)}`, { method: "DELETE" });
+        const got = await claim(rows.map((r) => `n:${r.id}`).concat(once.map(pair)));
+        const todo = rows.filter((r) => got.has(`n:${r.id}`) && (r.kind === "accepted" || got.has(pair(r))));
+        if (!todo.length) return;
+        const name = await nameOf(uid);
+        const chatIds = [...new Set(todo.map((r) => r.chat_id).filter(Boolean))];
+        const titles: Record<string, string> = {};
+        if (chatIds.length) for (const c of await db(`chats?id=in.(${chatIds.join(",")})&select=id,title`)) titles[c.id] = c.title || "";
+        await Promise.all(todo.map((r) => sendTo([r.user_id], r.kind, {
+          name, chat: r.chat_id ? titles[r.chat_id] : null,
+          url: r.kind === "added" && r.chat_id ? `#/chat/${r.chat_id}` : (r.kind === "request" ? "#/people" : `#/user/${uid}`),
+        })));
+      });
     }
     if (action === "message") {   // новое сообщение в чате → всем остальным участникам
       if (badId) return json({ error: "bad id" }, 400);
-      // служебные строки («вышел», «добавил») пушем не шлём (круг 5)
-      const rows = await db(`messages?id=eq.${id}&sender_id=eq.${uid}&deleted=is.false&kind=neq.system&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
-      if (!rows.length) return json({ sent: 0 });
-      const m = rows[0];
-      // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее
-      const [got, chats, members, name, recent, hereHidden, mutedRows] = await Promise.all([
-        claim([`m:${m.id}`]),
-        db(`chats?id=eq.${m.chat_id}&select=kind,title`),
-        // не шлём тем, кто выключил уведомления чата, и тем, кто прямо сейчас сидит в этом чате (отметка here_at, живёт 25 с)
-        db(`chat_members?chat_id=eq.${m.chat_id}&user_id=neq.${uid}&muted=is.false&or=(here_at.is.null,here_at.lt.%22${ago(25e3)}%22)&select=user_id`),
-        nameOf(uid),
-        db(`issues?user_id=eq.${uid}&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
-        // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
-        db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
-        // «без звука» теперь тоже там (в строке участника его видели все, круг 30, BH1)
-        db(`chat_reads?chat_id=eq.${m.chat_id}&muted=is.true&select=user_id`).catch(() => []),
-        appServer(),
-      ]);
-      const chat = chats[0];
-      if (!got.size || !chat) return json({ sent: 0 });
-      if (chat.kind === "support" && recent.length) return json({ sent: 0 });   // «Сообщить о проблеме» уже прислало админу свой пуш
-      // свой бюджет у отправителя: 6 пушей подряд, дальше 1 в 20 с (сообщения всё равно видны на сайте, проверка 28.12)
-      if (!(await budget(uid, "push_msg", 6, 20))) { console.log(`message ${m.id}: бюджет отправителя исчерпан, без пуша`); return json({ sent: 0 }); }
-      const here = new Set([...hereHidden, ...mutedRows].map((x: { user_id: string }) => x.user_id));
-      const sent = await sendTo(members.map((x: { user_id: string }) => x.user_id).filter((u: string) => !here.has(u)), "message", {
-        name, chat: chat.kind === "group" ? chat.title : null, support: chat.kind === "support",
-        text: String(m.body || ""), mkind: m.kind, url: `#/chat/${m.chat_id}`, tag: `chat-${m.chat_id}`,
+      return quiet(async () => {
+        // служебные строки («вышел», «добавил») пушем не шлём (круг 5)
+        const rows = await db(`messages?id=eq.${id}&sender_id=eq.${uid}&deleted=is.false&kind=neq.system&created_at=gt.${ago(2 * 60e3)}&select=id,chat_id,kind,body,created_at`);
+        if (!rows.length) return;
+        const m = rows[0];
+        // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее
+        const [got, chats, members, name, recent, hereHidden, mutedRows] = await Promise.all([
+          claim([`m:${m.id}`]),
+          db(`chats?id=eq.${m.chat_id}&select=kind,title`),
+          // не шлём тем, кто выключил уведомления чата, и тем, кто прямо сейчас сидит в этом чате (отметка here_at, живёт 25 с)
+          db(`chat_members?chat_id=eq.${m.chat_id}&user_id=neq.${uid}&muted=is.false&or=(here_at.is.null,here_at.lt.%22${ago(25e3)}%22)&select=user_id`),
+          nameOf(uid),
+          db(`issues?user_id=eq.${uid}&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
+          // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
+          db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
+          // «без звука» теперь тоже там (в строке участника его видели все, круг 30, BH1)
+          db(`chat_reads?chat_id=eq.${m.chat_id}&muted=is.true&select=user_id`).catch(() => []),
+          appServer(),
+        ]);
+        const chat = chats[0];
+        if (!got.size || !chat) return;
+        if (chat.kind === "support" && recent.length) return;   // «Сообщить о проблеме» уже прислало админу свой пуш
+        // свой бюджет у отправителя: 6 пушей подряд, дальше 1 в 20 с (сообщения всё равно видны на сайте, проверка 28.12)
+        if (!(await budget(uid, "push_msg", 6, 20))) { console.log(`message ${m.id}: бюджет отправителя исчерпан, без пуша`); return; }
+        const here = new Set([...hereHidden, ...mutedRows].map((x: { user_id: string }) => x.user_id));
+        await sendTo(members.map((x: { user_id: string }) => x.user_id).filter((u: string) => !here.has(u)), "message", {
+          name, chat: chat.kind === "group" ? chat.title : null, support: chat.kind === "support",
+          text: String(m.body || ""), mkind: m.kind, url: `#/chat/${m.chat_id}`, tag: `chat-${m.chat_id}`,
+        });
+        console.log(`message ${m.id}: функция ${Date.now() - t0} мс, с момента отправки ${Date.now() - new Date(m.created_at).getTime()} мс`);
       });
-      console.log(`message ${m.id}: функция ${Date.now() - t0} мс, с момента отправки ${Date.now() - new Date(m.created_at).getTime()} мс`);
-      return json({ sent });
     }
     return json({ error: "unknown action" }, 400);
   } catch (e) {

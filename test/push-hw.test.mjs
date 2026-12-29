@@ -41,7 +41,8 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (p === 'push_subs') {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
-    return J(page(W.subs.filter((s) => !ids.length || ids.includes(s.user_id)), q));
+    const eps = q.get('endpoint') ? q.get('endpoint').replace(/^in\.\(|^eq\.|\)$/g, '').split(',').map((e) => e.replace(/^"|"$/g, '')) : null;
+    return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))), q));
   }
   if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
@@ -220,6 +221,34 @@ await step('round 26 (AE1): odd hwRemind values are skipped or read as default; 
   const r = await tick();
   assert.strictEqual(r.status, 200);
   assert.ok(who().includes('dflt') && who().includes('zz'), JSON.stringify(who()));
+});
+await step('round 31: message, social, issue answer the same {ok:true} — not who is muted, here or has a device (BI1)', async () => {
+  const call = async (body) => { const r = await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify(body) })); return [r.status, await r.json()]; };
+  reset(); W.subs = [sub('f1', 'ru')]; W.now = new RealDate('2026-11-04T09:00:00Z');
+  W.notes = [{ id: 31, user_id: 'f1', kind: 'accepted', chat_id: null }];
+  assert.deepStrictEqual(await call({ action: 'social' }), [200, { ok: true }]); assert.strictEqual(W.sent.length, 1, 'delivered');
+  W.notes = [{ id: 32, user_id: 'nodevice', kind: 'accepted', chat_id: null }];
+  assert.deepStrictEqual(await call({ action: 'social' }), [200, { ok: true }]); assert.strictEqual(W.sent.length, 1);
+  W.notes = null;
+  assert.deepStrictEqual(await call({ action: 'message', id: 7 }), [200, { ok: true }]);
+  assert.deepStrictEqual(await call({ action: 'issue', id: 7 }), [404, { error: 'not found' }], 'own issue only: unchanged');
+  // где есть фоновая работа (EdgeRuntime.waitUntil), ответ уходит до доставки: по времени тоже не узнать
+  let job = null; globalThis.EdgeRuntime = { waitUntil: (p) => { job = p; } };
+  W.notes = [{ id: 33, user_id: 'f1', kind: 'accepted', chat_id: null }];
+  assert.deepStrictEqual(await call({ action: 'social' }), [200, { ok: true }]);
+  assert.strictEqual(W.sent.length, 1, 'not yet delivered when answered'); await job; assert.strictEqual(W.sent.length, 2, 'delivered in the background');
+  delete globalThis.EdgeRuntime; W.notes = null; W.now = null;
+});
+await step('round 31: only the address a browser gives is saved; one Google token = one device (BI2)', async () => {
+  const save = async (endpoint) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' },
+    body: JSON.stringify({ action: 'save', sub: { endpoint, keys: { p256dh: 'p', auth: 'a' } }, lang: 'ru' }) }))).status;
+  reset(); W.subs = [sub('victim', 'ru')];
+  const E = 'https://fcm.googleapis.com/fcm/send/victim';
+  for (const v of [E + '?x=1', E + '?', E + '#', E + '/', 'https://fcm.googleapis.com/fcm//send/victim', 'https://fcm.googleapis.com/fcm/send/%76ictim', E + '%23', 'https://FCM.googleapis.com/fcm/send/victim'])
+    assert.strictEqual(await save(v), 400, v);
+  for (const v of ['https://android.googleapis.com/gcm/send/victim', 'https://fcm.googleapis.com/gcm/send/victim', 'https://fcm.googleapis.com/wp/victim']) assert.strictEqual(await save(v), 409, v);
+  for (const v of ['https://fcm.googleapis.com/fcm/send/mine-1:APA91b_x', 'https://fcm.googleapis.com/wp/mine2', 'https://android.googleapis.com/gcm/send/mine3', 'https://updates.push.services.mozilla.com/wpush/v2/gAAAAABk_x-1',
+    'https://web.push.apple.com/QGuQyavXut_x-1', 'https://wns2-par02p.notify.windows.com/w/?token=BQYAAABZ%2bkH%3d%3d']) assert.strictEqual(await save(v), 200, v);
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

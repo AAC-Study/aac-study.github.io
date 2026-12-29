@@ -1,4 +1,4 @@
-/* Сохранить ту же пуш-подписку ещё раз (круг 29, BE1; адрес в одном виде — круг 30, BG4): база такую запись не пишет (zz_store_same), а функция push
+/* Сохранить ту же пуш-подписку ещё раз (круг 29, BE1; адрес в одном виде — круги 30–31, BG4, BI2): база такую запись не пишет (zz_store_same), а функция push
    раньше считала это «адрес занят» (409) — сайт переподписывался и в конце терял другое устройство. Через ЛОКАЛЬНУЮ функцию push:
    SB_SECRET=<local secret key> SB_ANON=<local publishable key> PGHOST=127.0.0.1 PGPORT=54322 PGUSER=postgres PGPASSWORD=... node test/push-save.api.test.js */
 'use strict';
@@ -51,14 +51,23 @@ async function step(name, fn) {
       assert.strictEqual(rows(B), ''); assert.ok(rows(A).indexOf(ep('phone')) >= 0);
     });
     // тот же адрес по-другому: E#, E?, другой регистр хоста — то же устройство (круг 30, BG4)
-    const variants = (k) => [ep(k) + '#', ep(k) + '#x', ep(k) + '?', ep(k).replace('fcm.googleapis.com', 'FCM.GoogleAPIs.com'), ep(k).replace('https:', 'HTTPS:')];
-    await step('someone else\'s address written differently (E#, E?, FCM.GoogleAPIs.com) → 409', async () => {
-      for (const e of variants('phone')) { const r = await save(B, 'phone', 'ru', e); assert.strictEqual(r.s, 409, e + ' ' + JSON.stringify(r.j)); }
+    // тот же адрес по-другому — не сохраняется вовсе (только вид, как у браузера), а другой адрес того же токена Google — занят (круг 31, BI2)
+    const variants = (k) => [ep(k) + '#', ep(k) + '#x', ep(k) + '?', ep(k).replace('fcm.googleapis.com', 'FCM.GoogleAPIs.com'), ep(k).replace('https:', 'HTTPS:'),
+      ep(k) + '?x=1', ep(k) + '/', ep(k).replace('/fcm/send/', '/fcm//send/'), ep(k).replace('/ps-', '/%70s-'), ep(k) + '%23'];
+    const aliases = (k) => [ep(k).replace('fcm.googleapis.com/fcm/', 'android.googleapis.com/gcm/'), ep(k).replace('/fcm/send/', '/gcm/send/'), ep(k).replace('/fcm/send/', '/wp/')];
+    await step('someone else\'s address written differently (E#, E?x=1, E/, %62…) → 400; its Google aliases (gcm/send, wp) → 409', async () => {
+      for (const e of variants('phone')) { const r = await save(B, 'phone', 'ru', e); assert.strictEqual(r.s, 400, e + ' ' + JSON.stringify(r.j)); }
+      for (const e of aliases('phone')) { const r = await save(B, 'phone', 'ru', e); assert.strictEqual(r.s, 409, e + ' ' + JSON.stringify(r.j)); }
       assert.strictEqual(rows(B), '');
     });
-    await step('own address written differently → 200, still one row; remove by a variant works', async () => {
+    await step('own address written differently → refused, still one row; own Google alias → one row; remove by a variant works', async () => {
       const before = rows(A);
-      for (const e of variants('laptop')) { const r = await save(A, 'laptop', 'he', e); assert.strictEqual(r.s, 200, e + ' ' + JSON.stringify(r.j)); }
+      for (const e of variants('laptop')) { const r = await save(A, 'laptop', 'he', e); assert.strictEqual(r.s, 400, e + ' ' + JSON.stringify(r.j)); }
+      assert.strictEqual(rows(A), before);
+      const al = aliases('laptop')[0];
+      assert.strictEqual((await save(A, 'laptop', 'he', al)).s, 200);
+      assert.ok(rows(A).indexOf(al) >= 0 && rows(A).indexOf(ep('laptop')) < 0, 'alias replaced the old row: ' + rows(A));
+      assert.strictEqual((await save(A, 'laptop', 'he')).s, 200);   // и обратно
       assert.strictEqual(rows(A), before);
       assert.strictEqual((await call('POST', '/functions/v1/push', { action: 'remove', endpoint: ep('laptop') + '#' }, A.tok)).s, 200);
       assert.ok(rows(A).indexOf(ep('laptop')) < 0 && rows(A).indexOf(ep('phone')) >= 0, rows(A));

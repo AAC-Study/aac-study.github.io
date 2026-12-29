@@ -181,7 +181,7 @@ step('group: restrict until date, ban, admins rights', function () {
   ok(B, rpc('sc_member_action', q(G) + ", " + q(C) + ", 'ban', null, '{}'"));
   assert.strictEqual(ok(C, "select count(*) from public.messages where chat_id = " + q(G)), '0', 'banned user no longer reads');
   ok(A, rpc('sc_member_action', q(G) + ", " + q(B) + ", 'demote', null, '{}'"));
-  fails(B, rpc('sc_group_add', q(G) + ", array[" + q(C) + "]::uuid[]"), 'sc_err_user_banned');   // plain member cannot lift a ban
+  assert.strictEqual(ok(B, rpc('sc_group_add', q(G) + ", array[" + q(C) + "]::uuid[]")), '0');   // plain member cannot lift a ban, and is not told about it (BI5)
   ok(A, rpc('sc_group_add', q(G) + ", array[" + q(C) + "]::uuid[]"));   // owner can lift ban by adding
   fails(A, rpc('sc_leave', q(G)), 'sc_err_owner');
 });
@@ -1836,6 +1836,36 @@ step('round 30: read ticks not from join time (BH2), not before own message acro
   adminFails("update storage.objects set name = " + q(g + '/' + f + '/moved.png') + " where name = " + q(g + '/' + f + '/ok.png'), 'sc_err_generic');
   ok(o, "select public.sc_member_action(" + q(g) + ", " + q(f) + ", 'kick')");
   adminFails(put(f, 'late.png'), 'sc_err_not_member');
+});
+step('round 31: titles need a visible sign (BI4), banned person not revealed on add (BI5), setup clears here_at (BI6) and planted push copies (BI3)', function () {
+  const o = newUser('R31 o'), f = newUser('R31 f'), x = newUser('R31 x');
+  befriend(o, f); befriend(o, x); befriend(f, x);
+  admin("delete from public.sc_rate");
+  const g = ok(o, rpc('sc_create_group', "'R31', array[" + q(f) + "," + q(x) + "]::uuid[]"));
+  // одни соединяемые значки разных письменностей — нельзя; с буквой, цифрой, знаком или эмодзи — можно
+  for (const t of ['\\u135D\\u135D\\u135D', '\\u0301\\u0308', '\\u05B0\\u05B4\\u05BC', '\\u0E31\\u0E34', '\\u093C\\u094D', '\\u064B\\u0670', '\\u20DD\\u20E3', '\\u3164\\u2800', '\\u200B\\uFEFF\\u2060', '\\U000E0041\\uFE0F']) {
+    admin("delete from public.sc_rate");
+    fails(o, rpc('sc_group_update', q(g) + ", jsonb_build_object('title', E'" + t + "')"), 'sc_err_title');
+    fails(o, rpc('sc_create_group', "E'" + t + "', array[" + q(f) + "]::uuid[]"), 'sc_err_title');
+  }
+  for (const t of ['ሀ\\u135D', 'ש\\u05B8', '٣', '…', '🎉', ':)']) { admin("delete from public.sc_rate"); ok(o, rpc('sc_group_update', q(g) + ", jsonb_build_object('title', E'" + t + "')")); }
+  // бан: участник без права банить слышит «не всех добавили», а не «забанен»; владелец снимает бан добавлением
+  admin("delete from public.sc_rate");
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(x) + ", 'ban')");
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"p_add\": true}'"));
+  assert.strictEqual(ok(f, rpc('sc_group_add', q(g) + ", array[" + q(x) + "]::uuid[]")), '0', 'member: quietly not added');
+  assert.strictEqual(ok(o, rpc('sc_group_add', q(g) + ", array[" + q(x) + "]::uuid[]")), '1', 'owner: added');
+  // setup: старые here_at обнуляются; подложенные варианты чужого адреса удаляются, свои — сливаются
+  admin("update public.chat_members set here_at = now() where chat_id = " + q(g));
+  const E = 'https://fcm.googleapis.com/fcm/send/r31tok';
+  admin("delete from public.push_subs where endpoint like '%r31tok%'");
+  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('" + E + "', " + q(f) + ", 'k', 'a'), ('" + E + "?x=1', " + q(x) + ", 'k', 'a'), ('" + E + "/', " + q(x) + ", 'k', 'a'), ('https://FCM.googleapis.com/fcm/send/r31tok#', " + q(f) + ", 'k', 'a'), ('https://fcm.googleapis.com/fcm//send/r31tok2', " + q(x) + ", 'k', 'a')");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select count(*) from public.chat_members where here_at is not null"), '0', 'here_at cleared');
+  assert.strictEqual(admin("select string_agg(endpoint || '=' || (user_id = " + q(f) + "), ',' order by endpoint) from public.push_subs where endpoint like '%r31tok%'"),
+    E + '=true,https://fcm.googleapis.com/fcm/send/r31tok2=false', 'copies removed, own merged, lone variant renamed');
+  admin("delete from public.push_subs where endpoint like '%r31tok%'");
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

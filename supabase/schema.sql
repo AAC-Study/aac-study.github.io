@@ -543,16 +543,28 @@ create policy "push: own delete" on public.push_subs for delete to authenticated
 -- сайт пишет подписки только через функцию push (service_role): старый токен после смены пароля
 -- не вернёт своё устройство прямым POST /rest/v1/push_subs (круг 13, AA2)
 revoke insert, update, delete on public.push_subs from anon, authenticated;
--- адрес устройства — в одном виде, как его теперь пишет функция push: схема и хост строчными, без «#…» и пустого «?»
--- (иначе E# или E? чужого адреса было «новым устройством», круг 30, BG4). Если такой вид уже занят — строку не трогаем;
--- если старая строка не проходит проверку адреса (она not valid) — не трогаем ничего, setup идёт дальше
-do $n$ begin
-  update public.push_subs s set endpoint = x.n from (
-    select distinct on (n) e, n from (
-      select endpoint e, regexp_replace(regexp_replace(lower(substring(endpoint from '^[^:/?#]+://[^/?#]*'))
-               || substring(endpoint from '^[^:/?#]+://[^/?#]*(.*)$'), '#.*$', ''), '\?$', '') n from public.push_subs) a
-    where n is not null and n <> e order by n, e) x
-  where s.endpoint = x.e and not exists(select 1 from public.push_subs y where y.endpoint = x.n);
+-- адрес устройства — в одном виде, как его даёт браузер и принимает функция push: схема и хост строчными, без «#…»,
+-- без запроса и «/» в конце (кроме WNS: …/w/?token=…), без «//» (круги 30–31, BG4, BI2). Вариант, чей каноничный адрес
+-- уже есть (чужой — подложенная копия, свой — дубль), удаляем; остальные переименовываем. Повтор ничего не меняет.
+-- shortcut: «%62» вместо «b» здесь не раскодируем — такие копии функция больше не принимает; чистить вручную, если найдутся
+do $n$ declare dropped int; moved int; begin
+  drop table if exists pg_temp.aac_ps;
+  create temp table aac_ps on commit drop as
+    select e, n from (
+      select endpoint e, case when h ~ 'notify\.windows\.com$' then h || regexp_replace(r, '\?$', '')
+                              else h || regexp_replace(regexp_replace(regexp_replace(r, '\?.*$', ''), '/{2,}', '/', 'g'), '/+$', '') end n
+      from (select endpoint, lower(substring(endpoint from '^[^:/?#]+://[^/?#]*')) h,
+                   regexp_replace(substring(endpoint from '^[^:/?#]+://[^/?#]*(.*)$'), '#.*$', '') r from public.push_subs) a) b
+    where n is not null and n <> e;
+  delete from public.push_subs s using aac_ps x where s.endpoint = x.e and exists(select 1 from public.push_subs y where y.endpoint = x.n);
+  get diagnostics dropped = row_count;
+  update public.push_subs s set endpoint = x.n from (select distinct on (n) e, n from aac_ps order by n, e) x
+    where s.endpoint = x.e and not exists(select 1 from public.push_subs y where y.endpoint = x.n);
+  get diagnostics moved = row_count;
+  delete from public.push_subs s using aac_ps x where s.endpoint = x.e and exists(select 1 from public.push_subs y where y.endpoint = x.n);
+  get diagnostics moved = row_count;   -- второй вариант того же адреса, когда первый уже переименован
+  dropped := dropped + moved;
+  if dropped > 0 then raise notice 'push_subs: % duplicate device addresses removed', dropped; end if;
 exception when others then raise notice 'push_subs endpoints: %', sqlerrm;
 end $n$;
 

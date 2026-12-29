@@ -632,7 +632,7 @@
           if (!areFriends(d, me, x)) throw scErr('sc_err_add_friends');
           if (blockedEither(d, me, x)) return;
           var b = (d.bans[chatId] || {})[x];
-          if (b && (!b.until || tms(b.until) > Date.now()) && !can(detail, me, 'ban')) throw scErr('sc_err_user_banned');
+          if (b && (!b.until || tms(b.until) > Date.now()) && !can(detail, me, 'ban')) return;   // как на сервере: бан не выдаём (BI5)
           if (d.bans[chatId]) delete d.bans[chatId][x];
           if (Object.keys(mem).length >= MAX_GROUP) throw scErr('sc_err_group_full');
           mem[x] = memberObj('member'); notify(d, x, 'added', me, chatId); mSystem(d, chatId, me, 'added', x); n++;
