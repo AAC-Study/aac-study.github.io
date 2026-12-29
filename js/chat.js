@@ -639,6 +639,7 @@
       if (['sc_err_only_admins', 'sc_err_restricted', 'sc_err_not_friends', 'sc_err_blocked', 'sc_err_not_member'].indexOf(e.code) >= 0) refreshChat();
     }
     function sendText() {
+      if (!S.chat) return;   // чат не открылся (или ещё грузится): отправлять некуда (круг 15, AF4)
       var txt = ta.value;
       if (!txt.trim()) { ta.focus(); return; }
       if (S.edit) {
@@ -675,6 +676,7 @@
     function clearCtx() { S.reply = null; S.edit = null; ctxBar.hidden = true; ctxBar.innerHTML = ''; if (S.chat) drawComposer(); }
 
     function attach() {
+      if (!S.chat) return;
       var ab = Social.abilities(S.chat, S.myId, S.chat.ctx);
       if (ab.photo && !ab.file) { photoInput.click(); return; }
       if (ab.file && !ab.photo) { fileInput.click(); return; }
@@ -713,6 +715,7 @@
       cap.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); go(); } });
     }
     function stickers() {
+      if (!S.chat) return;
       var mm = App.modal({ title: t('sc_stickers'), content: el('div', { class: 'sc-stickers' }, Social.STICKERS.map(function (s) {
         return el('button', { type: 'button', class: 'sc-stickers__s', 'aria-label': s, 'data-sticker': s, onclick: function () {
           var pre = Social.sendCheck(S.chat, S.myId, 'sticker', s, null, S.chat.ctx);
@@ -827,6 +830,7 @@
       if (!coarse && !ta.disabled) ta.focus();
     }, function (e) {
       list.innerHTML = '';
+      composer.hidden = true;   // «Тебя нет в этом чате» / ошибка: поле ввода не нужно (AF4)
       list.appendChild(el('div', { class: 'card empty sc-chat__err' }, [Social.errText(e), el('div', { style: 'margin-top:12px' }, btn('', 'back', t('sc_back'), function () { App.go('/chats'); }))]));
     });
 

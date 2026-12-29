@@ -1455,6 +1455,18 @@ revoke insert, update, delete on public.progress, public.award_keys from authent
 revoke all on public.app_secrets from public, anon, authenticated;
 grant delete on public.issues to authenticated;   -- удалить может только админ (политика «issues: admin deletes»)
 
+-- Закрытый вход (выход, смена пароля) — сразу без доступа ко всему API, а не через час, когда истечёт токен:
+-- PostgREST вызывает эту функцию перед каждым запросом (Supabase: Securing your API → pre-request). Одна проверка
+-- на запрос вместо проверки в каждой политике (круг 14, AC1/AC2). Файлы (Storage) проверяют свои политики.
+-- Любая своя ошибка — пропускаем запрос: эта функция не должна положить сайт (круг 15, AF2).
+create or replace function public.api_pre_request() returns void
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare ok boolean := true;
+begin
+  begin ok := coalesce(public.sess_ok(), true); exception when others then ok := true; end;
+  if not ok then raise exception 'session_revoked' using errcode = 'PT401'; end if;
+end $$;
+
 -- Функции (проверка 28.12, круг 2): снаружи можно звать только то, что зовёт сайт, и помощники политик
 -- (политики выполняются с правами вошедшего). Остальное — внутреннее: например, sc_has_banned на 200 КБ текста
 -- занимал базу на 3 с за вызов. Новую функцию для сайта — добавить в список.
@@ -1482,17 +1494,8 @@ begin
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
   grant execute on function public.report_issue_guest(jsonb) to anon;
+  grant execute on function public.api_pre_request() to anon, authenticated;   -- в том же блоке: без окна 403 при повторном запуске (AF5)
 end $$;
--- Закрытый вход (выход, смена пароля) — сразу без доступа ко всему API, а не через час, когда истечёт токен:
--- PostgREST вызывает эту функцию перед каждым запросом (Supabase: Securing your API → pre-request). Одна проверка
--- на запрос вместо проверки в каждой политике (круг 14, AC1/AC2). Файлы (Storage) проверяют свои политики.
-create or replace function public.api_pre_request() returns void
-language plpgsql stable security definer set search_path = public, pg_temp as $$
-begin
-  if not public.sess_ok() then raise exception 'session_revoked' using errcode = 'PT401'; end if;
-end $$;
-revoke execute on function public.api_pre_request() from public;
-grant execute on function public.api_pre_request() to anon, authenticated;
 do $$ begin
   alter role authenticator set pgrst.db_pre_request = 'public.api_pre_request';
   notify pgrst, 'reload config';

@@ -666,7 +666,7 @@ step('R2 only the site\'s own functions are callable (helpers like sc_has_banned
   fails(P.p, "select public.name_key('x')", 'permission denied');
   fails(P.p, "select public.quota_take(" + q(P.p) + ", 'x', 1, 1, interval '1 hour')", 'permission denied');
   fails(P.p, "select public.sc_level(5)", 'permission denied');
-  assert.strictEqual(admin("select string_agg(proname, ',') from pg_proc where pronamespace = 'public'::regnamespace and has_function_privilege('anon', oid, 'execute')"), 'api_pre_request,report_issue_guest');   // api_pre_request зовёт PostgREST перед каждым запросом (круг 14)
+  assert.strictEqual(admin("select string_agg(proname, ',' order by proname) from pg_proc where pronamespace = 'public'::regnamespace and has_function_privilege('anon', oid, 'execute')"), 'api_pre_request,report_issue_guest');   // api_pre_request зовёт PostgREST перед каждым запросом (круг 14)
   // профиль всё ещё сохраняется (вычисляемый столбец pub_prefs)
   ok(P.p, "update public.profiles set prefs = '{\"title\":\"newbie\"}' where id = " + q(P.p));
 });
@@ -1248,6 +1248,35 @@ step('AC1/AC2 closed session: no admin issues, no own avatars; AC3 admin passwor
   const v = admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, invited_at) values ('ac4@x.y', '{\"name\":\"AC4 v\",\"invite\":\"TEST\"}', 'hashI', null, now()) returning id");
   admin("update auth.users set email_confirmed_at = now() where id = " + q(v));
   assert.strictEqual(admin("select encrypted_password || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(v)), '|true');
+});
+step('AF2 one switch: session_check off → closed session allowed; a blind check (no rows visible) never refuses; AE3 one Gmail inbox = one account', function () {
+  const x = newUser('AF x'), gone = '31111111-2222-4333-8444-555555555555';
+  admin("insert into auth.sessions(user_id) values (" + q(x) + ")");
+  const sess = "select set_config('request.jwt.claims', '{\"session_id\":\"" + gone + "\"}', false) \\g /dev/null\n";
+  assert.strictEqual(ok(x, sess + "select public.sess_ok()::text || public.me_ok()::text"), 'falsefalse');
+  admin("update public.app_secrets set value = 'off' where key = 'session_check'");
+  assert.strictEqual(ok(x, sess + "select public.sess_ok()::text || public.me_ok()::text"), 'truetrue', 'switch off');
+  ok(x, sess + "select public.api_pre_request()");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select value from public.app_secrets where key = 'session_check'"), 'off', 'setup keeps the owner\'s choice');
+  admin("update public.app_secrets set value = 'on' where key = 'session_check'");
+  // как на Supabase, если у владельца sess_ok нет BYPASSRLS: RLS на auth.sessions прячет все строки
+  admin("drop role if exists sctest_blind; create role sctest_blind; grant sctest_blind to current_user; grant usage on schema auth to sctest_blind; grant usage, create on schema public to sctest_blind; grant select on auth.sessions to sctest_blind; alter function public.sess_ok() owner to sctest_blind; alter table auth.sessions enable row level security");
+  try { assert.strictEqual(ok(x, sess + "select public.sess_ok()::text || public.me_ok()::text"), 'truetrue', 'blind: allow');
+    const out = execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    assert.strictEqual(admin("select value from public.app_secrets where key = 'session_check'"), 'off', 'setup self-test turns it off');
+  } finally { admin("alter table auth.sessions disable row level security; alter function public.sess_ok() owner to current_user; revoke all on auth.sessions from sctest_blind; revoke usage on schema auth from sctest_blind; revoke usage, create on schema public from sctest_blind; drop role sctest_blind"); }
+  admin("update public.app_secrets set value = 'on' where key = 'session_check'");
+  // AE3
+  const g = function (em, conf) { return admin("insert into auth.users(email, raw_user_meta_data, email_confirmed_at) values ('" + em + "', '{\"name\":\"G " + em.slice(0, 6) + "\",\"invite\":\"TEST\"}', " + (conf ? 'now()' : 'null') + ") returning id"); };
+  admin("update public.app_secrets set value = '' where key = 'email_domains'");
+  g('a.b.c@gmail.com', true);
+  for (const em of ['abc+x@gmail.com', 'A.B.C@GMAIL.COM', 'abc@googlemail.com'])
+    assert.throws(function () { g(em, false); }, /email_already_registered/, em);
+  g('abc@mail.ru', true); g('abc+x@mail.ru', false);   // другие домены — как раньше
+  const p2 = g('ab.c+p@gmail.com'.replace('ab.c+p', 'zz+p'), false), p3 = g('z.z+q@gmail.com', false);   // две «+метки» до подтверждения
+  admin("update auth.users set email_confirmed_at = now(), confirmation_sent_at = now() - interval '1 minute' where id = " + q(p2));
+  assert.throws(function () { admin("update auth.users set confirmation_sent_at = now() where id = " + q(p3) + "; update auth.users set email_confirmed_at = now() where id = " + q(p3)); }, /email_already_registered/);
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

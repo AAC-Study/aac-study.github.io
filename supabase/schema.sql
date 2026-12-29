@@ -113,6 +113,19 @@ begin
   return nm;
 end $$;
 
+-- один ящик Gmail — один аккаунт: точки и +метка в имени не меняют ящик, googlemail.com = gmail.com (круг 15, AE3)
+create or replace function public.email_key(e text) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select case when split_part(lower(btrim(coalesce(e, ''))), '@', 2) in ('gmail.com', 'googlemail.com')
+    then replace(split_part(split_part(lower(btrim(e)), '@', 1), '+', 1), '.', '') || '@gmail.com'
+    else lower(btrim(coalesce(e, ''))) end $$;
+-- считаем только подтверждённые: чужая неподтверждённая регистрация на «+метку» не запирает хозяину ящика вход
+create or replace function public.gmail_taken(p_email text, p_self uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select public.email_key(p_email) like '%@gmail.com' and exists(select 1 from auth.users u
+    where u.id <> p_self and u.email_confirmed_at is not null and public.email_key(u.email) = public.email_key(p_email));
+$$;
+revoke execute on function public.email_key(text), public.gmail_taken(text, uuid) from public, anon, authenticated;
 create or replace function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare code text; is_first boolean; nm text;
@@ -125,6 +138,7 @@ begin
   if not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
+  if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
   if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 or not public.name_ok(btrim(coalesce(new.raw_user_meta_data->>'name', '')), new.id) then
     raise exception 'bad_name' using errcode = 'PT400';
@@ -167,6 +181,8 @@ begin
   -- только подтверждение по письму (и по приглашению из Dashboard, круг 14 AC4): аккаунт, созданный админом
   -- сразу подтверждённым, пароль сохраняет (круг 13, AA3)
   if old.email_confirmed_at is null and new.email_confirmed_at is not null and (old.confirmation_sent_at is not null or old.invited_at is not null) then
+    -- несколько «+меток» одного Gmail зарегистрировали до подтверждения: подтвердить можно только одну (AE3)
+    if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
     delete from public.push_subs where user_id = new.id;
@@ -319,21 +335,44 @@ do $b$ begin
 exception when others then raise notice 'avatars bucket: %', sqlerrm;
 end $b$;
 -- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
--- Нет доступа к auth.sessions (Supabase может закрыть) — никого не блокируем, только NOTICE ниже.
+-- Сайт не должен упасть из-за этой проверки (круг 15, AF2): один выключатель app_secrets.session_check ('on'/'off');
+-- нет прав, Supabase прячет строки auth.sessions (таблица «пустая») или любая ошибка — пускаем.
+insert into public.app_secrets(key, value) values ('session_check', 'on') on conflict (key) do nothing;   -- выбор хозяина не трогаем
 create or replace function public.sess_ok() returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare sid text := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
+declare sid text;
 begin
+  if coalesce((select value from public.app_secrets where key = 'session_check'), 'on') = 'off' then return true; end if;
+  sid := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
   if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
      or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
-  return exists(select 1 from auth.sessions where id = sid::uuid);
+  return exists(select 1 from auth.sessions where id = sid::uuid) or not exists(select 1 from auth.sessions);
+exception when others then return true;
 end $$;
 revoke execute on function public.sess_ok() from public, anon;
 grant execute on function public.sess_ok() to authenticated;   -- зовут политики Storage (круг 14)
-do $$ begin
-  if not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then
-    raise notice 'auth.sessions: no access, an old token keeps working up to 1 hour after a password change';
+-- проверка при установке — с правами владельца sess_ok: видит ли он auth.sessions. Не видит — выключатель в 'off'.
+do $$
+declare own text := (select proowner::regrole::text from pg_proc where oid = 'public.sess_ok()'::regprocedure);
+  can boolean; vis boolean := false; est bigint;
+begin
+  begin execute format('set local role %s', own); exception when others then null; end;   -- не вышло — проверяем как есть
+  can := coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false);
+  if can then vis := exists(select 1 from auth.sessions); end if;
+  reset role;
+  est := greatest(coalesce(pg_stat_get_live_tuples(to_regclass('auth.sessions')), 0),
+                  coalesce((select reltuples::bigint from pg_class where oid = to_regclass('auth.sessions')), 0));
+  if not can or (not vis and est > 0) then
+    update public.app_secrets set value = 'off' where key = 'session_check';
+    raise notice 'session check: auth.sessions is not readable by %, turned OFF', own;
   end if;
+  if (select value from public.app_secrets where key = 'session_check') = 'off' then
+    raise notice 'session check is OFF: old tokens work up to 1 hour after a password change. On: update public.app_secrets set value = ''on'' where key = ''session_check'';';
+  end if;
+exception when others then
+  reset role;
+  update public.app_secrets set value = 'off' where key = 'session_check';
+  raise notice 'session check: self-test failed (%), turned OFF', sqlerrm;
 end $$;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
 -- (сайт кладёт новую и сразу удаляет старую), и не больше 20 загрузок в час.

@@ -180,28 +180,32 @@
           if (!res.ok) {
             // вход закрыт на сервере (пароль сменили или вышли на другом устройстве): выходим сразу, а не через час (круг 14, AD1)
             if (sess && h.Authorization === 'Bearer ' + sess.access_token && data &&
-                ((res.status === 401 && data.code === 'PT401') || (res.status === 403 && data.error_code === 'session_not_found'))) gone();
+                ((res.status === 401 && data.code === 'PT401') || (res.status === 403 && data.error_code === 'session_not_found'))) gone(sess.access_token);
             var e = new Error((data && (data.msg || data.message || data.error_description || data.error)) || ('HTTP ' + res.status)); e.status = res.status; e.data = data; throw e;
           }
           return data;
         });
       });
     }
-    function gone() {
+    function gone(tok) {
+      // localStorage общий для вкладок: если там уже другой вход (вошли заново в другой вкладке) — берём его, не стираем (AF1)
+      var st = U.storage.get('sb_session', null);
+      if (st && st.access_token && st.access_token !== tok) { sess = st; me = null; loadMe().then(emit, emit); return; }
       saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear();
-      Store.linkNote = 'auth_expired'; emit();
+      Store.linkNote = 'auth_revoked'; emit();   // причина словами (AF3)
       Store.ready.then(function () { document.dispatchEvent(new CustomEvent('authexpired')); }, function () {});
     }
     /* токен живёт час: обновляем заранее */
     function fresh() {
       if (!sess) return Promise.resolve(null);
       if (sess.expires_at - 60 > Date.now() / 1000) return Promise.resolve(sess);
+      var tok = sess.access_token;
       if (!refreshing) refreshing = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: sess.refresh_token }, { auth: false })
         .then(function (r) { saveSess(sessFrom(r)); refreshing = null; return sess; })
         .catch(function (e) {
           refreshing = null;
           // нет интернета — вход не сбрасываем (офлайн-уроки), выходим только если сервер сказал «токен недействителен»
-          if (e && (e.status === 400 || e.status === 401 || e.status === 403)) { saveSess(null); me = null; U.storage.set('sb_me_cache', null); emit(); }
+          if (e && (e.status === 400 || e.status === 401 || e.status === 403)) gone(tok);
           throw e;
         });
       return refreshing;
@@ -241,7 +245,7 @@
         U.storage.set('sb_me_cache', me ? { id: me.id, me: me, done: done } : null);   // для открытия без интернета
         return me;
       }).catch(function (e) {
-        if (e.status === 401) { saveSess(null); me = null; U.storage.set('sb_me_cache', null); throw e; }
+        if (e.status === 401) { if (!(e.data && e.data.code === 'PT401')) { saveSess(null); me = null; U.storage.set('sb_me_cache', null); } throw e; }   // PT401 уже разобрал gone()
         // нет интернета: показываем последний сохранённый профиль, чтобы открылись скачанные уроки
         var c = U.storage.get('sb_me_cache', null);
         if (c && sess && c.id === sess.user.id) { me = c.me; done = c.done || {}; return me; }
