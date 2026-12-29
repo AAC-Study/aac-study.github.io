@@ -921,7 +921,7 @@ insert into public.chat_members(chat_id, user_id)
 -- группа из друзей, максимум 50 человек
 create or replace function public.sc_create_group(p_title text, p_members uuid[]) returns uuid
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; ttl text := btrim(coalesce(p_title, ''));
+declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; n int; ttl text := btrim(coalesce(p_title, ''));
 begin
   if ttl = '' or char_length(ttl) > 64 then raise exception 'sc_err_title'; end if;
   if public.has_bidi(ttl) then raise exception 'sc_err_bidi'; end if;
@@ -930,10 +930,13 @@ begin
   if cardinality(ids) + 1 > 50 then raise exception 'sc_err_group_full'; end if;
   foreach x in array ids loop
     if not public.sc_are_friends(me, x) then raise exception 'sc_err_not_friends'; end if;
-    if public.sc_blocked_either(me, x) then raise exception 'sc_err_blocked'; end if;
-    -- и не сводить в одну группу тех, кто заблокировал друг друга (проверка 28.12)
-    if exists(select 1 from unnest(ids) y where y <> x and public.sc_blocked_either(x, y)) then raise exception 'sc_err_blocked'; end if;
   end loop;
+  -- блок важен только между мной и человеком: такого молча пропускаем (сайт: «Не всех удалось добавить»);
+  -- блоки между другими не мешают, как и в готовой группе — раньше отказ всего списка выдавал чужую блокировку (круг 25, AY1/AZ1)
+  n := cardinality(ids);
+  select coalesce(array_agg(u), '{}') into ids from unnest(ids) u where not public.sc_blocked_either(me, u);
+  -- никого не осталось: null, а не ошибка — ошибка откатила бы и попытку в лимите групп
+  if n > 0 and cardinality(ids) = 0 then return null; end if;
   insert into public.chats(kind, title, owner_id) values ('group', ttl, me) returning id into cid;
   insert into public.chat_members(chat_id, user_id, role, r_info, r_delete, r_ban, r_add, r_pin, r_promote)
     values (cid, me, 'owner', true, true, true, true, true, true);
@@ -958,11 +961,8 @@ begin
   foreach x in array coalesce(p_users, '{}') loop
     continue when x = me or exists(select 1 from public.chat_members where chat_id = p_chat and user_id = x);
     if not public.sc_are_friends(me, x) then raise exception 'sc_err_not_friends'; end if;
-    if public.sc_blocked_either(me, x) then raise exception 'sc_err_blocked'; end if;
-    -- нельзя добавить того, кого заблокировал кто-то из участников (или кто заблокировал участника) (проверка 28.12)
-    if exists(select 1 from public.chat_members k where k.chat_id = p_chat and public.sc_blocked_either(k.user_id, x)) then
-      raise exception 'sc_err_blocked';
-    end if;
+    -- блок между мной и человеком — молча пропускаем (сайт сравнит число); блоки с другими участниками не мешают (круг 25, AY1/AZ1)
+    continue when public.sc_blocked_either(me, x);
     select * into b from public.chat_bans where chat_id = p_chat and user_id = x;
     if b.user_id is not null and (b.until is null or b.until > now()) then
       if not public.sc_can(p_chat, me, 'ban') then raise exception 'sc_err_user_banned'; end if;
@@ -993,6 +993,18 @@ language sql immutable set search_path = public, pg_temp as $$
                  and (e.value #>> '{}')::numeric % 1 = 0 end));
 $$;
 
+-- снять админа и всех, кого он назначил (и дальше по цепочке): иначе назначенный тут же повышал его обратно (круг 25, AY2)
+create or replace function public.sc_demote_tree(p_chat uuid, p_user uuid) returns void
+language sql security definer set search_path = public, pg_temp as $$
+  update public.chat_members set role = 'member', promoted_by = null,
+    r_info = false, r_delete = false, r_ban = false, r_add = false, r_pin = false, r_promote = false
+    where chat_id = p_chat and role = 'admin' and user_id in (
+      with recursive d(u) as (select p_user union select k.user_id from public.chat_members k join d on k.promoted_by = d.u
+                              where k.chat_id = p_chat and k.role = 'admin')
+      select u from d);
+$$;
+revoke execute on function public.sc_demote_tree(uuid, uuid) from public, anon, authenticated;
+
 drop function if exists public.sc_member_action(uuid, uuid, text, timestamptz, jsonb);   -- срок стал текстом (круг 8)
 create or replace function public.sc_member_action(p_chat uuid, p_user uuid, p_action text,
   p_until text default null, p_rights jsonb default '{}'::jsonb) returns text
@@ -1018,6 +1030,7 @@ begin
       insert into public.chat_bans(chat_id, user_id, until, by_id) values (p_chat, p_user, until_at, me)
         on conflict (chat_id, user_id) do update set until = excluded.until, by_id = excluded.by_id, created_at = now();
     end if;
+    if t.role = 'admin' and p_action <> 'unrestrict' then perform public.sc_demote_tree(p_chat, p_user); end if;   -- его назначенные — тоже (круг 25, AY2)
     if p_action in ('kick', 'ban') then
       if t.user_id is null then return 'ok'; end if;
       delete from public.chat_members where chat_id = p_chat and user_id = p_user;
@@ -1063,9 +1076,7 @@ begin
   elsif p_action = 'demote' then
     if t.role <> 'admin' then return 'ok'; end if;
     if not (a.role = 'owner' or (public.sc_can(p_chat, me, 'promote') and t.promoted_by = me)) then raise exception 'sc_err_no_rights'; end if;
-    update public.chat_members set role = 'member', promoted_by = null,
-      r_info = false, r_delete = false, r_ban = false, r_add = false, r_pin = false, r_promote = false
-      where chat_id = p_chat and user_id = p_user;
+    perform public.sc_demote_tree(p_chat, p_user);
     return 'ok';
   end if;
   raise exception 'sc_err_generic';
@@ -1223,7 +1234,9 @@ begin
       select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
       if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
       if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
-    elsif m.role = 'member' and (not c.p_reactions or (m.restricted_until is not null and m.restricted_until > now())) then
+    elsif m.role = 'member' and m.restricted_until is not null and m.restricted_until > now() then
+      raise exception 'sc_err_restricted';   -- ограничен — свой текст, а не «реакции выключены» (круг 25, AZ2)
+    elsif m.role = 'member' and not c.p_reactions then
       raise exception 'sc_err_no_reactions';
     end if;
     insert into public.reactions(message_id, user_id, emoji) values (p_msg, me, p_emoji)

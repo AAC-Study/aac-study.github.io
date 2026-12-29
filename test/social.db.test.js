@@ -576,14 +576,14 @@ step('P10 sticker is emoji only: no letters, digits or link parts', function () 
   fails(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', 'a:/')", 'sc_err_generic');
   ok(P.r, "insert into public.messages(chat_id, kind, body) values (" + q(P.g) + ", 'sticker', '🦊')");
 });
-step('P11 cannot add someone blocked by (or blocking) a current member', function () {
+step('P11 (round 25) blocks between other members do not stop create/add; only my own block skips that person', function () {
   const g = ok(P.p, rpc('sc_create_group', "'blk', array[" + q(P.r) + "]::uuid[]"));
   ok(P.r, rpc('sc_block', q(P.s) + ', true'));
-  fails(P.p, rpc('sc_group_add', q(g) + ", array[" + q(P.s) + "]::uuid[]"), 'sc_err_blocked');
+  assert.strictEqual(ok(P.p, rpc('sc_group_add', q(g) + ", array[" + q(P.s) + "]::uuid[]")), '1', 'member↔member block ignored');
   admin("delete from public.sc_rate where kind = 'group'");
-  fails(P.p, rpc('sc_create_group', "'blk2', array[" + q(P.r) + "," + q(P.s) + "]::uuid[]"), 'sc_err_blocked');
+  const g2 = ok(P.p, rpc('sc_create_group', "'blk2', array[" + q(P.r) + "," + q(P.s) + "]::uuid[]"));
+  assert.strictEqual(admin("select count(*) from public.chat_members where chat_id = " + q(g2)), '3');
   ok(P.r, rpc('sc_block', q(P.s) + ', false'));
-  assert.strictEqual(ok(P.p, rpc('sc_group_add', q(g) + ", array[" + q(P.s) + "]::uuid[]")), '1');
 });
 step('P12 guest report: last X-Forwarded-For hop counts, first one is ignored; signed-in refused', function () {
   const anon = (sql) => { try { return { ok: true, out: psql(['-d', DB], 'set role anon;\n' + sql).trim() }; } catch (e) { return { ok: false, err: String(e.stderr || e.message) }; } };
@@ -1445,6 +1445,58 @@ step('AV1 client_id: one message per (sender, id); only a uuid; others may use t
   ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'no id')");
   ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'no id')");
   fails(m, "update public.messages set client_id = gen_random_uuid() where client_id = " + q(id) + " and sender_id = auth.uid()", 'permission denied');
+});
+step('AY1/AZ1 create/add: my own block skips that person silently, the rest are added; nobody left = null; attempts count', function () {
+  const o = newUser('AY own'), f1 = newUser('AY f1'), f2 = newUser('AY f2'), f3 = newUser('AY f3'), nf = newUser('AY nf');
+  befriend(o, f1); befriend(o, f2); befriend(o, f3);
+  ok(f2, rpc('sc_block', q(o) + ', true'));          // f2 заблокировал создателя
+  ok(f1, rpc('sc_block', q(f3) + ', true'));         // блок между двумя другими — не мешает
+  admin("delete from public.sc_rate where kind in ('group', 'gadd')");
+  const g = ok(o, rpc('sc_create_group', "'AY class', array[" + q(f1) + "," + q(f2) + "," + q(f3) + "]::uuid[]"));
+  assert.strictEqual(admin("select string_agg(user_id::text, ',' order by user_id) from public.chat_members where chat_id = " + q(g)),
+    [o, f1, f3].sort().join(','), 'f2 skipped, f1 and f3 added despite their block');
+  assert.strictEqual(ok(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]")), '0', 'add: skipped, no error');
+  fails(o, rpc('sc_group_add', q(g) + ", array[" + q(nf) + "]::uuid[]"), 'sc_err_not_friends');
+  assert.strictEqual(ok(o, rpc('sc_create_group', "'AY solo', array[" + q(f2) + "]::uuid[]")), '', 'nobody valid: null');
+  assert.strictEqual(admin("select count(*) from public.chats where title = 'AY solo'"), '0');
+  // попытки «никого нельзя» — в лимите групп (3 подряд), не бесконечно
+  admin("delete from public.sc_rate where kind = 'group'");
+  for (let i = 0; i < 3; i++) ok(o, rpc('sc_create_group', "'AY probe', array[" + q(f2) + "]::uuid[]"));
+  fails(o, rpc('sc_create_group', "'AY probe', array[" + q(f2) + "]::uuid[]"), 'sc_err_rate');
+  // и в группу добавления: 10 подряд
+  admin("delete from public.sc_rate where kind = 'gadd'");
+  for (let i = 0; i < 10; i++) ok(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]"));
+  fails(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]"), 'sc_err_rate');
+  admin("delete from public.sc_rate where kind in ('group', 'gadd')");
+});
+step('AY2 demote (and restrict/kick) of an admin also demotes the admins they appointed, down the chain; owner unaffected', function () {
+  const o = newUser('AY2 own'), a = newUser('AY2 a'), b = newUser('AY2 b'), c = newUser('AY2 c'), x = newUser('AY2 x');
+  [a, b, c, x].forEach((u) => befriend(o, u));
+  admin("delete from public.sc_rate where kind = 'group'");
+  const g = ok(o, rpc('sc_create_group', "'AY2', array[" + q(a) + "," + q(b) + "," + q(c) + "," + q(x) + "]::uuid[]"));
+  const all = '{"info":true,"delete":true,"ban":true,"add":true,"pin":true,"promote":true}';
+  const act = (who, t, what, r) => ok(who, "select public.sc_member_action(" + q(g) + ", " + q(t) + ", " + q(what) + ", null, " + q(r || '{}') + "::jsonb)");
+  const role = (u) => admin("select role from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(u));
+  act(o, a, 'promote', all); act(a, b, 'promote', all); act(b, c, 'promote', all); act(o, x, 'promote', all);
+  act(o, a, 'demote');
+  assert.deepStrictEqual([role(a), role(b), role(c), role(x), role(o)], ['member', 'member', 'member', 'admin', 'owner']);
+  fails(b, "select public.sc_member_action(" + q(g) + ", " + q(a) + ", 'promote', null, " + q(all) + "::jsonb)", 'sc_err_no_rights');
+  act(o, a, 'promote', all); act(a, b, 'promote', all);
+  act(o, a, 'restrict');
+  assert.deepStrictEqual([role(a), role(b)], ['member', 'member'], 'restrict cascades too');
+  act(o, a, 'unrestrict'); act(o, a, 'promote', all); act(a, b, 'promote', all);
+  act(o, a, 'kick');
+  assert.deepStrictEqual([role(a), role(b), role(x)], ['', 'member', 'admin'], 'kick cascades; other admins stay');
+  act(o, x, 'unrestrict');
+  assert.strictEqual(role(x), 'admin', 'unrestrict does not demote');
+});
+step('AZ2 restricted member reaction → sc_err_restricted (not "reactions off")', function () {
+  const o = newUser('AZ own'), m = newUser('AZ mem'); befriend(o, m);
+  admin("delete from public.sc_rate where kind = 'group'");
+  const g = ok(o, rpc('sc_create_group', "'AZ', array[" + q(m) + "]::uuid[]"));
+  const mid = ok(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'x') returning id");
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'restrict')");
+  fails(m, "select public.sc_react(" + mid + ", '👍')", 'sc_err_restricted');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

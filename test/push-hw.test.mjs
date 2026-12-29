@@ -43,7 +43,7 @@ globalThis.fetch = async (url, init = {}) => {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
     return J(page(W.subs.filter((s) => !ids.length || ids.includes(s.user_id)), q));
   }
-  if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
+  if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
   if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => { W.log.add(r.key); W.logAt[r.key] = Date.now(); }); return J(rows); }
   if (p === 'push_log' && m === 'DELETE') {
@@ -203,6 +203,14 @@ await step('round 9: friend request push — at most once per hour per sender an
   W.now = new RealDate('2026-11-04T10:10:00Z'); W.notes = [{ id: 15, user_id: 'f1', kind: 'request', chat_id: null }]; await social();
   assert.strictEqual(W.sent.length, 4, 'after an hour it may come again');
   W.notes = null; W.now = null;
+});
+await step('round 25: banned only in the database (profiles.banned) cannot save a device or call any action', async () => {
+  reset(); W.profiles.push({ id: 'u1', banned: true });
+  const call = async (body) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify(body) }))).status;
+  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: 'p', auth: 'a' } } }), 401);
+  assert.strictEqual(await call({ action: 'social' }), 401);
+  W.profiles = W.profiles.filter((x) => x.id !== 'u1');
+  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: 'p', auth: 'a' } } }), 200, 'not banned: saves');
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

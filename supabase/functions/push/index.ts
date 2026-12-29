@@ -85,7 +85,10 @@ async function currentUser(req: Request): Promise<string | null> {
   const u = await res.json();
   // забаненный: старый токен ещё живёт до часа — пуши и подписки ему уже не нужны (проверка 28.12, круг 2)
   if (u?.banned_until && Date.parse(u.banned_until) > Date.now()) return null;
-  return u && u.id ? u.id : null;
+  if (!u || !u.id) return null;
+  // бан и в самой базе (profiles.banned): иначе такой человек ещё сохранял подписки (круг 25, AY5)
+  if ((await db(`profiles?id=eq.${encodeURIComponent(u.id)}&select=banned`))[0]?.banned) return null;
+  return u.id;
 }
 
 type Msg = { title: string; body: string; url?: string; tag?: string };

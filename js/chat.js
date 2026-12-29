@@ -174,7 +174,13 @@
       }
       search.addEventListener('input', draw);
       if (titleInp) titleInp.addEventListener('input', upd);
-      ok.addEventListener('click', function () { m.close(); o.onDone(Object.keys(chosen), titleInp ? titleInp.value.trim() : null); });
+      ok.addEventListener('click', function () {
+        var r = o.onDone(Object.keys(chosen), titleInp ? titleInp.value.trim() : null);
+        if (!r || !r.then) { m.close(); return; }
+        // отказ — окно остаётся с названием и выбором (круг 25, AZ1)
+        ok.disabled = true;
+        r.then(function () { m.close(); }, function (e) { upd(); fail(e); });
+      });
       var m = App.modal({ title: o.title, content: el('div', { class: 'sc-pickbox' }, [
         titleInp ? el('label', { class: 'field' }, [el('span', { class: 'field__label' }, t('sc_group_name')), titleInp]) : null,
         el('div', { class: 'sc-search' }, [el('span', { class: 'sc-search__ic', html: ic('search') }), search]),
@@ -187,7 +193,11 @@
   }
   function newGroup() {
     pickFriends({ title: t('sc_new_group'), multi: true, withTitle: true, okLabel: t('sc_create'), onDone: function (ids, title) {
-      Social.createGroup(title, ids).then(function (cid) { App.go('/chat/' + cid); }, fail);
+      return Social.createGroup(title, ids).then(function (cid) {
+        // кого-то пропустили (блокировка) — без «почему» (круг 25)
+        Social.chat(cid).then(function (c) { if (c && c.members && c.members.length - 1 < ids.length) U.toast(t('sc_err_not_all_added')); }, function () {});
+        App.go('/chat/' + cid);
+      });
     } });
   }
   function newDirect() {
@@ -910,7 +920,9 @@
           var ex = {}; c.members.forEach(function (x) { ex[x.user_id] = 1; });
           pickFriends({ title: t('sc_add_members'), multi: true, exclude: ex, max: Social.MAX_GROUP - c.members.length + 1, okLabel: t('sc_add'), onDone: function (ids) {
             if (!ids.length) return;
-            Social.groupAdd(S.id, ids).then(function () { U.toast(t('saved')); reload('members'); poll(); }, fail);
+            return Social.groupAdd(S.id, ids).then(function (n) {
+              U.toast(typeof n === 'number' && n < ids.length ? t('sc_err_not_all_added') : t('saved')); reload('members'); poll();
+            });
           } });
         }, 'gi-add'));
         wrap.appendChild(el('div', { class: 'muted sc-gi__count' }, t('sc_members_of', { n: c.members.length, max: Social.MAX_GROUP })));

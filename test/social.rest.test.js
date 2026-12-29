@@ -267,7 +267,7 @@ async function step(name, fn) {
   });
 
   await step('group RPCs: perms -> p_* keys, member actions, pins, reactions', async () => {
-    await reset();
+    await reset([{ match: 'sc_create_group', value: 'g9' }]);
     await page.evaluate(() => Promise.all([
       Social.groupUpdate('g1', { title: 'T', perms: { links: false, photos: true }, slow_sec: 30, banned_words: ['bad'] }),
       Social.memberAction('g1', 'u2', 'restrict', '2026-12-01T00:00:00Z'),
@@ -286,6 +286,12 @@ async function step(name, fn) {
       'sc_create_group {"p_title":"Study","p_members":["u2","u3"]}', 'sc_open_direct {"p_other":"u2"}',
       'sc_leave {"p_chat":"g1"}', 'sc_group_delete {"p_chat":"g1"}'
     ]);
+  });
+
+  await step('createGroup: null from the server (nobody could be added) -> neutral sc_err_not_all_added; not-friend -> add text (round 25)', async () => {
+    await reset([{ match: 'sc_create_group', value: null }, { match: 'sc_group_add', error: { message: 'sc_err_not_friends' } }]);
+    const r = await page.evaluate(() => Promise.all([Social.createGroup('S', ['u2']).then(() => 'ok', e => e.code), Social.groupAdd('g1', ['u5']).then(() => 'ok', e => e.code)]));
+    assert.deepStrictEqual(r, ['sc_err_not_all_added', 'sc_err_add_friends']);
   });
 
   await step('chat(): reads chats/members/bans by id and maps p_*/r_* columns', async () => {
