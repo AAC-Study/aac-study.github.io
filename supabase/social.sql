@@ -685,7 +685,7 @@ begin
       new.media_path := null; new.file_name := null; new.file_size := null;
     end if;
     if new.kind = 'photo' then new.file_name := null; new.file_size := null; end if;
-    if public.has_bidi(new.file_name) then raise exception 'sc_err_generic'; end if;   -- круг 19, AM3
+    if public.has_bidi(new.file_name) then raise exception 'sc_err_bidi'; end if;   -- круг 19, AM3
     if new.reply_to is not null and not exists(select 1 from public.messages where id = new.reply_to and chat_id = new.chat_id) then
       new.reply_to := null;
     end if;
@@ -703,7 +703,7 @@ begin
         if new.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
         if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
         if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
-        if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or public.sc_has_link(new.file_name)) then raise exception 'sc_err_no_links'; end if;
+        if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or coalesce(new.file_name ~* '(https?://|www\.)\S', false)) then raise exception 'sc_err_no_links'; end if;   -- в имени файла «Урок 3.ru.pdf» — не ссылка (круг 20, AP3)
         if c.slow_sec > 0 and m.last_sent_at is not null and m.last_sent_at + make_interval(secs => c.slow_sec) > now() then
           wait := greatest(1, ceil(extract(epoch from (m.last_sent_at + make_interval(secs => c.slow_sec) - now())))::int);
           raise exception 'sc_err_slow' using hint = wait::text;
@@ -780,6 +780,22 @@ end $$;
 drop trigger if exists sc_messages_bu on public.messages;
 create trigger sc_messages_bu before update on public.messages
   for each row execute function public.sc_msg_before_update();
+-- символы направления текста, сохранённые до круга 19 (имя файла, название и описание группы), убираем (круг 20, AO7).
+-- Установка идёт без пользователя (is_service): триггеры правок их пропускают. Ошибка — не роняет установку.
+do $$
+declare n int;
+begin
+  begin
+    update public.messages set file_name = nullif(regexp_replace(file_name, '[\u202A-\u202E\u2066-\u2069]', '', 'g'), '')
+      where public.has_bidi(file_name);
+    get diagnostics n = row_count; if n > 0 then raise notice 'bidi: % file name(s) cleaned', n; end if;
+    update public.chats set title = coalesce(nullif(btrim(regexp_replace(title, '[\u202A-\u202E\u2066-\u2069]', '', 'g')), ''), 'Group'),
+                            about = nullif(btrim(regexp_replace(about, '[\u202A-\u202E\u2066-\u2069]', '', 'g')), '')
+      where public.has_bidi(title) or public.has_bidi(about);
+    get diagnostics n = row_count; if n > 0 then raise notice 'bidi: % group(s) cleaned', n; end if;
+  exception when others then raise notice 'bidi cleanup skipped: %', sqlerrm;
+  end;
+end $$;
 
 -- служебная строка в чат
 create or replace function public.sc_system(p_chat uuid, p_actor uuid, p_event text, p_target uuid) returns void
@@ -891,7 +907,8 @@ create or replace function public.sc_create_group(p_title text, p_members uuid[]
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; ttl text := btrim(coalesce(p_title, ''));
 begin
-  if ttl = '' or char_length(ttl) > 64 or public.has_bidi(ttl) then raise exception 'sc_err_title'; end if;
+  if ttl = '' or char_length(ttl) > 64 then raise exception 'sc_err_title'; end if;
+  if public.has_bidi(ttl) then raise exception 'sc_err_bidi'; end if;
   perform public.sc_rate_take('group', 3, 1200);   -- 3 группы подряд, дальше 1 в 20 мин
   select coalesce(array_agg(distinct u), '{}') into ids from unnest(coalesce(p_members, '{}')) u where u <> me;
   if cardinality(ids) + 1 > 50 then raise exception 'sc_err_group_full'; end if;
@@ -1082,11 +1099,15 @@ begin
       raise exception 'sc_err_generic';
     end if;
   end loop;
-  if p_patch ? 'title' and (btrim(coalesce(p_patch->>'title', '')) = '' or char_length(btrim(p_patch->>'title')) > 64
-                           or public.has_bidi(p_patch->>'title')) then
-    raise exception 'sc_err_title';
+  -- проверяем только то, что меняется: старое значение (до круга 19) не мешает сохранить остальное (круг 20, AP2)
+  if p_patch ? 'title' and btrim(coalesce(p_patch->>'title', '')) is distinct from (select title from public.chats where id = p_chat) then
+    if btrim(coalesce(p_patch->>'title', '')) = '' or char_length(btrim(p_patch->>'title')) > 64 then raise exception 'sc_err_title'; end if;
+    if public.has_bidi(p_patch->>'title') then raise exception 'sc_err_bidi'; end if;
   end if;
-  if public.has_bidi(p_patch->>'about') then raise exception 'sc_err_generic'; end if;
+  if p_patch ? 'about' and public.has_bidi(p_patch->>'about')
+     and nullif(left(btrim(coalesce(p_patch->>'about', '')), 300), '') is distinct from (select about from public.chats where id = p_chat) then
+    raise exception 'sc_err_bidi';
+  end if;
   if p_patch ? 'bg' and p_patch->>'bg' is not null
      and not exists(select 1 from public.sc_style_levels where kind = 'bg' and id = p_patch->>'bg') then
     raise exception 'sc_err_generic';

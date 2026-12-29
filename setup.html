@@ -35,7 +35,7 @@
 
   <div class="card">
     <h2><span class="n">1</span>Код приглашения</h2>
-    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. Минимум 6 символов. Запускаешь повторно — впиши текущий код (он есть на странице админа), иначе он заменится этим.</p>
+    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. От 6 до 64 символов. Запускаешь повторно — впиши текущий код (он есть на странице админа), иначе он заменится этим.</p>
     <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="например AAC-2026-...">
     <button id="copyDb" disabled>Скопировать код базы</button>
     <div class="err" id="err1"></div>
@@ -169,7 +169,8 @@
 
   dbBtn.addEventListener('click', function () {
     var code = codeEl.value.trim();
-    if (code.length < 6) { err1.textContent = 'Код слишком короткий (минимум 6 символов).'; codeEl.focus(); return; }
+    var len = Array.from(code).length;   // как char_length в admin_invite_set: 6–64, иначе админка код не пересохранит
+    if (len < 6 || len > 64) { err1.textContent = 'Код должен быть от 6 до 64 символов.'; codeEl.focus(); return; }
     err1.textContent = '';
     var sql = files.schema + '\n\n' + files.social + (files.keys || '') + (files.hw || '') +
       "\n\n-- код приглашения (кавычка в коде удваивается: любой код, что сохраняет админка, подходит и здесь)\nupdate public.app_secrets set value = '" + code.replace(/'/g, "''") + "' where key = 'invite_code';\n" +

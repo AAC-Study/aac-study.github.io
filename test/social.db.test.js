@@ -1348,14 +1348,27 @@ step('AM2 banned words seen "as it looks"; AM3 no bidi controls in file name, gr
     admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(path) + ", '{\"size\": 10, \"mimetype\": \"application/pdf\"}')");
     return as(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(path) + ", " + q(name) + ")");
   };
+  admin('delete from public.sc_rate');   // много отправок подряд — не про частотный лимит
   assert.ok(file('report.pdf').ok, 'plain file name');
-  assert.ok(/sc_err_no_links/.test(file('see evil.com').err || ''), 'link in file name');
+  for (const n of ['Урок 3.ru.pdf', 'ASP.NET заметки.txt', 'notes.me.txt', 'Задание (вариант 2).co.docx'])   // в имени файла — не ссылки (круг 20, AP3)
+    assert.ok(file(n).ok, 'file name is not a link: ' + n);
+  const jl = file('join https://x.com now.pdf'); assert.ok(/sc_err_no_links/.test(jl.err || ''), 'link in file name: ' + (jl.err || 'ok'));
+  assert.ok(/sc_err_no_links/.test(file('www.evil.ru.txt').err || ''), 'www link in file name');
   assert.ok(/sc_err_banned_word/.test(file('плохое.pdf').err || ''), 'banned word in file name');
-  assert.ok(/sc_err_generic/.test(file('report\u202Efdp.exe').err || ''), 'RLO in file name');
-  assert.ok(/sc_err_generic/.test(file('a\u2067b.pdf').err || ''), 'isolate in file name');
-  fails(o, "select public.sc_create_group(" + q('Gr\u202Eoup') + ", array[" + q(m) + "]::uuid[])", 'sc_err_title');
-  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'T\u202Dx' }))), 'sc_err_title');
-  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ about: 'about \u2066x' }))), 'sc_err_generic');
+  assert.ok(/sc_err_bidi/.test(file('report\u202Efdp.exe').err || ''), 'RLO in file name');
+  assert.ok(/sc_err_bidi/.test(file('a\u2067b.pdf').err || ''), 'isolate in file name');
+  fails(o, "select public.sc_create_group(" + q('Gr\u202Aoup') + ", array[" + q(m) + "]::uuid[])", 'sc_err_bidi');
+  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'T\u202Dx' }))), 'sc_err_bidi');
+  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ about: 'about \u2066x' }))), 'sc_err_bidi');
+  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: ' ' }))), 'sc_err_title');
+  // AO7/AP2: старое значение с такими символами (до круга 19) не мешает сохранить другое поле; установка их убирает
+  admin("update public.chats set about = " + q('old \u2068about\u2069') + " where id = " + q(g));
+  ok(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'AM renamed', about: 'old \u2068about\u2069' }))));
+  const fm = admin("insert into public.messages(chat_id, sender_id, body) values (" + q(g) + ", " + q(m) + ", 'x') returning id");
+  admin("update public.messages set file_name = " + q('a\u202Efdp.exe') + " where id = " + fm);
+  psql(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]);
+  assert.strictEqual(admin("select about || '|' || title from public.chats where id = " + q(g)), 'old about|AM renamed');
+  assert.strictEqual(admin("select file_name from public.messages where id = " + fm), 'afdp.exe');
   ok(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'קבוצה \u200F2', about: 'обычное описание' }))));
   const mid = ok(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'live') returning id");
   fails(x, "select public.sc_react(" + mid + ", '👍')", 'sc_err_not_member');
