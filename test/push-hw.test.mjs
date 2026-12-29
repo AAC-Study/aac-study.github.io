@@ -55,7 +55,7 @@ globalThis.fetch = async (url, init = {}) => {
   if (p === 'sc_notifications') return J(W.notes || []);
   if (p === 'rpc/push_take') return J(0);
   if (p === 'rpc/sc_expired_purge') { W.purged = (W.purged || 0) + 1; return J(2); }
-  if (p === 'issues' && W.issues) { const t = q.get('info->>type'); return J(W.issues.filter((i) => !t || 'eq.' + i.type === t)); }
+  if (p === 'issues' && W.issues) { const t = q.get('info->>type'); return J(W.issues.filter((i) => !t || 'eq.' + i.type === t || (t.startsWith('in.(') && t.slice(4, -1).split(',').includes(i.type)))); }
   if (p === 'messages' && W.msgs) return J(W.msgs);
   if (p === 'chats' && W.chats) return J(W.chats);
   if (p === 'chat_members' && W.members) return J(W.members);
@@ -302,6 +302,34 @@ await step('round 33: "issue" pushes admins only for a manual report; an automat
   W.issues = [{ type: 'user', info: { type: 'user', text: 'help' } }];
   assert.deepStrictEqual(await call(82), [200, { ok: true }]); assert.strictEqual(W.sent.length, 1, 'manual: admins get it');
   W.issues = null;
+});
+await step('round 35: the push function\'s manual report types are the same list as public.issue_manual()', async () => {
+  const sqlList = fs.readFileSync(path.join(ROOT, 'supabase/schema.sql'), 'utf8').match(/function public\.issue_manual[\s\S]*?any\(array\[([^\]]*)\]/)[1].split(',').map((x) => x.trim().replace(/^'|'$/g, ''));
+  const tsList = JSON.parse(src.match(/const MANUAL_TYPES = (\[[^\]]*\])/)[1]);
+  assert.deepStrictEqual(tsList, sqlList);
+});
+await step('round 35: hourly sweep deletes in small parts, splits a refused part, marks a name that still fails (BT1)', async () => {
+  const realFetch = globalThis.fetch, dels = [], skips = [];
+  const names = Array.from({ length: 300 }, (_, i) => 'c/u/' + 'n'.repeat(1000) + i);
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === '/rest/v1/rpc/sc_orphan_files') return J(names);
+    if (u.pathname === '/rest/v1/rpc/sc_orphan_avatars') return J([]);
+    if (u.pathname === '/rest/v1/rpc/sc_sweep_skip') { skips.push(JSON.parse(init.body).p_name); return J(null); }
+    if (u.pathname.startsWith('/storage/v1/object/')) {
+      const b = init.body; dels.push(b.length);
+      if (b.length > 1048576) return J({ error: 'Payload too large' }, 413);
+      if (JSON.parse(b).prefixes.includes(names[7])) return J({ error: 'stuck' }, 500);
+      return J([]);
+    }
+    return realFetch(url, init);
+  };
+  try {
+    reset(); W.items = [];
+    assert.strictEqual((await tick()).status, 200);
+  } finally { globalThis.fetch = realFetch; }
+  assert.ok(dels.every((n) => n <= 70000), 'each request small: ' + Math.max(...dels));
+  assert.deepStrictEqual(skips, [names[7]], 'only the stuck name is marked');
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

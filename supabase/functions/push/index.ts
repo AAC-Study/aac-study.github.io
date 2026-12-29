@@ -259,6 +259,8 @@ async function claim(keys: string[]): Promise<Set<string>> {
 }
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 // ---------- напоминания о домашке (зовёт расписание pg_cron раз в 10 минут) ----------
+// ручные виды заявок — копия public.issue_manual() из schema.sql (тест push-hw сверяет списки)
+const MANUAL_TYPES = ["user", "guest"];
 const HW_TZ = "Asia/Jerusalem", HW_TIME = "11:00", HW_WINDOW = 120;   // по умолчанию Израиль, 11:00; окно — 2 часа
 function localNow(tz: string): { day: string; min: number } | null {
   try {
@@ -299,16 +301,35 @@ async function hwTick() {
 
 // Файлы чата без живого сообщения (удалены, истекли, группа удалена) и аватарки, которых нет ни в одном профиле
 // (сменили, убрали, аккаунт удалён) — убираем через Storage API (проверка 28.12)
-async function sweep(bucket: string, fn: string) {
-  const names: string[] = await db(`rpc/${fn}`, { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
-  if (!names?.length) return 0;
+// Кусками (≤100 имён и ≤64 КБ): одним запросом на 500 длинных имён Storage отвечал 413, и уборка вставала навсегда (BT1).
+// Не вышло — делим пополам до одного имени; имя, которое всё равно не удаляется, отмечаем (sc_orphan_files неделю его не даёт)
+async function storageDelete(bucket: string, names: string[]): Promise<number> {
   const res = await fetch(`${URL}/storage/v1/object/${bucket}`, {
     method: "DELETE",
     headers: { apikey: SECRET, ...(SECRET.startsWith("eyJ") ? { Authorization: `Bearer ${SECRET}` } : {}), "Content-Type": "application/json" },
     body: JSON.stringify({ prefixes: names }),
-  });
-  if (!res.ok) throw new Error(`storage ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  return names.length;
+  }).catch(() => null);
+  if (res && res.ok) { await res.body?.cancel(); return names.length; }
+  const why = res ? `${res.status} ${(await res.text()).slice(0, 200)}` : "network";
+  if (names.length > 1) {
+    const half = Math.ceil(names.length / 2);
+    return (await storageDelete(bucket, names.slice(0, half))) + (await storageDelete(bucket, names.slice(half)));
+  }
+  console.error("sweep skip", bucket, names[0].slice(0, 120), why);
+  await db("rpc/sc_sweep_skip", { method: "POST", body: JSON.stringify({ p_name: names[0] }) }).catch(() => {});   // старой базе без неё — не мешаем
+  return 0;
+}
+async function sweep(bucket: string, fn: string) {
+  const names: string[] = await db(`rpc/${fn}`, { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
+  if (!names?.length) return 0;
+  let n = 0, part: string[] = [], size = 0;
+  for (const x of names) {
+    const len = new TextEncoder().encode(x).length + 4;
+    if (part.length && (part.length >= 100 || size + len > 65536)) { n += await storageDelete(bucket, part); part = []; size = 0; }
+    part.push(x); size += len;
+  }
+  if (part.length) n += await storageDelete(bucket, part);
+  return n;
 }
 const sweepFiles = (bucket: string, fn: string) => sweep(bucket, fn).catch((e) => { console.error("sweep", bucket, String(e)); return 0; });
 
@@ -435,7 +456,7 @@ Deno.serve(async (req) => {
       if (!rows.length) return json({ error: "not found" }, 404);
       return quiet(async () => {
         const info = rows[0].info || {};
-        if (info.type !== "user") return;   // автоматические ошибки админам не шлём (ответ тот же, BP3)
+        if (!MANUAL_TYPES.includes(info.type)) return;   // автоматические ошибки админам не шлём (ответ тот же, BP3)
         if (!(await claim([`i:${id}`])).size) return;
         const who = rows[0].profiles?.name ? rows[0].profiles.name + ": " : "";
         const admins = (await db("profiles?role=eq.admin&banned=is.false&select=id")).map((x: { id: string }) => x.id);
@@ -481,7 +502,7 @@ Deno.serve(async (req) => {
           db(`chat_members?chat_id=eq.${m.chat_id}&user_id=neq.${uid}&muted=is.false&or=(here_at.is.null,here_at.lt.%22${ago(25e3)}%22)&select=user_id`),
           nameOf(uid),
           // только ручная заявка (авто-ошибки проверки — тоже issues, но своего пуша не шлют, BM2)
-          db(`issues?user_id=eq.${uid}&info->>type=eq.user&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
+          db(`issues?user_id=eq.${uid}&info->>type=in.(${MANUAL_TYPES.join(",")})&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
           // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
           db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
           // «без звука» теперь тоже там (в строке участника его видели все, круг 30, BH1)

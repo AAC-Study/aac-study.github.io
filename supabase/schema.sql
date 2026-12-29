@@ -381,6 +381,7 @@ drop policy if exists "issues: admin reads" on public.issues;
 create policy "issues: admin reads" on public.issues for select to authenticated
   using (exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
 -- ручная заявка — та, что человек написал сам (форма «Сообщить о проблеме» на сайте и на экране входа). Новый ручной вид — добавить сюда
+-- и в MANUAL_TYPES функции push (тест push-hw сверяет списки)
 create or replace function public.issue_manual(p jsonb) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
   select coalesce(jsonb_typeof(p) = 'object' and p->>'type' = any(array['user', 'guest']), false);
@@ -792,7 +793,7 @@ update public.issues set info = jsonb_strip_nulls(jsonb_build_object('trimmed', 
   where octet_length(info::text) > 4500000;
 create or replace function public.issues_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare manual boolean := coalesce(new.info->>'type', '') = 'user';
+declare manual boolean := public.issue_manual(new.info);   -- один список ручных видов (issue_manual)
 begin
   -- время, «решено» и src ставит база, не браузер; «гость» — только через report_issue_guest (проверка 28.12)
   new.created_at := now();
@@ -807,8 +808,8 @@ begin
   if new.user_id is not null then perform public.quota_lock(new.user_id, 'issues'); end if;
   -- ручные сообщения и автоматические (ошибки, непонятый ответ) считаем отдельно, чтобы авто не съели лимит человека (10.12)
   if (select count(*) from public.issues where user_id = new.user_id and created_at > now() - interval '1 hour'
-        and (coalesce(info->>'type', '') = 'user') = manual) >= 10 then raise exception 'too_many_reports'; end if;
-  if (select count(*) from public.issues where user_id = new.user_id and (coalesce(info->>'type', '') = 'user') = manual) >= 300 then raise exception 'too_many_reports'; end if;
+        and public.issue_manual(info) = manual) >= 10 then raise exception 'too_many_reports'; end if;
+  if (select count(*) from public.issues where user_id = new.user_id and public.issue_manual(info) = manual) >= 300 then raise exception 'too_many_reports'; end if;
   -- всего от одного человека не больше ~30 МБ (03.11)
   if new.user_id is not null and (select coalesce(sum(octet_length(i.info::text)), 0) from public.issues i where i.user_id = new.user_id)
      + octet_length(new.info::text) > 30000000 then raise exception 'too_many_reports'; end if;

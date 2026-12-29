@@ -504,6 +504,16 @@ do $i$ begin
 end $i$;
 create index if not exists messages_media on public.messages using hash (media_path) where media_path is not null;
 create unique index if not exists messages_client_id on public.messages(sender_id, client_id) where client_id is not null;
+-- путь файла чата одноразовый навсегда (BS1): занятые пути — в закрытой таблице, строки не удаляются (их мало).
+-- После удаления сообщения (media_path = null) тот же путь не загрузить и не отправить снова, двух сообщений с одним путём нет.
+-- Ключ — md5 пути: старые пути бывали длиннее 2,7 КБ (btree на таком падал, круг 5)
+create table if not exists public.chat_paths (h uuid primary key, path text not null, chat_id uuid, user_id uuid, at timestamptz not null default now());
+alter table public.chat_paths enable row level security;   -- без политик: снаружи не видно
+revoke all on public.chat_paths from anon, authenticated;
+insert into public.chat_paths(h, path, chat_id, user_id, at)
+  select distinct on (md5(m.media_path)) md5(m.media_path)::uuid, m.media_path, m.chat_id, m.sender_id, m.created_at
+  from public.messages m where m.media_path is not null order by md5(m.media_path), m.id
+  on conflict (h) do nothing;
 
 create table if not exists public.reactions (
   message_id bigint not null references public.messages(id) on delete cascade,
@@ -584,6 +594,11 @@ begin
   end if;
 end $$;
 revoke execute on function public.sc_upload_rights(uuid, uuid) from public, anon, authenticated;
+-- в 300 МБ считаются только файлы чатов, где человек ещё участник: из остальных их не удалить (BR2), они лежат как улика (BS2)
+create or replace function public.sc_file_counts(p_name text, p_user uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists(select 1 from public.chat_members k where k.chat_id = public.sc_try_uuid((storage.foldername(p_name))[1]) and k.user_id = p_user);
+$$;
 create or replace function public.sc_can_upload(p_chat uuid) returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare me uuid := auth.uid();
@@ -598,7 +613,8 @@ begin
     raise exception 'sc_err_upload_rate' using errcode = '42501';
   end if;
   if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]{1,15}$' then (o.metadata->>'size')::bigint else 0 end), 0)
-        from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = me::text) >= 300000000 then
+        from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = me::text
+          and public.sc_file_counts(o.name, me)) >= 300000000 then
     raise exception 'sc_err_upload_full' using errcode = '42501';
   end if;
   return true;
@@ -798,6 +814,11 @@ begin
       select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
       if not found then raise exception 'sc_err_generic'; end if;
       if md->>'size' ~ '^[0-9]{1,15}$' then new.file_size := least((md->>'size')::bigint, 2147483647)::int; end if;
+      -- путь занят другим сообщением (или был занят) — нельзя; повтор того же сообщения (тот же client_id) дойдёт до 23505 (AV1)
+      insert into public.chat_paths(h, path, chat_id, user_id) values (md5(new.media_path)::uuid, new.media_path, new.chat_id, me) on conflict (h) do nothing;
+      if not found and not exists(select 1 from public.messages x where x.media_path = new.media_path and x.sender_id = me and x.client_id = new.client_id) then
+        raise exception 'sc_err_generic';
+      end if;
       if new.file_size is not null and (new.file_size < 0 or new.file_size > 10485760) then raise exception 'sc_err_generic'; end if;
       if new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
     else
@@ -1494,8 +1515,9 @@ drop policy if exists "chat files: upload own" on storage.objects;
 -- иначе «удалить объект и загрузить снова» подменяло файл у всех без пометки (круг 21, AQ1). Сайт каждый раз берёт новый путь.
 create or replace function public.sc_chat_path_free(p_name text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select (storage.foldername(p_name))[2] = auth.uid()::text
-     and not exists(select 1 from public.messages m where m.media_path = p_name);
+  select (storage.foldername(p_name))[2] = auth.uid()::text and octet_length(p_name) <= 1024   -- длинные имена ломали уборку (BT1)
+     and not exists(select 1 from public.messages m where m.media_path = p_name)
+     and not exists(select 1 from public.chat_paths p where p.h = md5(p_name)::uuid);   -- и после удаления сообщения (BS1)
 $$;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text
@@ -1524,6 +1546,16 @@ create policy "chat files: members read" on storage.objects for select to authen
 drop policy if exists "chat files: delete own" on storage.objects;
 create policy "chat files: delete own" on storage.objects for delete to authenticated
   using (bucket_id = 'chat' and public.sc_file_del_ok(name));
+-- отметки «уже отправлено» пушей; здесь же — имена, которые уборка не смогла удалить (BT1)
+create table if not exists public.push_log (key text primary key, at timestamptz not null default now());
+alter table public.push_log enable row level security;
+revoke all on public.push_log from anon, authenticated;
+create or replace function public.sc_sweep_skip(p_name text) returns void
+language sql security definer set search_path = public, pg_temp as $$
+  insert into public.push_log(key, at) values ('sweepfail:' || md5(p_name), now()) on conflict (key) do update set at = now();
+$$;
+revoke execute on function public.sc_sweep_skip(text) from public, anon, authenticated;
+grant execute on function public.sc_sweep_skip(text) to service_role;
 -- файлы без живого сообщения (удалено, истекло, группа удалена, или сообщения не было) старше часа.
 -- Удаляет их функция push (hw_tick) через Storage API: прямой DELETE из storage.objects Supabase запрещает.
 create or replace function public.sc_orphan_files(p_limit int default 500) returns setof text
@@ -1532,6 +1564,8 @@ language sql stable security definer set search_path = public, pg_temp as $$
   where o.bucket_id = 'chat' and o.created_at < now() - interval '1 hour'
     and not exists(select 1 from public.messages m where m.media_path = o.name and not m.deleted
                    and (m.expires_at is null or m.expires_at > now()))
+    -- имя, которое Storage не дал удалить, неделю не предлагаем: иначе те же 500 первых застревали навсегда (BT1)
+    and not exists(select 1 from public.push_log l where l.key = 'sweepfail:' || md5(o.name) and l.at > now() - interval '7 days')
   order by o.created_at limit least(greatest(coalesce(p_limit, 500), 1), 1000);
 $$;
 revoke execute on function public.sc_orphan_files(int) from public, anon, authenticated;
@@ -1569,6 +1603,8 @@ begin
   if new.bucket_id in ('avatars', 'chat') and coalesce(current_setting('storage.operation', true), '') in ('storage.object.sign_upload_url', 'storage.object.upload_signed') then
     raise exception 'sc_err_generic' using errcode = '42501';
   end if;
+  -- имя не длиннее 1024 байт, как media_path: 4-КБ имена раздували запрос уборки до 413, и она вставала навсегда (BT1)
+  if new.bucket_id in ('avatars', 'chat') and octet_length(new.name) > 1024 then raise exception 'sc_err_generic' using errcode = '22P02'; end if;
   -- чужая папка (или без входа): молча дальше, откажет политика — до проверки «путь занят», иначе по ответу узнавали,
   -- есть ли сообщение с этим путём в чужом чате (BN2). Сам Storage (is_service) проверяем дальше, как раньше
   if new.bucket_id in ('avatars', 'chat') and not public.is_service()
@@ -1577,7 +1613,9 @@ begin
   end if;
   -- на файл уже есть сообщение: не заменять и не переносить никому, и Storage тоже (иначе отправленное фото подменяли, BG1)
   if exists(select 1 from public.messages m where m.media_path = any(array[case when new.bucket_id = 'chat' then new.name end,
-              case when tg_op = 'UPDATE' and old.bucket_id = 'chat' then old.name end])) then
+              case when tg_op = 'UPDATE' and old.bucket_id = 'chat' then old.name end]))
+     or exists(select 1 from public.chat_paths p where p.h = any(array[case when new.bucket_id = 'chat' then md5(new.name)::uuid end,
+              case when tg_op = 'UPDATE' and old.bucket_id = 'chat' then md5(old.name)::uuid end])) then   -- путь уже был у сообщения (BS1)
     raise exception 'sc_err_generic' using errcode = '42501';
   end if;
   -- Пустые metadata — это проверка прав до загрузки; у настоящей записи они есть.
@@ -1611,7 +1649,7 @@ begin
     perform public.sc_upload_rights(public.sc_try_uuid((storage.foldername(new.name))[1]), u);
     if not public.quota_take(u, 'chat_up', 1, 60, interval '1 hour') then raise exception 'sc_err_upload_rate' using errcode = '42501'; end if;
     if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]{1,15}$' then (o.metadata->>'size')::bigint else 0 end), 0)
-          from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = u::text) + sz > 300000000 then
+          from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = u::text and public.sc_file_counts(o.name, u)) + sz > 300000000 then
       raise exception 'sc_err_upload_full' using errcode = '42501';
     end if;
   end if;
@@ -1631,6 +1669,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select o.name from storage.objects o
   where o.bucket_id = 'avatars' and o.created_at < now() - interval '1 hour'
     and not exists(select 1 from public.profiles p where strpos(p.avatar_url, '/avatars/' || o.name) > 0)
+    and not exists(select 1 from public.push_log l where l.key = 'sweepfail:' || md5(o.name) and l.at > now() - interval '7 days')   -- BT1
   order by o.created_at limit least(greatest(coalesce(p_limit, 500), 1), 1000);
 $$;
 revoke execute on function public.sc_orphan_avatars(int) from public, anon, authenticated;
@@ -1652,9 +1691,6 @@ grant execute on function public.sc_orphan_avatars(int) to service_role;
 
 -- ---------- пуш-уведомления: отметки «уже отправлено» ----------
 -- Пишет только функция push (секретным ключом): каждое событие пушится один раз.
-create table if not exists public.push_log (key text primary key, at timestamptz not null default now());
-alter table public.push_log enable row level security;
-revoke all on public.push_log from anon, authenticated;
 
 -- ---------- пуш-уведомления: защита от спама ----------
 -- Каждому человеку: первые 3 пуша приходят сразу, дальше не чаще одного раза в 5 секунд.

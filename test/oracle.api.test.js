@@ -161,6 +161,51 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
       assert.deepStrictEqual((Array.isArray(d.j) ? d.j : []).map((x) => x.name), [lone], 'only the file with no message: ' + JSON.stringify(d.j));
       assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(live)), '1', 'evidence stays');
     });
+    // BS1: путь файла одноразовый навсегда; честная отправка и повтор с тем же client_id — как раньше (AV1)
+    await step('a chat file path is single-use forever; the same message retried still works (BS1)', async () => {
+      sql("delete from public.sc_rate"); sql("delete from public.sc_quota where user_id = " + q(E.id));
+      const pth = grp + '/' + E.id + '/bs1-' + N + '.jpg', up = () => call('POST', '/storage/v1/object/chat/' + pth, JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      assert.strictEqual((await up()).s, 200);
+      const cid = '11111111-2222-4333-8444-' + String(N).padStart(12, '0');
+      const send = (c) => call('POST', '/rest/v1/messages?select=id', Object.assign({ chat_id: grp, kind: 'photo', media_path: pth }, c ? { client_id: c } : {}), E.tok, { Prefer: 'return=representation' });
+      const m = await send(cid); assert.ok(m.s === 201 && m.j[0], JSON.stringify(m.j));
+      const again = await send(cid);
+      assert.strictEqual(again.j && again.j.code, '23505', 'retry of the same message: «already saved» as before: ' + JSON.stringify(again.j));
+      const other = await send('11111111-2222-4333-8444-' + String(N + 1).padStart(12, '0'));
+      assert.ok(other.s >= 400 && /sc_err_generic/.test(JSON.stringify(other.j)), 'a second message with the same path is refused: ' + JSON.stringify(other.j));
+      assert.strictEqual((await call('POST', '/rest/v1/rpc/sc_delete_message', { p_msg: m.j[0].id }, E.tok)).s, 204);
+      const d = await call('DELETE', '/storage/v1/object/chat', { prefixes: [pth] }, E.tok);
+      assert.strictEqual(Array.isArray(d.j) && d.j.length, 1, 'file removed after the message');
+      const re = await up();
+      assert.ok(re.s >= 400, 'the same path cannot be uploaded again: ' + JSON.stringify(re.j));
+      assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(pth)), '0');
+    });
+    // BT1: имя файла длиннее 1024 байт не принимается (иначе уборка вставала на 413)
+    await step('chat and avatar names over 1024 bytes are refused (BT1)', async () => {
+      sql("delete from public.sc_quota where user_id = " + q(E.id));
+      const seg = (n) => ('n'.repeat(200) + '/').repeat(n) + 'x.jpg', long = seg(5);   // с папками: > 1024 байт (часть пути — до 255, как у диска)
+      const a = await call('POST', '/storage/v1/object/chat/' + grp + '/' + E.id + '/' + long, JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      const b = await call('POST', '/storage/v1/object/avatars/' + E.id + '/' + long, JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      assert.ok(a.s >= 400 && b.s >= 400 && /sc_err_generic/.test(JSON.stringify([a.j, b.j])), 'refused by our check: ' + JSON.stringify([a.s, a.j, b.s, b.j]));
+      const ok = await call('POST', '/storage/v1/object/chat/' + grp + '/' + E.id + '/' + seg(4), JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      assert.strictEqual(ok.s, 200, 'under the limit still fine: ' + JSON.stringify(ok.j));
+    });
+    // BS2: файлы чатов, где человек больше не участник, в его 300 МБ не считаются
+    await step('files in chats he left do not count in his 300 MB (BS2)', async () => {
+      const X = await mk('bs2');
+      sql("insert into public.friendships(user_a, user_b) values (least(" + q(E.id) + "::uuid, " + q(X.id) + "::uuid), greatest(" + q(E.id) + "::uuid, " + q(X.id) + "::uuid)) on conflict do nothing");
+      sql("delete from public.sc_rate");
+      const g1 = (await call('POST', '/rest/v1/rpc/sc_create_group', { p_title: 'Bs2a ' + N, p_members: [E.id] }, X.tok)).j;
+      const g2 = (await call('POST', '/rest/v1/rpc/sc_create_group', { p_title: 'Bs2b ' + N, p_members: [E.id] }, X.tok)).j;
+      sql("set session_replication_role = replica; insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(g1 + '/' + X.id + '/big') + ", '{\"size\": 300000000}')");
+      const try2 = () => call('POST', '/storage/v1/object/chat/' + g2 + '/' + X.id + '/s-' + Date.now() + '.jpg', JPG, X.tok, { 'Content-Type': 'image/jpeg' });
+      const full = await try2();
+      assert.ok(/sc_err_upload_full/.test(JSON.stringify(full.j)), 'member of g1: full: ' + JSON.stringify(full.j));
+      sql("delete from public.chat_members where chat_id = " + q(g1) + " and user_id = " + q(X.id));
+      const after = await try2();
+      assert.strictEqual(after.s, 200, 'left g1: its file no longer counts: ' + JSON.stringify(after.j));
+      assert.strictEqual(sql("select count(*) from storage.objects where name = " + q(g1 + '/' + X.id + '/big')), '1', 'kept as evidence');
+    });
     await step('own upload through Storage is still counted (Storage writes the file without the user: BE2 skip must not hit it)', async () => {
       const r = await call('POST', '/storage/v1/object/avatars/' + E.id + '/own.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
       assert.strictEqual(r.s, 200, JSON.stringify(r.j));

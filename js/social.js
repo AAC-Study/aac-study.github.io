@@ -995,8 +995,9 @@
       var path = m && m.media;
       if (!path) return Promise.resolve(null);
       if (/^(data:|blob:|https?:)/.test(path)) return Promise.resolve(path);
-      if (mediaCache[path]) return mediaCache[path];
-      mediaCache[path] = sb().token().then(function (tok) {
+      var ck = (m.id || '') + '|' + path;   // по сообщению и пути: один путь у двух сообщений не покажет чужой файл (BS1)
+      if (mediaCache[ck]) return mediaCache[ck];
+      mediaCache[ck] = sb().token().then(function (tok) {
         return fetch(sb().url + '/storage/v1/object/authenticated/chat/' + path, { headers: { apikey: sb().key, Authorization: 'Bearer ' + tok } });
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -1004,8 +1005,8 @@
       }).then(function (b) {
         // тип задаём сами: присланный .html с типом text/html не должен открыться на нашем сайте как страница
         return URL.createObjectURL(new Blob([b], { type: m.kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' }));
-      }, function (e) { delete mediaCache[path]; throw e; });
-      return mediaCache[path];
+      }, function (e) { delete mediaCache[ck]; throw e; });
+      return mediaCache[ck];
     }
   };
 
