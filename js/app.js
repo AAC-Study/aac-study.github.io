@@ -460,7 +460,7 @@
     if (window.innerWidth > 860) email.focus();
   }
   /* форма нового пароля: после ссылки из письма (страница) и в настройках (окно) */
-  function newPassForm(onDone) {
+  function newPassForm(onDone, extra) {
     var errBox = el('div', { class: 'form-error', role: 'alert', style: 'display:none' });
     var a = el('input', { class: 'input', id: 'f-np1', type: 'password', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', autocomplete: 'new-password', dir: 'ltr', minlength: '6' });
     var b = el('input', { class: 'input', id: 'f-np2', type: 'password', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', autocomplete: 'new-password', dir: 'ltr', minlength: '6' });
@@ -470,7 +470,7 @@
     var form = el('form', { novalidate: true, class: 'pw-form' }, [errBox, note,
       el('label', { class: 'field', for: 'f-np1' }, [el('span', { class: 'field__label' }, t('pw_new')), a]),
       el('label', { class: 'field', for: 'f-np2' }, [el('span', { class: 'field__label' }, t('pw_new2')), b]),
-      btn]);
+      extra || null, btn].filter(Boolean));
     Store.auth.passChangedAt().then(function (d) {
       if (!d || Store.pendingReset) return;   // по ссылке из письма база 24 часа не ждёт (круг 3)
       var left = d.getTime() + 24 * 3600 * 1000 - Date.now();
@@ -487,6 +487,8 @@
       if (a.value !== b.value) { showErr(t('pw_mismatch')); return; }
       btn.disabled = true;
       Store.auth.setPassword(a.value).then(function () {
+        var rm = extra && extra.querySelector('input');
+        if (rm) Store.policy.start(rm.checked);   // первый пароль после подтверждения: как «Запомнить меня» при входе (круг 12)
         U.toast(t('pw_done'));
         onDone();
       }, function (er) { btn.disabled = false; showErr(t(er.code || 'err_pass_save')); });
@@ -503,21 +505,25 @@
       var no = el('button', { type: 'button', class: 'btn btn--block' }, t('pw_link_no'));
       yes.addEventListener('click', function () { yes.disabled = no.disabled = true; Store.linkAccept().then(function () { render(); }, function () { render(); }); });
       no.addEventListener('click', function () { yes.disabled = no.disabled = true; Store.linkReject().then(function () { App.go('/'); render(); }); });
+      var su = Store.linkKind === 'signup';   // ссылка «подтверди почту» — свои слова (круг 12)
       authShell(app, [
-        el('h1', { style: 'font-size:24px' }, t('pw_link_h')),
-        el('p', null, t('pw_link_1')),
+        el('h1', { style: 'font-size:24px' }, t(su ? 'pw_link_hs' : 'pw_link_h')),
+        el('p', null, t(su ? 'pw_link_1s' : 'pw_link_1')),
         el('p', { class: 'auth-link-email', dir: 'ltr' }, [el('strong', null, Store.pendingLink.user.email || '')]),
-        el('p', { class: 'muted' }, t(Store.linkKind === 'signup' ? 'pw_link_2s' : 'pw_link_2')),   // ссылка «подтверди почту» (круг 11)
+        el('p', { class: 'muted' }, t(su ? 'pw_link_2s' : 'pw_link_2')),
         el('div', { class: 'auth-link-btns' }, [yes, no])
       ]);
       return;
     }
-    // после подтверждения почты пароля ещё нет (база стёрла введённый до подтверждения): «Позже» не даём (круг 11)
-    var must = Store.linkKind === 'signup';
+    // пароля ещё нет (база стёрла введённый до подтверждения, метка aac_set_pass): «Позже» не даём (круги 11–12),
+    // зато даём ту же галочку «Запомнить меня», что и при входе
+    var must = !!Store.mustPass;
+    var remember = must ? el('label', { class: 'remember' }, [el('input', { type: 'checkbox', id: 'f-remember' }),
+      el('span', null, [el('b', null, t('remember_me')), el('small', null, t('remember_hint'))])]) : null;
     authShell(app, [
       el('h1', { style: 'font-size:24px' }, t('pw_new_title')),
       must ? el('p', { class: 'muted' }, t('pw_need')) : null,
-      newPassForm(function () { Store.pendingReset = false; App.go('/'); render(); }),
+      newPassForm(function () { Store.pendingReset = false; Store.mustPass = false; App.go('/'); render(); }, remember),
       must ? null : el('div', { class: 'auth__switch' }, [el('button', { type: 'button', onclick: function () { Store.pendingReset = false; App.go('/'); render(); } }, t('pw_later'))])
     ].filter(Boolean));
   }

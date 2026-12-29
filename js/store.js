@@ -66,7 +66,7 @@
       current: function () { return pub(users[sessionEmail]); },
       signUp: function (p) {
         var email = String(p.email || '').trim().toLowerCase();
-        if (!email || !p.password || !p.name || !p.invite) return err('err_fields');
+        if (!email || !p.password || !String(p.name || '').trim() || !p.invite) return err('err_fields');
         if (String(p.password).length < 6) return err('err_short_pass');
         var inv = String(U.storage.get('mock_invite', cfg.MOCK_INVITE_CODE) || '');
         if (String(p.invite).trim().toUpperCase() !== inv.toUpperCase()) return err('err_invite');
@@ -242,7 +242,7 @@
       var m = (String((e && e.message) || '') + ' ' + String((e && e.data && e.data.error_code) || '')).toLowerCase().replace(/_/g, ' ');
       var code = 'err_login';
       if (m.indexOf('bad email domain') >= 0) code = 'err_email_domain';   // m уже без «_» (круг 7)
-      else if (m.indexOf('bad name') >= 0) code = 'sc_err_bad_name';   // имя при регистрации — по правилам профиля (круг 11)
+      else if (m.indexOf('bad name') >= 0) code = 'err_name_bad';   // имя при регистрации — по правилам профиля (круги 11–12)
       else if (m.indexOf('database error') >= 0 || m.indexOf('invalid invite') >= 0) code = 'err_invite';
       else if (m.indexOf('banned') >= 0) code = 'err_banned';
       else if (m.indexOf('not confirmed') >= 0) code = 'err_not_confirmed';
@@ -292,6 +292,7 @@
           var linkSess = { access_token: q.access_token, refresh_token: q.refresh_token,
             expires_at: Number(q.expires_at) || Math.floor(Date.now() / 1000) + (Number(q.expires_in) || 3600), user: { id: u.id, email: u.email } };
           Store.linkNote = null; Store.linkKind = setPass ? 'signup' : 'recovery';
+          Store.mustPass = !!(u.app_metadata && u.app_metadata.aac_set_pass);   // и для «Забыл пароль?» до подтверждения (круг 12)
           if (!mine) { Store.pendingLink = linkSess; Store.pendingReset = true; return; }
           if (setPass && asked.su && asked.name) Store.signupName = asked.name;   // имя, введённое здесь при регистрации (W4)
           U.storage.set('rec_req', null);
@@ -317,7 +318,7 @@
       if (!sess || Store.pendingReset || !jwtSetPass()) return x;
       // токен мог остаться старым после смены пароля: спрашиваем сервер; нет сети — не мешаем
       return fresh().then(function () { return http('GET', '/auth/v1/user'); }).then(function (u) {
-        if (u && u.app_metadata && u.app_metadata.aac_set_pass) { Store.pendingReset = true; Store.linkKind = 'signup'; }
+        if (u && u.app_metadata && u.app_metadata.aac_set_pass) { Store.pendingReset = true; Store.mustPass = true; }
         return x;
       }, function () { return x; });
     }
@@ -354,7 +355,8 @@
       current: function () { return toPub(me); },
       signUp: function (p) {
         var email = String(p.email || '').trim().toLowerCase();
-        if (!email || !p.password || !p.name || !p.invite) return err('err_fields');
+        if (!email || !p.password || !String(p.name || '').trim() || !p.invite) return err('err_fields');   // имя из одних пробелов — тоже пусто (круг 12)
+        if (String(p.name).trim().length > 64) return err('err_name_bad');
         if (String(p.password).length < 6) return err('err_short_pass');
         if (!Store.emailDomainOk(email)) return err('err_email_domain');
         var body = { email: email, password: p.password, data: { name: String(p.name).trim(), invite: String(p.invite).trim() } };
