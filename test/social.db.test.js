@@ -1333,6 +1333,35 @@ step('AL3 setup result row: each outcome ✓/✗, any ✗ → «напиши Cla
   assert.ok(/Оформление: ✗ — есть ✗: напиши Claude$/.test(sk), sk);
   assert.ok(!as(newUser('AL r'), "select public.setup_report()").ok, 'users cannot call it');
 });
+step('AM2 banned words seen "as it looks"; AM3 no bidi controls in file name, group title, about; AM4 no link in file name; AM5 sc_react: missing = not yours', function () {
+  const o = newUser('AM own'), m = newUser('AM mem'), x = newUser('AM out');
+  befriend(o, m);
+  const g = ok(o, "select public.sc_create_group('AM group', array[" + q(m) + "]::uuid[])");
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"banned_words\": [\"плохое\", \"bad\"], \"p_links\": false}'"));
+  const send = function (body) { return as(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", " + q(body) + ")"); };
+  for (const t of ['п\u0336л\u0336о\u0336х\u0336о\u0336е\u0336', 'это пло·хое', 'плoхoe', 'ｂａｄ idea', 'b\u0301ad', 'п\u0301лохое', 'ПЛО-ХОЕ', 'B.A.D'])
+    assert.ok(!send(t).ok && /sc_err_banned_word/.test(send(t).err), 'banned: ' + t);
+  for (const t of ['хорошее слово', 'пло хое дело', 'Привет, как дела?', 'שלום לכולם', 'b a d'])
+    assert.ok(send(t).ok, 'allowed: ' + t);
+  const file = function (name) {
+    const path = g + '/' + m + '/am' + (++nU) + '.pdf';
+    admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(path) + ", '{\"size\": 10, \"mimetype\": \"application/pdf\"}')");
+    return as(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(path) + ", " + q(name) + ")");
+  };
+  assert.ok(file('report.pdf').ok, 'plain file name');
+  assert.ok(/sc_err_no_links/.test(file('see evil.com').err || ''), 'link in file name');
+  assert.ok(/sc_err_banned_word/.test(file('плохое.pdf').err || ''), 'banned word in file name');
+  assert.ok(/sc_err_generic/.test(file('report\u202Efdp.exe').err || ''), 'RLO in file name');
+  assert.ok(/sc_err_generic/.test(file('a\u2067b.pdf').err || ''), 'isolate in file name');
+  fails(o, "select public.sc_create_group(" + q('Gr\u202Eoup') + ", array[" + q(m) + "]::uuid[])", 'sc_err_title');
+  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'T\u202Dx' }))), 'sc_err_title');
+  fails(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ about: 'about \u2066x' }))), 'sc_err_generic');
+  ok(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ title: 'קבוצה \u200F2', about: 'обычное описание' }))));
+  const mid = ok(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'live') returning id");
+  fails(x, "select public.sc_react(" + mid + ", '👍')", 'sc_err_not_member');
+  fails(x, "select public.sc_react(999999999, '👍')", 'sc_err_not_member');
+  assert.strictEqual(ok(m, "select public.sc_react(" + mid + ", '👍')"), 'added');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

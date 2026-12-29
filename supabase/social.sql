@@ -453,14 +453,19 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select m.chat_id from public.messages m where m.id = p_msg and (m.expires_at is null or m.expires_at > now())
     and exists(select 1 from public.chat_members k where k.chat_id = m.chat_id and k.user_id = auth.uid());
 $$;
--- невидимые символы (нулевой ширины, мягкий перенос…) не считаем: «пло\u200bхое» = «плохое» (круг 3)
+-- запрещённые слова ищем «на вид», как имена (name_key): без невидимых и надстрочных знаков (и зачёркивания U+0336),
+-- NFKD (ｐｌｏｈ → ploh), похожие латинские/кириллические буквы — одни и те же; знаки внутри слова («пло·хое», «пло-хое»)
+-- не разрывают слово. Пробелы остаются границей: слово не ищем через два соседних (круг 19, AM2)
+create or replace function public.sc_text_key(p text) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select btrim(regexp_replace(regexp_replace(public.name_key(regexp_replace(coalesce(p, ''), '\s+', '|', 'g')),
+    '[^[:alnum:]|]+', '', 'g'), '\|+', ' ', 'g'));
+$$;
 create or replace function public.sc_has_banned(p_words text[], p_text text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
   select p_text is not null and exists(
-    select 1 from unnest(coalesce(p_words, '{}')) w
-    where btrim(regexp_replace(w, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g')) <> ''
-      and position(lower(btrim(regexp_replace(w, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g')))
-                   in lower(regexp_replace(p_text, '[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'))) > 0);
+    select 1 from (select public.sc_text_key(p_text) t) x, unnest(coalesce(p_words, '{}')) w, public.sc_text_key(w) k
+    where k <> '' and position(k in x.t) > 0);
 $$;
 create or replace function public.sc_has_link(p_text text) returns boolean
 language sql immutable as $$
@@ -680,6 +685,7 @@ begin
       new.media_path := null; new.file_name := null; new.file_size := null;
     end if;
     if new.kind = 'photo' then new.file_name := null; new.file_size := null; end if;
+    if public.has_bidi(new.file_name) then raise exception 'sc_err_generic'; end if;   -- круг 19, AM3
     if new.reply_to is not null and not exists(select 1 from public.messages where id = new.reply_to and chat_id = new.chat_id) then
       new.reply_to := null;
     end if;
@@ -697,7 +703,7 @@ begin
         if new.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
         if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
         if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
-        if new.kind <> 'sticker' and not c.p_links and public.sc_has_link(new.body) then raise exception 'sc_err_no_links'; end if;
+        if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or public.sc_has_link(new.file_name)) then raise exception 'sc_err_no_links'; end if;
         if c.slow_sec > 0 and m.last_sent_at is not null and m.last_sent_at + make_interval(secs => c.slow_sec) > now() then
           wait := greatest(1, ceil(extract(epoch from (m.last_sent_at + make_interval(secs => c.slow_sec) - now())))::int);
           raise exception 'sc_err_slow' using hint = wait::text;
@@ -885,7 +891,7 @@ create or replace function public.sc_create_group(p_title text, p_members uuid[]
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; ttl text := btrim(coalesce(p_title, ''));
 begin
-  if ttl = '' or char_length(ttl) > 64 then raise exception 'sc_err_title'; end if;
+  if ttl = '' or char_length(ttl) > 64 or public.has_bidi(ttl) then raise exception 'sc_err_title'; end if;
   perform public.sc_rate_take('group', 3, 1200);   -- 3 группы подряд, дальше 1 в 20 мин
   select coalesce(array_agg(distinct u), '{}') into ids from unnest(coalesce(p_members, '{}')) u where u <> me;
   if cardinality(ids) + 1 > 50 then raise exception 'sc_err_group_full'; end if;
@@ -1076,9 +1082,11 @@ begin
       raise exception 'sc_err_generic';
     end if;
   end loop;
-  if p_patch ? 'title' and (btrim(coalesce(p_patch->>'title', '')) = '' or char_length(btrim(p_patch->>'title')) > 64) then
+  if p_patch ? 'title' and (btrim(coalesce(p_patch->>'title', '')) = '' or char_length(btrim(p_patch->>'title')) > 64
+                           or public.has_bidi(p_patch->>'title')) then
     raise exception 'sc_err_title';
   end if;
+  if public.has_bidi(p_patch->>'about') then raise exception 'sc_err_generic'; end if;
   if p_patch ? 'bg' and p_patch->>'bg' is not null
      and not exists(select 1 from public.sc_style_levels where kind = 'bg' and id = p_patch->>'bg') then
     raise exception 'sc_err_generic';
@@ -1160,12 +1168,12 @@ create or replace function public.sc_react(p_msg bigint, p_emoji text) returns t
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages; c public.chats; m public.chat_members; other uuid; cur text; res text;
 begin
-  select * into mm from public.messages where id = p_msg and not deleted and kind <> 'system'
-    and (expires_at is null or expires_at > now());
-  if mm.id is null then raise exception 'sc_err_generic'; end if;
-  select * into c from public.chats where id = mm.chat_id;
+  -- сначала участие (через чат сообщения), потом состояние: чужой не отличит «нет такого» от «есть, но не твоё» (круг 19, AM5)
+  select * into mm from public.messages where id = p_msg;
   select * into m from public.chat_members where chat_id = mm.chat_id and user_id = me;
-  if m.user_id is null then raise exception 'sc_err_not_member'; end if;
+  if mm.id is null or m.user_id is null then raise exception 'sc_err_not_member'; end if;
+  if mm.deleted or mm.kind = 'system' or (mm.expires_at is not null and mm.expires_at <= now()) then raise exception 'sc_err_generic'; end if;
+  select * into c from public.chats where id = mm.chat_id;
   select emoji into cur from public.reactions where message_id = p_msg and user_id = me;
   -- снять свою реакцию можно всегда — и старую нестандартную, и когда уже не друзья (круг 3)
   if cur = p_emoji then

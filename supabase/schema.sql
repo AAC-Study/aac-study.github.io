@@ -84,11 +84,14 @@ language sql immutable set search_path = public, pg_temp as $$
     '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u0300-\u036F\u0483-\u0489\u0591-\u05C7\u0600-\u0605\u0610-\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u070F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u1AB0-\u1AFF\u1DC0-\u1DFF\u2000-\u200F\u2028-\u202F\u205F-\u206F\u20D0-\u20FF\u2800\u3000\u3164\uFE00-\uFE0F\uFE20-\uFE2F\uFEFF\uFFA0\uFFF0-\uFFFB\U000110BD\U000110CD\U0001BCA0-\U0001BCA3\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]+', '', 'g')),
     'авекмнорстухѕіјԁԛԝүһӏɡοανρτικχυεβ', 'abekmhopctyxsijdqwyhlgoavptikxueb');
 $$;
--- письмо справа налево «переворачивает» имя на экране: такие символы в имени не принимаем
+-- письмо справа налево «переворачивает» имя на экране («отчёт<RLO>fdp.exe» выглядит как «отчётexe.pdf»): одна проверка для всего,
+-- что показывается как имя или название — ник, название и описание группы, имя файла (круг 19, AM3)
+create or replace function public.has_bidi(p text) returns boolean
+language sql immutable as $$ select coalesce(p ~ '[\u202A-\u202E\u2066-\u2069]', false) $$;
 create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select char_length(coalesce(p_name, '')) between 1 and 64
-     and p_name !~ '[\u202A-\u202E\u2066-\u2069]'
+     and not public.has_bidi(p_name)
      and regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
      and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
                     and public.name_key(a.name) = public.name_key(p_name));

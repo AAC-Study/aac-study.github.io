@@ -49,7 +49,9 @@
     <h2><span class="n">2</span>Функция уведомлений</h2>
     <button id="copyFn" disabled>Скопировать код функции push</button>
     <div class="err" id="err2"></div>
-    <p>В Supabase: <b>Edge Functions</b> → <b>Deploy a new function</b> → <b>Via Editor</b> → стереть всё → вставить. Имя функции: <b>push</b></p>
+    <p>Первый раз: <b>Edge Functions</b> → <b>Deploy a new function</b> → <b>Via Editor</b> → стереть всё → вставить. Имя функции: <b>push</b> → <b>Deploy function</b>.</p>
+    <p>Обновление: <b>Edge Functions</b> → <b>push</b> → вкладка <b>Code</b> → стереть всё → вставить → <b>Deploy updates</b>. Новую функцию не создавать.</p>
+    <p>Проверка JWT у <b>push</b> должна быть выключена: <b>push</b> → <b>Details</b> → <b>Verify JWT</b> (Enforce JWT verification) → выкл → <b>Save</b>. Напоминания по расписанию приходят без JWT.</p>
   </div>
 
   <div class="card">
@@ -168,10 +170,9 @@
   dbBtn.addEventListener('click', function () {
     var code = codeEl.value.trim();
     if (code.length < 6) { err1.textContent = 'Код слишком короткий (минимум 6 символов).'; codeEl.focus(); return; }
-    if (/['\\]/.test(code)) { err1.textContent = 'Без кавычек и обратной косой черты, пожалуйста.'; return; }
     err1.textContent = '';
     var sql = files.schema + '\n\n' + files.social + (files.keys || '') + (files.hw || '') +
-      "\n\n-- код приглашения\nupdate public.app_secrets set value = '" + code + "' where key = 'invite_code';\n" +
+      "\n\n-- код приглашения (кавычка в коде удваивается: любой код, что сохраняет админка, подходит и здесь)\nupdate public.app_secrets set value = '" + code.replace(/'/g, "''") + "' where key = 'invite_code';\n" +
       "select public.setup_report() as result;\n";
     copy(sql, dbBtn, 'Скопировать код базы');
   });
