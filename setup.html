@@ -41,7 +41,7 @@
     <div class="err" id="err1"></div>
     <p>Потом в Supabase: <b>SQL Editor</b> → <b>New query</b> → вставить → <b>Run</b>.</p>
     <p>Один раз: <b>Authentication</b> → <b>Multi-Factor</b> → <b>TOTP</b>, <b>Phone</b> и <b>WebAuthn</b> → <b>Disabled</b> → <b>Save</b>. Сайт двухфакторный вход не использует. Код базы удаляет уже добавленные факторы; проверить: <b>SQL Editor</b> → <code>select count(*) from auth.mfa_factors</code> → должно быть 0.</p>
-    <p>После <b>Run</b> проверить: <b>SQL Editor</b> → <code>select value from public.app_secrets where key = 'session_check';</code> → должно быть <code>on</code>. Если <code>off</code>: после смены пароля или «выйти» старый вход ещё до 1 часа работает. Почему выключено — в сообщениях после <b>Run</b> (строка «session check»). Выключали сами — включить: <code>update public.app_secrets set value = 'on' where key = 'session_check';</code>. Выключила проверка — не включать, написать Claude.</p>
+    <p>После <b>Run</b> проверить: <b>SQL Editor</b> → <code>select value from public.app_secrets where key = 'session_check';</code> → должно быть <code>on</code>. Если начинается с <code>off</code>, после смены пароля или «выйти» старый вход ещё до 1 часа работает. Ровно <code>off</code> — выключали сами; включить: <code>update public.app_secrets set value = 'on' where key = 'session_check';</code>. <code>off (self-test …)</code> — выключила проверка при установке, причина в скобках: не включать, написать Claude.</p>
   </div>
 
   <div class="card">

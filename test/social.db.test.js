@@ -1265,7 +1265,7 @@ step('AF2 one switch: session_check off → closed session allowed; a blind chec
   admin("drop role if exists sctest_blind; create role sctest_blind; grant sctest_blind to current_user; grant usage on schema auth to sctest_blind; grant usage, create on schema public to sctest_blind; grant select on auth.sessions to sctest_blind; alter function public.sess_ok() owner to sctest_blind; alter table auth.sessions enable row level security");
   try { assert.strictEqual(ok(x, sess + "select public.sess_ok()::text || public.me_ok()::text"), 'truetrue', 'blind: allow');
     const out = execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-    assert.strictEqual(admin("select value from public.app_secrets where key = 'session_check'"), 'off', 'setup self-test turns it off');
+    assert.ok(/^off \(self-test [0-9-]+: sctest_blind sees none of/.test(admin("select value from public.app_secrets where key = 'session_check'")), 'setup self-test turns it off, reason in the value');
   } finally { admin("alter table auth.sessions disable row level security; alter function public.sess_ok() owner to current_user; revoke all on auth.sessions from sctest_blind; revoke usage on schema auth from sctest_blind; revoke usage, create on schema public from sctest_blind; drop role sctest_blind"); }
   admin("update public.app_secrets set value = 'on' where key = 'session_check'");
   // AE3
@@ -1283,8 +1283,15 @@ step('AH5 switch text; AH4 self-test counts rows, not stats; AH1 policy helpers 
   const x = newUser('AH x'), gone = '41111111-2222-4333-8444-555555555555';
   admin("insert into auth.sessions(user_id) values (" + q(x) + "), (" + q(x) + ")");
   const sess = "select set_config('request.jwt.claims', '{\"session_id\":\"" + gone + "\"}', false) \\g /dev/null\n";
-  admin("update public.app_secrets set value = ' OFF ' where key = 'session_check'");
-  assert.strictEqual(ok(x, sess + "select public.sess_ok()::text"), 'true', "' OFF ' = off");
+  for (const v of [" OFF ", "OFF\\n", "\\toff\\r\\n", "O F F", "off (self-test 2026-01-01: x)"]) {
+    admin("update public.app_secrets set value = E'" + v + "' where key = 'session_check'");
+    assert.strictEqual(ok(x, sess + "select public.sess_ok()::text"), 'true', v + ' = off');
+  }
+  for (const v of ["on", "offline", ""]) {
+    admin("update public.app_secrets set value = E'" + v + "' where key = 'session_check'");
+    assert.strictEqual(ok(x, sess + "select public.sess_ok()::text"), 'false', v + ' = on');
+  }
+  assert.ok(!as(x, "select value from public.app_secrets").ok, 'switch value not readable by users');
   admin("update public.app_secrets set value = 'on' where key = 'session_check'");
   const setup = function () { const r = require('child_process').spawnSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { encoding: 'utf8' });
     assert.strictEqual(r.status, 0, r.stderr); return (r.stderr.match(/NOTICE:\s+session check.*/g) || []).join('\n'); };
@@ -1296,8 +1303,12 @@ step('AH5 switch text; AH4 self-test counts rows, not stats; AH1 policy helpers 
     admin("update public.app_secrets set value = 'on' where key = 'session_check'; create policy sctest_part on auth.sessions for select to sctest_blind using (user_id = " + q(x) + ")");
     n = setup();       // видит часть строк — живые входы отказали бы
     assert.ok(/turned OFF: sctest_blind sees 2 of \d+ rows/.test(n) && !/On:/.test(n), n);
-    assert.strictEqual(admin("select value from public.app_secrets where key = 'session_check'"), 'off');
+    assert.ok(/^off \(self-test .*sees 2 of/.test(admin("select value from public.app_secrets where key = 'session_check'")));
+    admin("update public.app_secrets set value = 'off' where key = 'session_check'");   // хозяин выключил сам: следующий запуск пишет причину, но не включает
+    setup(); assert.ok(/^off \(self-test .*sees 2 of/.test(admin("select value from public.app_secrets where key = 'session_check'")));
   } finally { admin("drop policy if exists sctest_part on auth.sessions; alter table auth.sessions disable row level security; alter function public.sess_ok() owner to current_user; revoke all on auth.sessions from sctest_blind; revoke usage on schema auth from sctest_blind; revoke usage, create on schema public from sctest_blind; drop role sctest_blind"); }
+  assert.ok(!/On: update/.test(setup()), 'off by the self-test: no hint to turn on');
+  admin("update public.app_secrets set value = 'off' where key = 'session_check'");
   assert.ok(/On: update/.test(setup()), 'off by choice: hint how to turn on');
   admin("update public.app_secrets set value = 'on' where key = 'session_check'");
   // AH1: функции из политик (и sc_msg_chat из политики прошлой версии) доступны authenticated

@@ -338,14 +338,16 @@ do $b$ begin
 exception when others then raise notice 'avatars bucket: %', sqlerrm;
 end $b$;
 -- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
--- Сайт не должен упасть из-за этой проверки (круг 15, AF2): один выключатель app_secrets.session_check ('on'/'off', регистр и пробелы не важны);
+-- Сайт не должен упасть из-за этой проверки (круг 15, AF2): один выключатель app_secrets.session_check:
+-- 'on'; 'off' — выключил хозяин; 'off (self-test …)' — выключила проверка при установке, причина в скобках.
+-- Регистр и любые пробелы/переводы строк не важны (круг 17, AJ2).
 -- нет прав, Supabase прячет строки auth.sessions (таблица «пустая») или любая ошибка — пускаем.
 insert into public.app_secrets(key, value) values ('session_check', 'on') on conflict (key) do nothing;   -- выбор хозяина не трогаем
 create or replace function public.sess_ok() returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare sid text;
 begin
-  if coalesce((select lower(btrim(value)) from public.app_secrets where key = 'session_check'), 'on') = 'off' then return true; end if;
+  if coalesce((select lower(regexp_replace(value, '\s', '', 'g')) ~ '^off($|\()' from public.app_secrets where key = 'session_check'), false) then return true; end if;
   sid := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
   if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
      or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
@@ -354,40 +356,42 @@ exception when others then return true;
 end $$;
 revoke execute on function public.sess_ok() from public, anon;
 grant execute on function public.sess_ok() to authenticated;   -- зовут политики Storage (круг 14)
--- проверка при установке — с правами владельца sess_ok: видит ли он все строки auth.sessions. Не видит — выключатель в 'off'.
--- Сколько строк на самом деле — по счёту без владельца (postgres в Supabase обходит RLS) и живым refresh_tokens;
--- статистика (приблизительная, бывает пустой — круг 16, AH4) — только когда точно сосчитать нечем.
+-- проверка при установке — с правами владельца sess_ok: видит ли он все строки auth.sessions. Не видит — выключатель в 'off (self-test: …)'.
+-- Сколько строк на самом деле — по счёту без владельца (postgres в Supabase обходит RLS) и живым refresh_tokens.
+-- Входы/выходы во время установки сдвигают счёт на единицу (круг 17, AI3): выключаем, только если расхождение
+-- держится во всех 5 повторах. Причина пишется в само значение: SQL Editor может не показать NOTICE (AJ4).
 do $$
 declare own text := (select proowner::regrole::text from pg_proc where oid = 'public.sess_ok()'::regprocedure);
-  can boolean; n_own bigint; n_ref bigint := 0; est bigint; why text;
+  can boolean; n_own bigint; n_ref bigint; why text; i int;
 begin
-  -- сначала эталон, потом счёт владельца: вход между ними только прибавляет владельцу
-  begin n_ref := (select count(*) from auth.sessions); exception when others then null; end;
-  begin n_ref := greatest(n_ref, (select count(distinct session_id) from auth.refresh_tokens where not revoked)); exception when others then null; end;
-  est := greatest(coalesce(pg_stat_get_live_tuples(to_regclass('auth.sessions')), 0),
-                 coalesce((select reltuples::bigint from pg_class where oid = to_regclass('auth.sessions')), 0));
-  begin execute format('set local role %s', own); exception when others then null; end;   -- не вышло — проверяем как есть
-  can := coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false);
-  if can then n_own := (select count(*) from auth.sessions); end if;
-  reset role;
-  -- shortcut: выход кого-то ровно между двумя подсчётами тоже выключит проверку; повторный запуск покажет, как включить.
-  if not can then why := format('%s has no SELECT on auth.sessions', own);
-  elsif n_own = 0 and n_ref > 0 then why := format('%s sees none of %s rows in auth.sessions (RLS), the check cannot work', own, n_ref);
-  elsif n_own < n_ref then why := format('%s sees %s of %s rows in auth.sessions (RLS), live sessions could be refused', own, n_own, n_ref);
-  elsif n_own = 0 and est > 0 then why := format('%s sees no rows in auth.sessions, statistics say about %s', own, est);
-  end if;
+  for i in 1..5 loop
+    why := null; n_ref := 0; n_own := null;
+    -- сначала эталон, потом счёт владельца: вход между ними только прибавляет владельцу
+    begin n_ref := (select count(*) from auth.sessions); exception when others then null; end;
+    begin n_ref := greatest(n_ref, (select count(distinct session_id) from auth.refresh_tokens where not revoked)); exception when others then null; end;
+    begin execute format('set local role %s', own); exception when others then null; end;   -- не вышло — проверяем как есть
+    can := coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false);
+    if can then n_own := (select count(*) from auth.sessions); end if;
+    reset role;
+    if not can then why := format('%s has no SELECT on auth.sessions', own); exit;   -- права не «скачут»: повтор не нужен
+    elsif n_own = 0 and n_ref > 0 then why := format('%s sees none of %s rows in auth.sessions (RLS), the check cannot work', own, n_ref);
+    elsif n_own < n_ref then why := format('%s sees %s of %s rows in auth.sessions (RLS), live sessions could be refused', own, n_own, n_ref);
+    else exit;
+    end if;
+    perform pg_sleep(0.2);
+  end loop;
   if why is not null then
-    update public.app_secrets set value = 'off' where key = 'session_check';
+    update public.app_secrets set value = format('off (self-test %s: %s)', current_date, why) where key = 'session_check';
     raise notice 'session check turned OFF: %. Closed sessions keep working until the token ends (up to 1 hour).', why;
   elsif n_own = 0 then
     raise notice 'session check: auth.sessions looks empty, cannot tell if it is readable; while it looks empty the check lets everyone in.';
   end if;
-  if why is null and (select lower(btrim(value)) from public.app_secrets where key = 'session_check') = 'off' then
+  if why is null and (select lower(regexp_replace(value, '\s', '', 'g')) from public.app_secrets where key = 'session_check') = 'off' then
     raise notice 'session check is OFF: old tokens work up to 1 hour after a password change. On: update public.app_secrets set value = ''on'' where key = ''session_check'';';
   end if;
 exception when others then
   reset role;
-  update public.app_secrets set value = 'off' where key = 'session_check';
+  update public.app_secrets set value = format('off (self-test %s: failed: %s)', current_date, sqlerrm) where key = 'session_check';
   raise notice 'session check: self-test failed (%), turned OFF', sqlerrm;
 end $$;
 -- защита от спама (04.11): в папке аватарок одного человека не больше 5 файлов
