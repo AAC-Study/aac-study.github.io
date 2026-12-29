@@ -1,4 +1,4 @@
-/* «Прочитано» в браузере (круг 29, BE3): время прочтения в строке участника больше не движется ни у кого, сайт берёт его
+/* «Прочитано» в браузере (круг 29, BE3; вступление — не прочтение и «без звука» — круг 30, BH1/BH2): время прочтения в строке участника больше не движется ни у кого, сайт берёт его
    из sc_read_state. Разделитель «Новые сообщения» не возвращается после прочтения, галочки ✓✓ не мигают при обновлении
    чата (раз в 10 с), и так же при блоке в группе. Только ЛОКАЛЬНЫЙ стек:
    SITE=http://127.0.0.1:8800/index.html SB_SECRET=... SB_ANON=... PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/reads.local.e2e.js */
@@ -72,6 +72,30 @@ async function step(name, fn) {
       rows.forEach((r) => assert.ok(Math.abs(Date.parse(r.last_read_at) - Date.parse(r.joined_at)) < 1000 && r.here_at === null, JSON.stringify(r)));
       const rs = (await call('POST', '/rest/v1/rpc/sc_read_state', { p_chat: g }, C.tok)).j;
       assert.ok(Date.parse(rs.find((x) => x.user_id === A.id).last_read_at) > Date.parse(rows[0].joined_at) + 1000, JSON.stringify(rs));
+    });
+    // добавили человека — у старых сообщений не «Прочитано»: вступление — не прочтение (круг 30, BH2)
+    await step('adding a member does not turn ✓ into ✓✓', async () => {
+      const D = await mk('d');
+      sql("insert into public.friendships(user_a, user_b) values (least('" + A.id + "'::uuid, '" + D.id + "'::uuid), greatest('" + A.id + "'::uuid, '" + D.id + "'::uuid)) on conflict do nothing");
+      await p.fill('.sc-input', 'from A 2'); await p.keyboard.press('Enter');
+      await p.waitForFunction(() => { const t = document.querySelectorAll('.sc-msg--out .sc-bub__tick'); return t.length >= 2; }, null, { timeout: 10000 });
+      await new Promise((r) => setTimeout(r, 1100));
+      const add = await call('POST', '/rest/v1/rpc/sc_group_add', { p_chat: g, p_users: [D.id] }, A.tok);
+      assert.ok(add.s < 300, JSON.stringify(add.j));
+      await openChat(); await p.waitForTimeout(11000);   // и после обновления чата
+      const last = await p.$$eval('.sc-msg--out .sc-bub__tick', (t) => t[t.length - 1].classList.contains('is-read'));
+      assert.strictEqual(last, false, 'last own message shows ✓✓ after adding a member');
+    });
+    // «без звука» — своё, из sc_muted (в строке участника его больше нет, BH1)
+    await step('own mute state survives a reload', async () => {
+      await call('POST', '/rest/v1/rpc/sc_mute', { p_chat: g, p_on: true }, A.tok);
+      await openChat();
+      assert.ok(await p.$('[data-act=mute].is-on'), 'mute button shows muted');
+      const rows = (await call('GET', '/rest/v1/chat_members?select=muted&chat_id=eq.' + g, null, C.tok)).j;
+      assert.ok(rows.every((r) => r.muted === false), 'others see nothing: ' + JSON.stringify(rows));
+      await call('POST', '/rest/v1/rpc/sc_mute', { p_chat: g, p_on: false }, A.tok);
+      await openChat();
+      assert.strictEqual(!!(await p.$('[data-act=mute].is-on')), false, 'unmuted');
     });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
     await ctx.close();

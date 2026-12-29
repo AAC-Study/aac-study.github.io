@@ -68,7 +68,9 @@ const sRefused = (r) => r.s >= 400 || (r.s === 200 && Array.isArray(r.j) && r.j.
         ['sign', 'POST', '/storage/v1/object/sign/' + b + '/' + f, { expiresIn: 60 }],
         ['upload', 'POST', '/storage/v1/object/' + b + '/' + dir + '/new.png', png, { 'Content-Type': 'image/png' }],
         ['overwrite', 'PUT', '/storage/v1/object/' + b + '/' + f, png, { 'Content-Type': 'image/png' }],
-        ['upload sign', 'POST', '/storage/v1/object/upload/sign/' + b + '/' + dir + '/new2.png', {}],
+        // с настоящим типом картинки и заменой — как прошло у осмотра (круг 30, BG1); без них отказывала уже проверка типа
+        ['upload sign', 'POST', '/storage/v1/object/upload/sign/' + b + '/' + dir + '/new2.png', null, { 'Content-Type': 'image/png', 'x-upsert': 'true' }],
+        ['upload sign plain', 'POST', '/storage/v1/object/upload/sign/' + b + '/' + dir + '/new3.png', {}],
         ['copy', 'POST', '/storage/v1/object/copy', { bucketId: b, sourceKey: f, destinationKey: dir + '/copy.png' }],
         ['move', 'POST', '/storage/v1/object/move', { bucketId: b, sourceKey: f, destinationKey: dir + '/moved.png' }],
         ['delete', 'DELETE', '/storage/v1/object/' + b + '/' + f],

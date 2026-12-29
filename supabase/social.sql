@@ -417,6 +417,17 @@ create table if not exists public.chat_reads (
 );
 alter table public.chat_reads enable row level security;
 revoke all on public.chat_reads from anon, authenticated;
+-- «без звука» и «когда писал» — тоже здесь: строку участника читают все в чате (кто кого выключил, круг 30, BH1)
+alter table public.chat_reads add column if not exists muted boolean not null default false;
+alter table public.chat_reads add column if not exists last_sent_at timestamptz;
+-- перенос старого: прочтение до этих правок (позже вступления — иначе вступление считалось прочтением, BH2), звук, отправка.
+-- Повтор безопасен: в строке участника они больше не меняются, а здесь берётся большее
+insert into public.chat_reads(chat_id, user_id, last_read_at, muted, last_sent_at)
+  select k.chat_id, k.user_id, case when k.last_read_at > k.joined_at then k.last_read_at end, k.muted, k.last_sent_at
+  from public.chat_members k where k.last_read_at > k.joined_at or k.muted or k.last_sent_at is not null
+on conflict (chat_id, user_id) do update set last_read_at = greatest(chat_reads.last_read_at, excluded.last_read_at),
+  muted = chat_reads.muted or excluded.muted, last_sent_at = greatest(chat_reads.last_sent_at, excluded.last_sent_at);
+update public.chat_members set muted = false, last_sent_at = null where muted or last_sent_at is not null;
 drop function if exists public.sc_hide_reads(uuid, uuid);
 -- ограниченный админ (мог остаться после круга 3): ограничение главнее — снова участник, как после «ограничить» (круг 4)
 update public.chat_members set role = 'member', promoted_by = null,
@@ -543,13 +554,12 @@ $$;
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
 -- Быстрая проверка. Storage проверяет права в отдельной транзакции, которую откатывает, поэтому очередь здесь
 -- не помогает: точный подсчёт одновременных загрузок — в триггере storage_quota ниже (проверка 28.12, круг 2).
-create or replace function public.sc_can_upload(p_chat uuid) returns boolean
+-- права на файл в чате у p_user — и для проверки браузера, и для самой записи Storage (она без пользователя, круг 30, BG1)
+create or replace function public.sc_upload_rights(p_chat uuid, p_user uuid) returns void
 language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid;
+declare c public.chats; m public.chat_members; me uuid := p_user; other uuid;
 begin
-  if me is null or not public.sess_ok() or not public.sc_upload_route_ok() then return false; end if;
-  -- отказ — своим кодом (42501: Storage отдаёт текст сайту), а не общим «нарушает RLS»: сайт покажет настоящую причину (круг 26, K7)
-  if not public.me_ok() then raise exception 'sc_err_banned' using errcode = '42501'; end if;
+  if exists(select 1 from public.profiles where id = me and banned) then raise exception 'sc_err_banned' using errcode = '42501'; end if;
   select * into c from public.chats where id = p_chat;
   select * into m from public.chat_members where chat_id = p_chat and user_id = me;
   if c.id is null or m.user_id is null then raise exception 'sc_err_not_member' using errcode = '42501'; end if;
@@ -565,6 +575,16 @@ begin
   elsif c.kind not in ('support', 'group') then
     raise exception 'sc_err_no_rights' using errcode = '42501';
   end if;
+end $$;
+revoke execute on function public.sc_upload_rights(uuid, uuid) from public, anon, authenticated;
+create or replace function public.sc_can_upload(p_chat uuid) returns boolean
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare me uuid := auth.uid();
+begin
+  if me is null or not public.sess_ok() or not public.sc_upload_route_ok() then return false; end if;
+  -- отказ — своим кодом (42501: Storage отдаёт текст сайту), а не общим «нарушает RLS»: сайт покажет настоящую причину (круг 26, K7)
+  if not public.me_ok() then raise exception 'sc_err_banned' using errcode = '42501'; end if;
+  perform public.sc_upload_rights(p_chat, me);
   -- защита от спама файлами (04.11): не больше 60 файлов в час и ~300 МБ всего от одного человека
   if (select count(*) from storage.objects o where o.bucket_id = 'chat'
         and (storage.foldername(o.name))[2] = me::text and o.created_at > now() - interval '1 hour') >= 60 then
@@ -607,7 +627,14 @@ create policy "chats: members read" on public.chats for select to authenticated 
 drop policy if exists "members: members read" on public.chat_members;
 create policy "members: members read" on public.chat_members for select to authenticated using (public.sc_is_member(chat_id));
 drop policy if exists "bans: members read" on public.chat_bans;
-create policy "bans: members read" on public.chat_bans for select to authenticated using (public.sc_is_member(chat_id));
+-- список банов (и кто забанил) — только тем, кто может банить: сайт показывает его только им (круг 30, BH1)
+create or replace function public.sc_can_ban_here(p_chat uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select public.me_ok() and public.sc_can(p_chat, auth.uid(), 'ban');
+$$;
+revoke execute on function public.sc_can_ban_here(uuid) from public, anon;
+drop policy if exists "bans: ban admins read" on public.chat_bans;
+create policy "bans: ban admins read" on public.chat_bans for select to authenticated using (public.sc_can_ban_here(chat_id));
 drop policy if exists "messages: members read" on public.messages;
 -- (select …) считается один раз на запрос, а не на каждую строку (круг 3); видимость та же, что у sc_is_member
 create policy "messages: members read" on public.messages for select to authenticated
@@ -726,7 +753,7 @@ revoke execute on function public.sc_rate_take(text, real, real) from public, an
 
 create or replace function public.sc_msg_before_insert() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb;
+declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb; sent timestamptz;
 begin
   if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
   select * into c from public.chats where id = new.chat_id;
@@ -788,8 +815,9 @@ begin
         if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
         if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
         if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or coalesce(new.file_name ~* '(https?://|www\.)\S', false)) then raise exception 'sc_err_no_links'; end if;   -- в имени файла «Урок 3.ru.pdf» — не ссылка (круг 20, AP3)
-        if c.slow_sec > 0 and m.last_sent_at is not null and m.last_sent_at + make_interval(secs => c.slow_sec) > now() then
-          wait := greatest(1, ceil(extract(epoch from (m.last_sent_at + make_interval(secs => c.slow_sec) - now())))::int);
+        sent := (select r.last_sent_at from public.chat_reads r where r.chat_id = c.id and r.user_id = me);
+        if c.slow_sec > 0 and sent is not null and sent + make_interval(secs => c.slow_sec) > now() then
+          wait := greatest(1, ceil(extract(epoch from (sent + make_interval(secs => c.slow_sec) - now())))::int);
           raise exception 'sc_err_slow' using hint = wait::text;
         end if;
       end if;
@@ -797,9 +825,8 @@ begin
         raise exception 'sc_err_banned_word';
       end if;
     end if;
-    update public.chat_members set last_sent_at = now() where chat_id = c.id and user_id = me;
-    insert into public.chat_reads(chat_id, user_id, last_read_at) values (c.id, me, now())   -- своё прочитано — закрыто (BE3)
-      on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at;
+    insert into public.chat_reads(chat_id, user_id, last_read_at, last_sent_at) values (c.id, me, now(), now())   -- закрыто (BE3, BH1)
+      on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at, last_sent_at = excluded.last_sent_at;
   end if;
 
   if c.autodel_sec > 0 and not (c.kind = 'group' and c.autodel_scope = 'except_admins'
@@ -914,7 +941,7 @@ revoke execute on function public.sc_system(uuid, uuid, text, uuid) from public,
 create or replace function public.sc_my_chats() returns json
 language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce(json_agg(x order by x.last_msg_at desc), '[]'::json) from (
-    select c.id, c.kind, c.title, c.bg, c.pinned_msg_id, c.last_msg_at, me.role, me.muted, c.owner_id,
+    select c.id, c.kind, c.title, c.bg, c.pinned_msg_id, c.last_msg_at, me.role, coalesce(r.muted, false) as muted, c.owner_id,
       (select count(*) from public.chat_members k where k.chat_id = c.id) as member_count,
       (select k.user_id from public.chat_members k where k.chat_id = c.id and k.user_id <> me.user_id limit 1) as other_id,
       (select row_to_json(l) from (
@@ -922,17 +949,26 @@ language sql stable security definer set search_path = public, pg_temp as $$
           where mm.chat_id = c.id and not mm.deleted and (mm.expires_at is null or mm.expires_at > now())
           order by mm.id desc limit 1) l) as last,
       (select count(*) from public.messages mm where mm.chat_id = c.id
-          and mm.created_at > greatest(me.last_read_at, (select r.last_read_at from public.chat_reads r where r.chat_id = c.id and r.user_id = me.user_id))
+          and mm.created_at > greatest(me.last_read_at, r.last_read_at)
           and mm.sender_id is distinct from me.user_id and not mm.deleted and mm.kind <> 'system'
           and (mm.expires_at is null or mm.expires_at > now())) as unread
     from public.chats c join public.chat_members me on me.chat_id = c.id and me.user_id = auth.uid()
+      left join public.chat_reads r on r.chat_id = me.chat_id and r.user_id = me.user_id
     where public.me_ok()   -- забаненный со старым токеном не читает чаты (проверка 28.12)
   ) x;
 $$;
 
 create or replace function public.sc_mute(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
-  update public.chat_members set muted = coalesce(p_on, true) where chat_id = p_chat and user_id = auth.uid() and public.me_ok();
+  insert into public.chat_reads(chat_id, user_id, muted)   -- в закрытой таблице: другим не видно (BH1)
+    select p_chat, auth.uid(), coalesce(p_on, true)
+    where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
+  on conflict (chat_id, user_id) do update set muted = excluded.muted;
+$$;
+-- свой «без звука» для шапки чата (BH1)
+create or replace function public.sc_muted(p_chat uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce((select r.muted from public.chat_reads r where r.chat_id = p_chat and r.user_id = auth.uid()), false) and public.me_ok();
 $$;
 
 -- время — только в chat_reads, у всех (BE3)
@@ -952,11 +988,15 @@ language sql security definer set search_path = public, pg_temp as $$
   on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at;
 $$;
 
--- кто до какого времени прочитал: настоящее — всем, кроме тех, с кем блок (им — время из строки участника, оно стоит у всех)
+-- кто до какого времени прочитал. Своё — и с вступлением (старое при вступлении не «новое»); чужое — только настоящее
+-- прочтение (вступление — не «Прочитано», BH2). Через блок — старое прочтение или своё последнее сообщение: не раньше того,
+-- что он сам написал, как и у всех (BG2)
 create or replace function public.sc_read_state(p_chat uuid) returns table(user_id uuid, last_read_at timestamptz)
 language sql stable security definer set search_path = public, pg_temp as $$
-  select k.user_id, case when k.user_id = auth.uid() or not public.sc_blocked_either(auth.uid(), k.user_id)
-                         then greatest(k.last_read_at, r.last_read_at) else k.last_read_at end
+  select k.user_id,
+    case when k.user_id = auth.uid() then greatest(k.last_read_at, r.last_read_at)
+         when not public.sc_blocked_either(auth.uid(), k.user_id) then r.last_read_at
+         else greatest(case when k.last_read_at > k.joined_at then k.last_read_at end, r.last_sent_at) end
   from public.chat_members k left join public.chat_reads r on r.chat_id = k.chat_id and r.user_id = k.user_id
   where k.chat_id = p_chat and public.sc_is_member(p_chat);
 $$;
@@ -1027,7 +1067,7 @@ declare me uuid := public.sc_uid(); cid uuid; x uuid; ids uuid[]; n int; ttl tex
 begin
   if ttl = '' or char_length(ttl) > 64 then raise exception 'sc_err_title'; end if;
   if public.has_bidi(ttl) then raise exception 'sc_err_bidi'; end if;
-  if regexp_replace(public.name_key(ttl), '[!-/:-@\[-`{-~]+', '', 'g') = '' then raise exception 'sc_err_title'; end if;   -- одни невидимые знаки (BE6)
+  if public.name_key(ttl) = '' then raise exception 'sc_err_title'; end if;   -- одни невидимые знаки (BE6); «:)», «???» — можно (BG3)
   if not public.name_script_ok(ttl) then raise exception 'sc_err_name_letters'; end if;   -- круг 28, BC3
   if public.name_reserved(ttl) or public.name_admin_like(ttl, me) then raise exception 'sc_err_title_taken'; end if;   -- как поддержка или админ сайта (K1, BC4)
   perform public.sc_rate_take('group', 3, 1200);   -- 3 группы подряд, дальше 1 в 20 мин
@@ -1245,7 +1285,7 @@ begin
   if p_patch ? 'title' and btrim(coalesce(p_patch->>'title', '')) is distinct from (select title from public.chats where id = p_chat) then
     if btrim(coalesce(p_patch->>'title', '')) = '' or char_length(btrim(p_patch->>'title')) > 64 then raise exception 'sc_err_title'; end if;
     if public.has_bidi(p_patch->>'title') then raise exception 'sc_err_bidi'; end if;
-    if regexp_replace(public.name_key(p_patch->>'title'), '[!-/:-@\[-`{-~]+', '', 'g') = '' then raise exception 'sc_err_title'; end if;   -- BE6
+    if public.name_key(p_patch->>'title') = '' then raise exception 'sc_err_title'; end if;   -- BE6, BG3
     if not public.name_script_ok(p_patch->>'title') then raise exception 'sc_err_name_letters'; end if;   -- круг 28, BC3
     if public.name_reserved(p_patch->>'title') or public.name_admin_like(p_patch->>'title', me) then raise exception 'sc_err_title_taken'; end if;   -- BC4
   end if;
@@ -1285,8 +1325,9 @@ begin
     p_pin = coalesce((p_patch->>'p_pin')::boolean, p_pin),
     p_info = coalesce((p_patch->>'p_info')::boolean, p_info),
     only_admins = coalesce((p_patch->>'only_admins')::boolean, only_admins),
-    slow_sec = coalesce((p_patch->>'slow_sec')::int, slow_sec),
-    autodel_sec = coalesce((p_patch->>'autodel_sec')::int, autodel_sec),
+    -- через numeric: 5.0 и 1e3 — целые, их пропускает sc_json_ok, а «5.0»::int — сырая ошибка базы (круг 30, BH4)
+    slow_sec = coalesce((p_patch->>'slow_sec')::numeric::int, slow_sec),
+    autodel_sec = coalesce((p_patch->>'autodel_sec')::numeric::int, autodel_sec),
     autodel_scope = coalesce(p_patch->>'autodel_scope', autodel_scope),
     banned_words = case when p_patch ? 'banned_words' then w else banned_words end
   where id = p_chat;
@@ -1385,7 +1426,7 @@ begin
     'sc_group_add(uuid, uuid[])', 'sc_member_action(uuid, uuid, text, text, jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid, jsonb)', 'sc_pin_message(uuid, bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint, text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid, boolean)', 'sc_here(uuid, boolean)',
-    'sc_read_state(uuid)'] loop
+    'sc_read_state(uuid)', 'sc_muted(uuid)'] loop
     execute format('revoke execute on function public.%s from public, anon', f);
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
@@ -1469,6 +1510,15 @@ begin
   -- Тип и размер — по настройкам бакета, для любой записи: загрузка, замена, копия, перенос, правка metadata.
   -- Storage сам проверяет их только при загрузке (копией клали text/html в chat и PDF в avatars, круги 3–4).
   if not public.sc_upload_route_ok() then raise exception 'sc_err_generic' using errcode = '42501'; end if;   -- TUS/S3 (круг 9, S1)
+  -- запись по подписанной ссылке делает сам Storage (service_role) — закрыта всем, и уже выданные ссылки тоже (круг 30, BG1)
+  if new.bucket_id in ('avatars', 'chat') and coalesce(current_setting('storage.operation', true), '') in ('storage.object.sign_upload_url', 'storage.object.upload_signed') then
+    raise exception 'sc_err_generic' using errcode = '42501';
+  end if;
+  -- на файл уже есть сообщение: не заменять и не переносить никому, и Storage тоже (иначе отправленное фото подменяли, BG1)
+  if exists(select 1 from public.messages m where m.media_path = any(array[case when new.bucket_id = 'chat' then new.name end,
+              case when tg_op = 'UPDATE' and old.bucket_id = 'chat' then old.name end])) then
+    raise exception 'sc_err_generic' using errcode = '42501';
+  end if;
   -- Пустые metadata — это проверка прав до загрузки; у настоящей записи они есть.
   if new.metadata is not null then
     select bk.allowed_mime_types, bk.file_size_limit into b from storage.buckets bk where bk.id = new.bucket_id;
@@ -1496,7 +1546,8 @@ begin
   elsif new.bucket_id = 'chat' then
     u := public.sc_try_uuid((storage.foldername(new.name))[2]);
     if u is null or (u is distinct from auth.uid() and not public.is_service()) then return new; end if;   -- BC1, BE2
-    if exists(select 1 from public.profiles where id = u and banned) then raise exception 'sc_err_banned' using errcode = '42501'; end if;
+    -- и в момент самой записи: бан, участник ли, блок, права (запись Storage идёт без пользователя, BG1)
+    perform public.sc_upload_rights(public.sc_try_uuid((storage.foldername(new.name))[1]), u);
     if not public.quota_take(u, 'chat_up', 1, 60, interval '1 hour') then raise exception 'sc_err_upload_rate' using errcode = '42501'; end if;
     if (select coalesce(sum(case when o.metadata->>'size' ~ '^[0-9]{1,15}$' then (o.metadata->>'size')::bigint else 0 end), 0)
           from storage.objects o where o.bucket_id = 'chat' and (storage.foldername(o.name))[2] = u::text) + sz > 300000000 then
@@ -1767,7 +1818,7 @@ declare f text;
     'sc_group_add(uuid,uuid[])', 'sc_member_action(uuid,uuid,text,text,jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid,jsonb)', 'sc_pin_message(uuid,bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
-    'sc_seen()', 'sc_presence(uuid[])', 'admin_db_size()', 'sc_read_state(uuid)',
+    'sc_seen()', 'sc_presence(uuid[])', 'admin_db_size()', 'sc_read_state(uuid)', 'sc_muted(uuid)',
     -- в политиках и в вычисляемом столбце pub_prefs; sc_msg_chat — в политике прошлой версии (откат на старый SQL, круг 16 AH1)
     'me_ok()', 'sc_is_member(uuid)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
     'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()', 'sc_msg_chat(bigint)'];

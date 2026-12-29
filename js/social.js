@@ -871,12 +871,17 @@
         api('GET', '/rest/v1/chat_members?select=*&chat_id=eq.' + enc(id)),
         api('GET', '/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id)),
         profiles(),
-        rpc('sc_read_state', { p_chat: id }).catch(function () { return null; })   // старая база — время из строки участника
+        rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
+        rpc('sc_muted', { p_chat: id }).catch(function () { return null; })   // «без звука» — только своё и только отсюда (BH1)
       ]).then(function (r) {
         if (!r[0] || !r[0][0]) throw scErr('sc_err_not_member');
-        // «прочитал» — из sc_read_state: в строке участника время больше не движется (круг 29, BE3); от него — разделитель и галочки
-        var rd = {}; (r[4] || []).forEach(function (x) { rd[x.user_id] = x.last_read_at; });
-        (r[1] || []).forEach(function (m) { if (rd[m.user_id]) m.last_read_at = rd[m.user_id]; });
+        // «прочитал» — из sc_read_state: в строке участника время больше не движется (круг 29, BE3); от него — разделитель и галочки.
+        // Пусто — не читал: вступление — не «Прочитано» (BH2)
+        var rd = {}; (r[4] || []).forEach(function (x) { rd[x.user_id] = x; });
+        (r[1] || []).forEach(function (m) {
+          if (rd[m.user_id]) m.last_read_at = rd[m.user_id].last_read_at;
+          if (m.user_id === me && typeof r[5] === 'boolean') m.muted = r[5];
+        });
         var c = sbChat(r[0][0], r[1], r[2], r[3]);
         if (c.kind !== 'direct') { c.ctx = null; return c; }
         var other = (c.members.filter(function (m) { return m.user_id !== me; })[0] || {}).user_id;

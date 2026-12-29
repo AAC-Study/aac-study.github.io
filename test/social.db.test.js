@@ -1386,7 +1386,7 @@ step('AQ1 chat file path is single-use (no swap under a sent message); AQ2 re-re
   assert.ok(ins(p).ok, 'fresh path uploads');
   ok(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(p) + ", 'a.pdf')");
   ok(m, "delete from storage.objects where bucket_id = 'chat' and name = " + q(p));
-  assert.ok(/row-level security/.test(ins(p).err || ''), 'same path refused after delete');
+  assert.ok(/row-level security|sc_err_generic/.test(ins(p).err || ''), 'same path refused after delete');   // теперь раньше — триггер (круг 30, BG1)
   assert.ok(ins(g + '/' + m + '/2-aq.pdf').ok, 'new path still fine');
   assert.strictEqual(ok(o, rpc('sc_chat_path_free', q(g + '/' + m + '/3-aq.pdf'))), 'f', 'not own folder = false');
   // AQ2
@@ -1740,7 +1740,8 @@ step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin n
   ok(u, rpc('sc_mark_read', q(g2))); ok(f, rpc('sc_mark_read', q(g2))); ok(f, rpc('sc_here', q(g2) + ', true'));
   // у всех троих строка как при вступлении: по ней не отличить, у кого блок
   assert.strictEqual(ok(f, "select count(*) from public.chat_members where chat_id = " + q(g2) + " and last_read_at = joined_at and here_at is null"), '3', 'rows: same pattern for all');
-  assert.strictEqual(ok(u, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)), t0, 'blocked: frozen time');
+  // через блок: не настоящее, а его последнее сообщение — o ещё ничего не писал (круг 30, BG2/BH2)
+  assert.strictEqual(ok(u, "select coalesce(last_read_at::text, 'none') from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)), 'none', 'blocked: not the real time');
   assert.ok(ok(f, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)) > t0, 'others: real time');
   assert.strictEqual(ok(o, "select (x->>'unread') from json_array_elements(public.sc_my_chats()) x where x->>'id' = " + q(g2)), '0', 'own unread uses the real time');
   ok(o, rpc('sc_block', q(u) + ', false'));
@@ -1770,6 +1771,71 @@ step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin n
     fails(o, rpc('sc_group_update', q(g2) + ", jsonb_build_object('title', E'" + t + "')"), 'sc_err_title');
   }
   ok(o, rpc('sc_group_update', q(g2) + ", '{\"title\":\"🎉\"}'"));
+});
+step('round 30: read ticks not from join time (BH2), not before own message across a block (BG2), muted/sent/bans closed (BH1), titles (BG3), 5.0 (BH4), Storage write rights (BG1)', function () {
+  const o = newUser('R30 o'), u = newUser('R30 u'), f = newUser('R30 f'), n = newUser('R30 n');
+  [u, f, n].forEach(function (x) { befriend(o, x); });
+  admin("delete from public.sc_rate");
+  const g = ok(o, rpc('sc_create_group', "'R30', array[" + q(u) + "," + q(f) + "]::uuid[]"));
+  const rs = (viewer, who) => ok(viewer, "select coalesce(last_read_at::text, 'none') from public.sc_read_state(" + q(g) + ") where user_id = " + q(who));
+  ok(f, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'before n')");
+  // добавили n: старое у него не «новое», но и «Прочитано» его вступление не ставит (BH2)
+  ok(o, rpc('sc_group_add', q(g) + ", array[" + q(n) + "]::uuid[]"));
+  assert.strictEqual(rs(f, n), 'none', 'join is not a read for others');
+  assert.notStrictEqual(rs(n, n), 'none', 'own: join time');
+  assert.strictEqual(ok(n, "select (x->>'unread') from json_array_elements(public.sc_my_chats()) x where x->>'id' = " + q(g)), '0', 'old messages not unread for the new member');
+  // через блок — не раньше его же последнего сообщения, третьему — как было (BG2)
+  admin("update public.chat_reads set last_read_at = now() + interval '1 minute' where chat_id = " + q(g) + " and user_id = " + q(f));   // f прочитал позже, чем писал
+  const sentF = admin("select max(created_at) from public.messages where chat_id = " + q(g) + " and sender_id = " + q(f));
+  const thirdBefore = rs(o, f);
+  ok(f, rpc('sc_block', q(u) + ', true'));
+  assert.strictEqual(ok(u, "select (last_read_at >= " + q(sentF) + ")::text from public.sc_read_state(" + q(g) + ") where user_id = " + q(f)), 'true', 'blocked: not before own last message');
+  assert.strictEqual(rs(o, f), thirdBefore, 'third party: same with a block');
+  ok(f, rpc('sc_block', q(u) + ', false'));
+  // «без звука» и «когда писал» — не в строке участника; muted — только себе (BH1)
+  ok(u, rpc('sc_mute', q(g) + ', true'));
+  ok(u, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'u here')");
+  assert.strictEqual(ok(f, "select count(*) from public.chat_members where chat_id = " + q(g) + " and (muted or last_sent_at is not null)"), '0', 'rows show nothing');
+  assert.strictEqual(ok(u, rpc('sc_muted', q(g))), 't'); assert.strictEqual(ok(f, rpc('sc_muted', q(g))), 'f', 'own only');
+  assert.strictEqual(ok(u, "select (x->>'muted') from json_array_elements(public.sc_my_chats()) x where x->>'id' = " + q(g)), 'true');
+  ok(u, rpc('sc_mute', q(g) + ', false'));
+  assert.strictEqual(ok(u, rpc('sc_muted', q(g))), 'f');
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 30}'"));
+  fails(u, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'too fast')", 'sc_err_slow');   // медленный режим — по закрытому времени
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0}'"));
+  // баны — только тем, кто может банить
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(n) + ", 'ban')");
+  assert.strictEqual(ok(o, "select count(*) from public.chat_bans where chat_id = " + q(g)), '1', 'owner sees bans');
+  assert.strictEqual(ok(u, "select count(*) from public.chat_bans where chat_id = " + q(g)), '0', 'member does not');
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(u) + ", 'promote', null, '{\"ban\": true}')");
+  assert.strictEqual(ok(u, "select count(*) from public.chat_bans where chat_id = " + q(g)), '1', 'admin with the ban right sees them');
+  // названия из видимых знаков — можно, из невидимых — нет (BG3)
+  for (const t of [':)', '???', '!!!', '$$$', '…', '-']) {
+    admin("delete from public.sc_rate");
+    ok(o, rpc('sc_group_update', q(g) + ", jsonb_build_object('title', " + q(t) + ")"));
+  }
+  admin("delete from public.sc_rate");
+  ok(o, rpc('sc_create_group', "'!!!', array[" + q(f) + "]::uuid[]"));
+  fails(o, rpc('sc_group_update', q(g) + ", jsonb_build_object('title', E'\u200B')"), 'sc_err_title');
+  // 5.0 и 1e1 — целые; «5» строкой и 1e400 — свой отказ, не сырая ошибка (BH4)
+  for (const [j, want] of [['{"slow_sec": 5.0}', '5'], ['{"autodel_sec": 3600.0}', '3600'], ['{"slow_sec": 1e1}', '10'], ['{"slow_sec": -0}', '0']]) {
+    admin("delete from public.sc_rate");
+    ok(o, rpc('sc_group_update', q(g) + ", " + q(j)));
+    assert.strictEqual(admin("select " + (j.indexOf('autodel') > 0 ? 'autodel_sec' : 'slow_sec') + " from public.chats where id = " + q(g)), want, j);
+  }
+  for (const j of ['{"slow_sec": 1e400}', '{"slow_sec": "5"}', '{"autodel_sec": 1.5}']) { admin("delete from public.sc_rate"); fails(o, rpc('sc_group_update', q(g) + ", " + q(j)), 'sc_err_generic'); }
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0, \"autodel_sec\": 0}'"));
+  // запись самого Storage (без пользователя): по подписанной ссылке — нет; после «выгнали» — нет; на файл с сообщением — нет (BG1)
+  const adminFails = (sql, code) => { try { admin(sql); } catch (e) { if (String(e.stderr || e.message).indexOf(code) >= 0) return; throw e; } throw new Error('expected ' + code + ': ' + sql); };
+  const put = (who, name, op) => "select set_config('storage.operation', " + q(op || 'storage.object.upload') + ", false); insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(g + '/' + who + '/' + name) + ", '{\"size\": 10, \"mimetype\": \"image/png\"}')";
+  adminFails(put(f, 'sig.png', 'storage.object.upload_signed'), 'sc_err_generic');
+  admin(put(f, 'ok.png'));
+  admin("delete from public.sc_rate");
+  ok(f, "insert into public.messages(chat_id, kind, media_path) values (" + q(g) + ", 'photo', " + q(g + '/' + f + '/ok.png') + ")");
+  adminFails("update storage.objects set metadata = '{\"size\": 99, \"mimetype\": \"image/png\"}' where name = " + q(g + '/' + f + '/ok.png'), 'sc_err_generic');
+  adminFails("update storage.objects set name = " + q(g + '/' + f + '/moved.png') + " where name = " + q(g + '/' + f + '/ok.png'), 'sc_err_generic');
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(f) + ", 'kick')");
+  adminFails(put(f, 'late.png'), 'sc_err_not_member');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

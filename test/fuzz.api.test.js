@@ -71,6 +71,18 @@ function note(where, r) { calls++; seen[r.s] = (seen[r.s] || 0) + 1; if (r.s >= 
         note(w, r); if (rawErr(r)) bad.push(w + ' → raw ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 140));
       }
     }
+    // числа, которые JSON.stringify не напишет: 5.0, 1e3, -0, 1e400 — текстом тела, в каждый ключ каждого jsonb-параметра (круг 30, BH4)
+    const JRAW = ['5.0', '3600.0', '1e3', '1.0E2', '-0', '0.0', '1e400', '-1e-400', '"5"', '"5.0"'];
+    for (const p of rpcs) {
+      const props = ((((api.paths[p].post || {}).parameters || []).find((x) => x.in === 'body') || {}).schema || {}).properties || {};
+      for (const k of Object.keys(props).filter((x) => (props[x].format || props[x].type) === 'jsonb')) for (const jk of JKEYS) for (const v of JRAW) {
+        if (jn++ % 15 === 0) await call('DELETE', '/rest/v1/sc_rate?user_id=eq.' + U.id, null, SK);
+        const args = {}; Object.keys(props).forEach((x) => { args[x] = goodFor(p, x, props[x].format || props[x].type); }); args[k] = '__RAW__';
+        const body = JSON.stringify(args).replace('"__RAW__"', '{"' + jk + '":' + v + '}');
+        const r = await call('POST', '/rest/v1' + p, body, U.tok), w = 'JSONB ' + p + ' ' + k + '.' + jk + '=' + v;
+        note(w, r); if (rawErr(r)) bad.push(w + ' → raw ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 140));
+      }
+    }
     // столбцы, которые сайт пишет сам
     const writes = [
       ['POST', '/rest/v1/messages', (v) => ({ chat_id: grp, body: v })], ['POST', '/rest/v1/messages', (v) => ({ chat_id: v, body: 'x' })],

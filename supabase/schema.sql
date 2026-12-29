@@ -475,11 +475,12 @@ end $$;
 -- Это быстрая проверка; точный подсчёт (и одновременные загрузки) — в триггере storage_quota (social.sql).
 -- Загрузка только обычным запросом (как на сайте). Незаконченные загрузки по частям (TUS /upload/resumable, S3 multipart)
 -- в базе не видны и в лимиты не попадают: 70 начатых по 10 МБ при лимите 60 (круг 9, S1). Ключ service_role (панель) — можно.
+-- И подписанная ссылка на загрузку (upload/sign): по ней 2 часа пишет сам Storage, и после бана и выхода (круг 30, BG1).
 create or replace function public.sc_upload_route_ok() returns boolean
 language sql stable set search_path = public, pg_temp as $$
   select coalesce(auth.role(), '') not in ('authenticated', 'anon')
-      or not (coalesce(current_setting('storage.operation', true), '') ~ '^storage\.(tus|s3)\.'
-              or coalesce(current_setting('request.path', true), '') ~ '^(/storage/v1)?/(upload/resumable|s3)(/|$)');   -- только начало пути, не папки в имени файла (круг 10)
+      or not (coalesce(current_setting('storage.operation', true), '') ~ '^storage\.(tus|s3)\.|^storage\.object\.(sign_upload_url|upload_signed)$'
+              or coalesce(current_setting('request.path', true), '') ~ '^(/storage/v1)?/(upload/resumable|s3|object/upload/sign)(/|$)');   -- только начало пути, не папки в имени файла (круг 10)
 $$;
 -- plpgsql: me_ok и banned появляются ниже по файлу
 create or replace function public.avatar_upload_ok() returns boolean
@@ -542,6 +543,18 @@ create policy "push: own delete" on public.push_subs for delete to authenticated
 -- сайт пишет подписки только через функцию push (service_role): старый токен после смены пароля
 -- не вернёт своё устройство прямым POST /rest/v1/push_subs (круг 13, AA2)
 revoke insert, update, delete on public.push_subs from anon, authenticated;
+-- адрес устройства — в одном виде, как его теперь пишет функция push: схема и хост строчными, без «#…» и пустого «?»
+-- (иначе E# или E? чужого адреса было «новым устройством», круг 30, BG4). Если такой вид уже занят — строку не трогаем;
+-- если старая строка не проходит проверку адреса (она not valid) — не трогаем ничего, setup идёт дальше
+do $n$ begin
+  update public.push_subs s set endpoint = x.n from (
+    select distinct on (n) e, n from (
+      select endpoint e, regexp_replace(regexp_replace(lower(substring(endpoint from '^[^:/?#]+://[^/?#]*'))
+               || substring(endpoint from '^[^:/?#]+://[^/?#]*(.*)$'), '#.*$', ''), '\?$', '') n from public.push_subs) a
+    where n is not null and n <> e order by n, e) x
+  where s.endpoint = x.e and not exists(select 1 from public.push_subs y where y.endpoint = x.n);
+exception when others then raise notice 'push_subs endpoints: %', sqlerrm;
+end $n$;
 
 -- ---------- админка: код приглашения и бан ----------
 -- banned меняет только админ (через admin_ban); сам человек его поменять не может (update разрешён только на name, avatar_url, frame, prefs).

@@ -148,6 +148,8 @@ const PUSH_HOSTS = /(^|\.)(fcm\.googleapis\.com|android\.googleapis\.com|updates
 const okEndpoint = (u: unknown) => {
   try { const x = new globalThis.URL(String(u)); return x.protocol === "https:" && !x.port && PUSH_HOSTS.test(x.hostname); } catch (_) { return false; }
 };
+// один и тот же адрес по-разному (E#, E?, Fcm.GoogleApis.com) — одно устройство (круг 30, BG4)
+const normEndpoint = (u: string) => { try { const x = new globalThis.URL(u); x.hash = ""; if (!x.search) x.search = ""; return x.href; } catch (_) { return u; } };
 const host = (u: string) => { try { return new globalThis.URL(u).host; } catch (_) { return "?"; } };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const runtime = () => (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime;
@@ -339,6 +341,7 @@ Deno.serve(async (req) => {
           || (body.ua != null && typeof body.ua !== "string") || (body.lang != null && typeof body.lang !== "string")) {
         return json({ error: "bad subscription" }, 400);
       }
+      s.endpoint = normEndpoint(s.endpoint);
       const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
         lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
         origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
@@ -359,7 +362,7 @@ Deno.serve(async (req) => {
       return json({ ok: true });
     }
     if (action === "remove") {
-      await db(`push_subs?endpoint=eq.${encodeURIComponent(String(body.endpoint || ""))}&user_id=eq.${uid}`, { method: "DELETE" });
+      await db(`push_subs?endpoint=eq.${encodeURIComponent(normEndpoint(String(body.endpoint || "")))}&user_id=eq.${uid}`, { method: "DELETE" });
       return json({ ok: true });
     }
     if (action === "test" || action === "goal") {
@@ -367,7 +370,7 @@ Deno.serve(async (req) => {
       const delay = Math.max(0, Math.min(30, Number(body.delay) || 0));   // до 30 секунд: успеть закрыть сайт
       const job = (async () => {
         if (delay) await new Promise((r) => setTimeout(r, delay * 1000));
-        return await sendTo([uid], action, { delay }, body.endpoint || undefined);
+        return await sendTo([uid], action, { delay }, body.endpoint ? normEndpoint(body.endpoint) : undefined);
       })();
       // С задержкой отвечаем сразу, а отправляем в фоне: человек может закрыть сайт,
       // и запрос оборвётся, но фоновая задача Supabase (EdgeRuntime.waitUntil) доработает.
@@ -431,7 +434,7 @@ Deno.serve(async (req) => {
       if (!rows.length) return json({ sent: 0 });
       const m = rows[0];
       // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее
-      const [got, chats, members, name, recent, hereHidden] = await Promise.all([
+      const [got, chats, members, name, recent, hereHidden, mutedRows] = await Promise.all([
         claim([`m:${m.id}`]),
         db(`chats?id=eq.${m.chat_id}&select=kind,title`),
         // не шлём тем, кто выключил уведомления чата, и тем, кто прямо сейчас сидит в этом чате (отметка here_at, живёт 25 с)
@@ -440,6 +443,8 @@ Deno.serve(async (req) => {
         db(`issues?user_id=eq.${uid}&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
         // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
         db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
+        // «без звука» теперь тоже там (в строке участника его видели все, круг 30, BH1)
+        db(`chat_reads?chat_id=eq.${m.chat_id}&muted=is.true&select=user_id`).catch(() => []),
         appServer(),
       ]);
       const chat = chats[0];
@@ -447,7 +452,7 @@ Deno.serve(async (req) => {
       if (chat.kind === "support" && recent.length) return json({ sent: 0 });   // «Сообщить о проблеме» уже прислало админу свой пуш
       // свой бюджет у отправителя: 6 пушей подряд, дальше 1 в 20 с (сообщения всё равно видны на сайте, проверка 28.12)
       if (!(await budget(uid, "push_msg", 6, 20))) { console.log(`message ${m.id}: бюджет отправителя исчерпан, без пуша`); return json({ sent: 0 }); }
-      const here = new Set(hereHidden.map((x: { user_id: string }) => x.user_id));
+      const here = new Set([...hereHidden, ...mutedRows].map((x: { user_id: string }) => x.user_id));
       const sent = await sendTo(members.map((x: { user_id: string }) => x.user_id).filter((u: string) => !here.has(u)), "message", {
         name, chat: chat.kind === "group" ? chat.title : null, support: chat.kind === "support",
         text: String(m.body || ""), mkind: m.kind, url: `#/chat/${m.chat_id}`, tag: `chat-${m.chat_id}`,
