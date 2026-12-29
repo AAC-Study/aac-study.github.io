@@ -1,0 +1,58 @@
+/* Сохранить ту же пуш-подписку ещё раз (круг 29, BE1): база такую запись не пишет (zz_store_same), а функция push
+   раньше считала это «адрес занят» (409) — сайт переподписывался и в конце терял другое устройство. Через ЛОКАЛЬНУЮ функцию push:
+   SB_SECRET=<local secret key> SB_ANON=<local publishable key> PGHOST=127.0.0.1 PGPORT=54322 PGUSER=postgres PGPASSWORD=... node test/push-save.api.test.js */
+'use strict';
+const assert = require('assert');
+const { execFileSync } = require('child_process');
+const URL = process.env.SB_URL || 'http://127.0.0.1:54321', SK = process.env.SB_SECRET, PK = process.env.SB_ANON;
+if (!SK || !PK || !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(URL)) { console.log('set SB_SECRET and SB_ANON (local stack only)'); process.exit(2); }
+const sql = (s) => execFileSync('psql', ['-U', process.env.PGUSER || 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-qtAX', '-c', s], { encoding: 'utf8' }).trim();
+async function call(method, path, body, tok) {
+  const r = await fetch(URL + path, { method, headers: Object.assign({ apikey: tok === SK ? SK : PK, 'Content-Type': 'application/json' }, tok ? { Authorization: 'Bearer ' + tok } : {}),
+    body: body == null ? undefined : JSON.stringify(body) });
+  const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { j = t; }
+  return { s: r.status, j };
+}
+let passed = 0, failed = 0;
+async function step(name, fn) {
+  try { await fn(); passed++; console.log('  ok   ' + name); }
+  catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').slice(0, 4).join('\n       ')); }
+}
+
+(async () => {
+  const N = Date.now() % 1e8, made = [];
+  const mk = async (n) => {
+    const email = 'ps' + n + N + '@test.local';
+    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Push-pass-1', email_confirm: true, user_metadata: { name: 'Ps ' + n, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+    assert.strictEqual(u.s, 200, JSON.stringify(u.j)); made.push(u.j.id);
+    return { id: u.j.id, tok: (await call('POST', '/auth/v1/token?grant_type=password', { email, password: 'Push-pass-1' })).j.access_token };
+  };
+  const ep = (k) => 'https://fcm.googleapis.com/fcm/send/ps-' + N + '-' + k;
+  const save = (who, k, lang) => call('POST', '/functions/v1/push', { action: 'save', sub: { endpoint: ep(k), keys: { p256dh: 'p' + k, auth: 'a' + k } }, lang: lang || 'ru', ua: 'test' }, who.tok);
+  const rows = (who) => sql("select string_agg(endpoint || ':' || lang, ',' order by endpoint) from public.push_subs where user_id = '" + who.id + "'");
+  try {
+    const A = await mk('a'), B = await mk('b');
+    console.log('push subscription save is idempotent');
+    await step('first save of phone and laptop → 200', async () => {
+      assert.strictEqual((await save(A, 'phone')).s, 200); assert.strictEqual((await save(A, 'laptop')).s, 200);
+    });
+    await step('the same save again (every visit) → 200, no new rows, the other device kept', async () => {
+      const before = rows(A);
+      for (let i = 0; i < 5; i++) { const r = await save(A, 'laptop'); assert.strictEqual(r.s, 200, JSON.stringify(r.j)); }
+      assert.strictEqual(rows(A), before);
+      assert.ok(before.indexOf(ep('phone')) >= 0 && before.indexOf(ep('laptop')) >= 0, before);
+    });
+    await step('language change is saved', async () => {
+      assert.strictEqual((await save(A, 'laptop', 'he')).s, 200);
+      assert.ok(rows(A).indexOf(ep('laptop') + ':he') >= 0, rows(A));
+    });
+    await step('someone else\'s device address → 409, nothing taken', async () => {
+      const r = await save(B, 'phone'); assert.strictEqual(r.s, 409, JSON.stringify(r.j));
+      assert.strictEqual(rows(B), ''); assert.ok(rows(A).indexOf(ep('phone')) >= 0);
+    });
+  } finally {
+    for (const id of made) await call('DELETE', '/auth/v1/admin/users/' + id, null, SK);
+  }
+  console.log('\n' + passed + ' passed, ' + failed + ' failed');
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

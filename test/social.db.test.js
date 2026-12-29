@@ -1729,21 +1729,24 @@ step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin n
   const sup = ok(u, rpc('sc_support_open', ''));
   ok(u, "insert into public.messages(chat_id, body) values (" + q(sup) + ", 'help, my space is full')");
   admin("update public.sc_quota set n = 0 where user_id = " + q(u) + " and kind = 'store'");
-  // блок: время «прочитал» и «я в чате» того, с кем блок, не двигается в строке участника (её читают все в чате);
-  // другим участникам sc_read_state отдаёт настоящее (BD4)
+  // «прочитал» и «я в чате» в строке участника не двигаются ни у кого — с блоком и без одинаково (её читают все в чате);
+  // sc_read_state отдаёт настоящее, кроме тех, с кем блок (BD4, круг 29 BE3)
   admin("delete from public.sc_rate");
   const g2 = ok(o, rpc('sc_create_group', "'R28 read', array[" + q(u) + "," + q(f) + "]::uuid[]"));
   const t0 = admin("select last_read_at from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o));
   ok(o, rpc('sc_block', q(u) + ', true'));
   ok(f, "insert into public.messages(chat_id, body) values (" + q(g2) + ", 'news')");
   ok(o, rpc('sc_mark_read', q(g2))); ok(o, rpc('sc_here', q(g2) + ', true'));
-  assert.strictEqual(ok(u, "select last_read_at::text || '|' || coalesce(here_at::text, '-') from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o)), t0 + '|-', 'blocked: row unchanged');
+  ok(u, rpc('sc_mark_read', q(g2))); ok(f, rpc('sc_mark_read', q(g2))); ok(f, rpc('sc_here', q(g2) + ', true'));
+  // у всех троих строка как при вступлении: по ней не отличить, у кого блок
+  assert.strictEqual(ok(f, "select count(*) from public.chat_members where chat_id = " + q(g2) + " and last_read_at = joined_at and here_at is null"), '3', 'rows: same pattern for all');
   assert.strictEqual(ok(u, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)), t0, 'blocked: frozen time');
   assert.ok(ok(f, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)) > t0, 'others: real time');
   assert.strictEqual(ok(o, "select (x->>'unread') from json_array_elements(public.sc_my_chats()) x where x->>'id' = " + q(g2)), '0', 'own unread uses the real time');
   ok(o, rpc('sc_block', q(u) + ', false'));
   ok(o, rpc('sc_mark_read', q(g2)));
-  assert.ok(ok(u, "select last_read_at from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o)) > t0, 'unblocked: moves again');
+  assert.ok(ok(u, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)) > t0, 'unblocked: real time again');
+  assert.strictEqual(ok(f, "select count(*) from public.chat_members where chat_id = " + q(g2) + " and last_read_at = joined_at and here_at is null"), '3', 'rows: same without a block');
   // выгнать/добавить по кругу: общий лимит, «добавил» — не чаще раза в час, служебные строки — в суточный предел (BD6)
   admin("delete from public.sc_rate where user_id = " + q(o));
   let refused = 0;
@@ -1759,7 +1762,14 @@ step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin n
   const sys = () => admin("select count(*) from public.messages where chat_id = " + q(g2) + " and kind = 'system'");
   const s1 = sys();
   ok(o, "select public.sc_member_action(" + q(g2) + ", " + q(f) + ", 'kick')"); ok(o, rpc('sc_group_add', q(g2) + ", array[" + q(f) + "]::uuid[]"));
-  assert.strictEqual(sys(), s1, 'over the day cap: actions work, no more system lines');
+  assert.strictEqual(+sys(), +s1 + 2, 'over the day cap: system lines still written (gmod limit bounds them, BE7)');
+  // название группы из одних невидимых знаков — нельзя (BE6)
+  admin("delete from public.sc_rate where user_id = " + q(o));
+  for (const t of ['\u200D', '\u00AD\u00AD', '\uFE0F', ' \u200B ']) {
+    fails(o, rpc('sc_create_group', "E'" + t + "', array[" + q(f) + "]::uuid[]"), 'sc_err_title');
+    fails(o, rpc('sc_group_update', q(g2) + ", jsonb_build_object('title', E'" + t + "')"), 'sc_err_title');
+  }
+  ok(o, rpc('sc_group_update', q(g2) + ", '{\"title\":\"🎉\"}'"));
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

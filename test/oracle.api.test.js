@@ -1,7 +1,7 @@
 /* Чужое по отказу не узнать (круг 28, BC1): запись от чужого имени (черновик, отчёт, файл в чужую папку) получает
    один и тот же отказ RLS, что бы ни было у того человека — полно, бан, лимит, есть ли такой ключ.
    На каждый предел: ответ «до» и «после того, как у жертвы предел достигнут» должен совпасть. Только ЛОКАЛЬНЫЙ стек:
-   SB_SECRET=<local secret key> SB_ANON=<local publishable key> PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/oracle.api.test.js */
+   SB_SECRET=<local secret key> SB_ANON=<local publishable key> [SB_ANON_JWT=<local anon JWT>] PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/oracle.api.test.js */
 'use strict';
 const assert = require('assert');
 const { execFileSync } = require('child_process');
@@ -36,18 +36,22 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
   const E = await mk('e'), V = await mk('v');
   const q = (s) => "'" + s + "'";
   // один и тот же запрос злоумышленника: состояние жертвы «обычное» → «предел» → ответ тот же, и это отказ RLS
+  // кто пишет: вошедший E, и без входа — только apikey, и с анонимным JWT (если дан SB_ANON_JWT), круг 29 BE2
+  const WHO = [['signed in', E.tok], ['apikey only', null]].concat(process.env.SB_ANON_JWT ? [['anon JWT', process.env.SB_ANON_JWT]] : []);
   const same = async (send, set, unset) => {
-    const a = await send();
-    set();
-    let b; try { b = await send(); } finally { unset(); }
-    assert.ok(a.s >= 400 && a.s < 500, 'refused: ' + shape(a));
-    assert.ok(/row-level security|row level security/i.test(JSON.stringify(a.j)), 'RLS refusal: ' + shape(a));
-    assert.strictEqual(shape(b), shape(a));
+    for (const [who, tok] of WHO) {
+      const a = await send(tok);
+      set();
+      let b; try { b = await send(tok); } finally { unset(); }
+      assert.ok(a.s >= 400 && a.s < 500, who + ' refused: ' + shape(a));
+      assert.ok(/row-level security|row level security|permission denied/i.test(JSON.stringify(a.j)), who + ' plain refusal: ' + shape(a));
+      assert.strictEqual(shape(b), shape(a), who);
+    }
   };
   try {
     console.log('writes in another person\'s name tell nothing about that person');
-    const draft = (key) => () => call('POST', '/rest/v1/drafts', { user_id: V.id, key, data: { t: 'x' } }, E.tok, { Prefer: 'return=minimal' });
-    const upsert = (key) => () => call('POST', '/rest/v1/drafts?on_conflict=user_id,key', { user_id: V.id, key, data: { t: 'x' } }, E.tok,
+    const draft = (key) => (tok) => call('POST', '/rest/v1/drafts', { user_id: V.id, key, data: { t: 'x' } }, tok, { Prefer: 'return=minimal' });
+    const upsert = (key) => (tok) => call('POST', '/rest/v1/drafts?on_conflict=user_id,key', { user_id: V.id, key, data: { t: 'x' } }, tok,
       { Prefer: 'resolution=merge-duplicates,return=minimal' });
     await step('draft: victim has 500 drafts', () => same(draft('o1'),
       () => sql("insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'f' || g, '{}' from generate_series(1, 500) g"),
@@ -62,14 +66,14 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
     await step('draft: victim\'s 50 MB space is full', () => same(draft('o4'),
       () => sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(V.id) + ", 'store', 50000000, now()) on conflict (user_id, kind) do update set n = 50000000"),
       () => sql("update public.sc_quota set n = 0 where user_id = " + q(V.id) + " and kind = 'store'")));
-    const issue = () => call('POST', '/rest/v1/issues', { user_id: V.id, info: { type: 'user', text: 'x' } }, E.tok, { Prefer: 'return=minimal' });
+    const issue = (tok) => call('POST', '/rest/v1/issues', { user_id: V.id, info: { type: 'user', text: 'x' } }, tok, { Prefer: 'return=minimal' });
     await step('issue: victim sent 10 this hour', () => same(issue,
       () => sql("insert into public.issues(user_id, info) select " + q(V.id) + ", '{\"type\":\"user\",\"text\":\"v\"}' from generate_series(1, 10)"),
       () => sql("delete from public.issues where user_id = " + q(V.id))));
     await step('issue: victim sent ~30 MB', () => same(issue,
       () => sql("set session_replication_role = replica; insert into public.issues(user_id, info) select " + q(V.id) + ", jsonb_build_object('type', 'auto', 't', repeat('x', 4000000)) from generate_series(1, 8)"),
       () => sql("delete from public.issues where user_id = " + q(V.id))));
-    const avatar = () => call('POST', '/storage/v1/object/avatars/' + V.id + '/o-' + Date.now() + '.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+    const avatar = (tok) => call('POST', '/storage/v1/object/avatars/' + V.id + '/o-' + Date.now() + '.jpg', JPG, tok, { 'Content-Type': 'image/jpeg' });
     const ban = () => sql("update public.profiles set banned = true where id = " + q(V.id)), unban = () => sql("update public.profiles set banned = false where id = " + q(V.id));
     await step('avatar into victim\'s folder: banned', () => same(avatar, ban, unban));
     await step('avatar into victim\'s folder: 20 uploads this hour', () => same(avatar,
@@ -81,7 +85,7 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
     sql("insert into public.friendships(user_a, user_b) values (least(" + q(E.id) + "::uuid, " + q(V.id) + "::uuid), greatest(" + q(E.id) + "::uuid, " + q(V.id) + "::uuid)) on conflict do nothing");
     const grp = (await call('POST', '/rest/v1/rpc/sc_create_group', { p_title: 'Or ' + N, p_members: [V.id] }, E.tok)).j;
     assert.ok(typeof grp === 'string', 'group: ' + JSON.stringify(grp));
-    const file = () => call('POST', '/storage/v1/object/chat/' + grp + '/' + V.id + '/o-' + Date.now() + '.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+    const file = (tok) => call('POST', '/storage/v1/object/chat/' + grp + '/' + V.id + '/o-' + Date.now() + '.jpg', JPG, tok, { 'Content-Type': 'image/jpeg' });
     await step('chat file in victim\'s folder: banned', () => same(file, ban, unban));
     await step('chat file in victim\'s folder: 60 uploads this hour', () => same(file,
       () => sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(V.id) + ", 'chat_up', 60, now()) on conflict (user_id, kind) do update set n = 60, win = now()"),
@@ -89,6 +93,11 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
     await step('chat file in victim\'s folder: 300 MB used', () => same(file,
       () => sql("set session_replication_role = replica; insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(grp + '/' + V.id + '/big') + ", '{\"size\": 300000000}')"),
       () => sql("set session_replication_role = replica; delete from storage.objects where bucket_id = 'chat' and name = " + q(grp + '/' + V.id + '/big'))));
+    await step('own upload through Storage is still counted (Storage writes the file without the user: BE2 skip must not hit it)', async () => {
+      const r = await call('POST', '/storage/v1/object/avatars/' + E.id + '/own.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      assert.strictEqual(r.s, 200, JSON.stringify(r.j));
+      assert.strictEqual(sql("select n from public.sc_quota where user_id = " + q(E.id) + " and kind = 'avatar_up'"), '1');
+    });
     await step('own writes still get their reasons (not hidden)', async () => {
       sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(E.id) + ", 'chat_up', 60, now()) on conflict (user_id, kind) do update set n = 60, win = now()");
       const r = await call('POST', '/storage/v1/object/chat/' + grp + '/' + E.id + '/o.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });

@@ -353,6 +353,8 @@ Deno.serve(async (req) => {
         if (/"code":"(23514|22001|23502|22P02)"/.test(String(e))) return json({ error: "bad subscription" }, 400);
         throw e;
       }
+      // то же самое ещё раз база не пишет (zz_store_same) и PATCH отдаёт 0 строк — чья подписка, решает чтение (круг 29, BE1)
+      if (!mine?.length) mine = await db(`push_subs?endpoint=eq.${encodeURIComponent(s.endpoint)}&user_id=eq.${uid}&select=endpoint`);
       if (!mine?.length) return json({ error: "endpoint taken" }, 409);
       return json({ ok: true });
     }
