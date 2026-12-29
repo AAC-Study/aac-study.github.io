@@ -302,36 +302,45 @@ async function hwTick() {
 // Файлы чата без живого сообщения (удалены, истекли, группа удалена) и аватарки, которых нет ни в одном профиле
 // (сменили, убрали, аккаунт удалён) — убираем через Storage API (проверка 28.12)
 // Кусками (≤100 имён и ≤64 КБ): одним запросом на 500 длинных имён Storage отвечал 413, и уборка вставала навсегда (BT1).
-// Не вышло — делим пополам до одного имени; имя, которое всё равно не удаляется, отмечаем (sc_orphan_files неделю его не даёт)
-async function storageDelete(bucket: string, names: string[]): Promise<number> {
+// Отказ по содержимому (400/413/414/422) — делим пополам до одного имени; имя, которое всё равно не удаляется, отмечаем
+// (sc_orphan_files неделю его не даёт). 5xx, сеть, тайм-аут — уборку бросаем до следующего часа, ничего не отмечая:
+// иначе медленный Storage давал ~1000 запросов и отметку всех 500 имён (BU1). Не больше 30 запросов и 10 с за раз.
+type Budget = { left: number; until: number; n: number };
+async function storageDelete(bucket: string, names: string[], b: Budget): Promise<void> {
+  const ms = b.until - performance.now();
+  if (b.left-- <= 0 || ms <= 0) throw new Error("budget");
   const res = await fetch(`${URL}/storage/v1/object/${bucket}`, {
     method: "DELETE",
     headers: { apikey: SECRET, ...(SECRET.startsWith("eyJ") ? { Authorization: `Bearer ${SECRET}` } : {}), "Content-Type": "application/json" },
     body: JSON.stringify({ prefixes: names }),
+    signal: AbortSignal.timeout(Math.ceil(ms)),
   }).catch(() => null);
-  if (res && res.ok) { await res.body?.cancel(); return names.length; }
-  const why = res ? `${res.status} ${(await res.text()).slice(0, 200)}` : "network";
+  if (res && res.ok) { await res.body?.cancel(); b.n += names.length; return; }
+  const why = res ? `${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}` : "network/timeout";
+  if (!res || ![400, 413, 414, 422].includes(res.status)) throw new Error(why);
   if (names.length > 1) {
     const half = Math.ceil(names.length / 2);
-    return (await storageDelete(bucket, names.slice(0, half))) + (await storageDelete(bucket, names.slice(half)));
+    await storageDelete(bucket, names.slice(0, half), b);
+    return storageDelete(bucket, names.slice(half), b);
   }
   console.error("sweep skip", bucket, names[0].slice(0, 120), why);
   await db("rpc/sc_sweep_skip", { method: "POST", body: JSON.stringify({ p_name: names[0] }) }).catch(() => {});   // старой базе без неё — не мешаем
-  return 0;
 }
-async function sweep(bucket: string, fn: string) {
+async function sweep(bucket: string, fn: string, b: Budget) {
   const names: string[] = await db(`rpc/${fn}`, { method: "POST", body: JSON.stringify({ p_limit: 500 }) });
-  if (!names?.length) return 0;
-  let n = 0, part: string[] = [], size = 0;
-  for (const x of names) {
+  let part: string[] = [], size = 0;
+  for (const x of names || []) {
     const len = new TextEncoder().encode(x).length + 4;
-    if (part.length && (part.length >= 100 || size + len > 65536)) { n += await storageDelete(bucket, part); part = []; size = 0; }
+    if (part.length && (part.length >= 100 || size + len > 65536)) { await storageDelete(bucket, part, b); part = []; size = 0; }
     part.push(x); size += len;
   }
-  if (part.length) n += await storageDelete(bucket, part);
-  return n;
+  if (part.length) await storageDelete(bucket, part, b);
 }
-const sweepFiles = (bucket: string, fn: string) => sweep(bucket, fn).catch((e) => { console.error("sweep", bucket, String(e)); return 0; });
+async function sweepFiles() {
+  const b: Budget = { left: 30, until: performance.now() + 10e3, n: 0 };
+  await sweep("chat", "sc_orphan_files", b).then(() => sweep("avatars", "sc_orphan_avatars", b)).catch((e) => console.error("sweep stop", String(e)));
+  return b.n;
+}
 
 async function nameOf(uid: string) {
   const r = await db(`profiles?id=eq.${uid}&select=name`);
@@ -366,8 +375,10 @@ Deno.serve(async (req) => {
       if (!k.length || typeof body.key !== "string" || body.key.length < 32 || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
       // сначала стираем истёкшие сообщения (старой базе без функции — не мешаем), потом их файлы (BM4)
       const purged = await db("rpc/sc_expired_purge", { method: "POST", body: JSON.stringify({ p_limit: 500 }) }).catch((e) => { console.error("purge", String(e)); return 0; });
-      const swept = (await sweepFiles("chat", "sc_orphan_files")) + (await sweepFiles("avatars", "sc_orphan_avatars"));
-      const r = await hwTick();
+      // напоминания — до уборки: медленный Storage не должен их задержать (BU1); сбой напоминаний уборку не отменяет
+      const r = await hwTick().catch((e) => e);
+      const swept = await sweepFiles();
+      if (r instanceof Error) throw r;
       console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, стёрто истёкших сообщений ${purged}, убрано файлов ${swept}, ${Date.now() - t0} мс`);
       return json(r);
     }

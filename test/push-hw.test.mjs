@@ -308,7 +308,7 @@ await step('round 35: the push function\'s manual report types are the same list
   const tsList = JSON.parse(src.match(/const MANUAL_TYPES = (\[[^\]]*\])/)[1]);
   assert.deepStrictEqual(tsList, sqlList);
 });
-await step('round 35: hourly sweep deletes in small parts, splits a refused part, marks a name that still fails (BT1)', async () => {
+await step('round 35: hourly sweep deletes in small parts, splits a refused part, marks a name that still fails (BT1, BU1: only that one)', async () => {
   const realFetch = globalThis.fetch, dels = [], skips = [];
   const names = Array.from({ length: 300 }, (_, i) => 'c/u/' + 'n'.repeat(1000) + i);
   globalThis.fetch = async (url, init = {}) => {
@@ -319,7 +319,7 @@ await step('round 35: hourly sweep deletes in small parts, splits a refused part
     if (u.pathname.startsWith('/storage/v1/object/')) {
       const b = init.body; dels.push(b.length);
       if (b.length > 1048576) return J({ error: 'Payload too large' }, 413);
-      if (JSON.parse(b).prefixes.includes(names[7])) return J({ error: 'stuck' }, 500);
+      if (JSON.parse(b).prefixes.includes(names[7])) return J({ error: 'Invalid key' }, 400);   // отказ по содержимому
       return J([]);
     }
     return realFetch(url, init);
@@ -330,6 +330,51 @@ await step('round 35: hourly sweep deletes in small parts, splits a refused part
   } finally { globalThis.fetch = realFetch; }
   assert.ok(dels.every((n) => n <= 70000), 'each request small: ' + Math.max(...dels));
   assert.deepStrictEqual(skips, [names[7]], 'only the stuck name is marked');
+});
+// BU1: Storage болен (5xx, сеть, медленно) — один запрос, ничего не отмечено, напоминания ушли
+async function sickSweep(del) {
+  const realFetch = globalThis.fetch, dels = [], skips = [];
+  const names = Array.from({ length: 500 }, (_, i) => 'c/u/f' + i);
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === '/rest/v1/rpc/sc_orphan_files' || u.pathname === '/rest/v1/rpc/sc_orphan_avatars') return J(names);
+    if (u.pathname === '/rest/v1/rpc/sc_sweep_skip') { skips.push(JSON.parse(init.body).p_name); return J(null); }
+    if (u.pathname.startsWith('/storage/v1/object/')) { dels.push(u.pathname); return del(init); }
+    return realFetch(url, init);
+  };
+  const t = performance.now();
+  try {
+    reset(); W.now = new RealDate('2026-11-04T09:05:00Z');
+    assert.strictEqual((await tick()).status, 200);
+  } finally { globalThis.fetch = realFetch; }
+  assert.deepStrictEqual(who(), ['dflt'], 'reminders still went out');
+  assert.deepStrictEqual(skips, [], 'nothing marked');
+  return { dels, ms: performance.now() - t };
+}
+await step('round 36: Storage answers 503 → sweep stops after 1 request, marks nothing, reminders go out (BU1)', async () => {
+  assert.strictEqual((await sickSweep(async () => J({ error: 'busy' }, 503))).dels.length, 1);
+});
+await step('round 36: network error → same (BU1)', async () => {
+  assert.strictEqual((await sickSweep(async () => { throw new TypeError('fetch failed'); })).dels.length, 1);
+});
+await step('round 36: slow Storage → sweep stops at the 10 s budget, marks nothing (BU1)', async () => {
+  const slow = (init) => new Promise((ok, no) => {
+    const t = setTimeout(() => ok(J([])), 3000);
+    init.signal && init.signal.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('timeout', 'TimeoutError')); });
+  });
+  const r = await sickSweep(slow);
+  assert.ok(r.dels.length === 4 && r.ms < 12000, JSON.stringify({ n: r.dels.length, ms: Math.round(r.ms) }));   // 3+3+3 с, четвёртый обрезан на 10 с
+});
+await step('round 36: request cap — refusals everywhere stop at 30 requests per tick (BU1)', async () => {
+  const realFetch = globalThis.fetch; let n = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === '/rest/v1/rpc/sc_orphan_files') return J(Array.from({ length: 500 }, (_, i) => 'c/u/g' + i));
+    if (u.pathname.startsWith('/storage/v1/object/')) { n++; return J({ error: 'Invalid key' }, 400); }
+    return realFetch(url, init);
+  };
+  try { reset(); assert.strictEqual((await tick()).status, 200); } finally { globalThis.fetch = realFetch; }
+  assert.strictEqual(n, 30);
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
