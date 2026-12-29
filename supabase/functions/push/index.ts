@@ -105,6 +105,7 @@ function msgBody(x: X, media: Record<string, string>) {
   const t = x.mkind && x.mkind !== "text" ? (media[x.mkind] || "") + (x.text ? " " + x.text : "") : (x.text || "");
   return clip(x.chat ? `${x.name}: ${t}` : t);
 }
+// заголовок поддержки начинается с 🛟: ни имя, ни название группы его содержать не могут (name_reserved, круг 27 BA4)
 const TEXT: Record<string, Record<string, (x: X) => Msg>> = {
   he: {
     test: (x) => ({ title: "בדיקה 🔔", body: "התראות עובדות במכשיר הזה." + (x.delay ? ` (אחרי ${x.delay} שניות)` : ""), tag: "test" }),
@@ -113,7 +114,7 @@ const TEXT: Record<string, Record<string, (x: X) => Msg>> = {
     request: (x) => ({ title: "בקשת חברות 👋", body: `${x.name} רוצה להוסיף אותך לחברים`, tag: "friends" }),
     accepted: (x) => ({ title: "חבר חדש 🤝", body: `${x.name} אישר/ה את בקשת החברות`, tag: "friends" }),
     added: (x) => ({ title: "קבוצה חדשה 👥", body: `הוסיפו אותך לקבוצה «${x.chat || ""}»`, tag: "group" }),
-    message: (x) => ({ title: x.support ? "תמיכה" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 תמונה", file: "📎 קובץ", sticker: "מדבקה" }) }),
+    message: (x) => ({ title: x.support ? "🛟 תמיכה" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 תמונה", file: "📎 קובץ", sticker: "מדבקה" }) }),
     lesson: (x) => ({ title: `שיעור חדש 📚 ${x.sjn?.he || ""}`.trim(), body: x.ls?.he || "", tag: "lesson" }),
     hw: (x) => ({ title: "שיעורי בית 📝", body: x.n === 1 ? `עוד לא סיימת: «${x.hwt?.he || ""}». כשתסיים, לחץ «עשיתי».` : `יש לך ${x.n} שיעורי בית שעוד לא סומנו «עשיתי».`, url: "#/homework", tag: "hw" }),
   },
@@ -124,7 +125,7 @@ const TEXT: Record<string, Record<string, (x: X) => Msg>> = {
     request: (x) => ({ title: "Заявка в друзья 👋", body: `${x.name} хочет добавить тебя в друзья`, tag: "friends" }),
     accepted: (x) => ({ title: "Новый друг 🤝", body: `${x.name} принял(а) твою заявку`, tag: "friends" }),
     added: (x) => ({ title: "Новая группа 👥", body: `Тебя добавили в группу «${x.chat || ""}»`, tag: "group" }),
-    message: (x) => ({ title: x.support ? "Поддержка" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 Фото", file: "📎 Файл", sticker: "Стикер" }) }),
+    message: (x) => ({ title: x.support ? "🛟 Поддержка" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 Фото", file: "📎 Файл", sticker: "Стикер" }) }),
     lesson: (x) => ({ title: `Новый урок 📚 ${x.sjn?.ru || ""}`.trim(), body: x.ls?.ru || "", tag: "lesson" }),
     hw: (x) => ({ title: "Домашнее задание 📝", body: x.n === 1 ? `Ещё не сделано: «${x.hwt?.ru || ""}». Когда закончишь, нажми «Я сделал».` : `Ещё не сделано заданий: ${x.n}. Когда закончишь, нажми «Я сделал».`, url: "#/homework", tag: "hw" }),
   },
@@ -135,7 +136,7 @@ const TEXT: Record<string, Record<string, (x: X) => Msg>> = {
     request: (x) => ({ title: "Friend request 👋", body: `${x.name} wants to add you as a friend`, tag: "friends" }),
     accepted: (x) => ({ title: "New friend 🤝", body: `${x.name} accepted your request`, tag: "friends" }),
     added: (x) => ({ title: "New group 👥", body: `You were added to the group “${x.chat || ""}”`, tag: "group" }),
-    message: (x) => ({ title: x.support ? "Support" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 Photo", file: "📎 File", sticker: "Sticker" }) }),
+    message: (x) => ({ title: x.support ? "🛟 Support" : (x.chat || x.name || ""), body: msgBody(x, { photo: "📷 Photo", file: "📎 File", sticker: "Sticker" }) }),
     lesson: (x) => ({ title: `New lesson 📚 ${x.sjn?.en || ""}`.trim(), body: x.ls?.en || "", tag: "lesson" }),
     hw: (x) => ({ title: "Homework 📝", body: x.n === 1 ? `Not done yet: “${x.hwt?.en || ""}”. When you finish, tap “I did it”.` : `${x.n} homework tasks are not done yet. When you finish, tap “I did it”.`, url: "#/homework", tag: "hw" }),
   },

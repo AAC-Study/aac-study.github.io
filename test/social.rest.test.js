@@ -40,6 +40,7 @@ async function step(name, fn) {
         var a = window.__answers[i];
         if ((!a.method || a.method === method) && new RegExp(a.match).test(path)) {
           if (a.net) return Promise.reject(new TypeError('Failed to fetch'));   // ответ не дошёл
+          if (a.gone && !window.__cur) { window.__cur = Store.auth.current; Store.auth.current = function () { return null; }; }   // вход закрыт (тест вернёт)
           if (a.error) { var e = new Error(a.error.message); e.data = a.error; e.status = a.error.status || 400; return Promise.reject(e); }
           return Promise.resolve(JSON.parse(JSON.stringify(a.value)));
         }
@@ -316,13 +317,16 @@ async function step(name, fn) {
       ['restricted', grp({}, { restricted_until: new Date(Date.now() + 3600e3).toISOString() }), 'g9', 'sc_err_restricted'],
       ['only admins', grp({ only_admins: true }, {}), 'g9', 'sc_err_only_admins'], ['no photos', grp({ p_photos: false }, {}), 'g9', 'sc_err_no_photos'],
       ['not a member', [{ match: '^/rest/v1/chats', value: [] }], 'g9', 'sc_err_not_member'],
-      ['banned', [{ match: '^/rest/v1/profiles\\?select=banned', value: [{ banned: true }] }], 'g9', 'sc_err_banned'],
+      ['signed out everywhere (no second wrong text)', [{ match: '^/rest/v1/chats', gone: true, error: { message: 'JWT', status: 401, code: 'PT401' } }], 'g9', 'sc_err_gone'],
       ['limit / no space', grp({}, {}), 'g9', 'sc_err_upload_limit']];
     for (const [why, ans, chat, code] of cases) {
       await reset([Object.assign({ error: RLS }, up)].concat(ans));
       await page.evaluate(() => Social.invalidate());
-      assert.strictEqual(await tryUp(chat), code, 'old DB ' + why);
+      const got = await tryUp(chat);
+      await page.evaluate(() => { if (window.__cur) { Store.auth.current = window.__cur; window.__cur = null; } });
+      assert.strictEqual(got, code, 'old DB ' + why);
     }
+    assert.strictEqual(await page.evaluate(() => Social.errText({ code: 'sc_err_gone' })), '', 'nothing to toast');
     const t = await page.evaluate(() => ['sc_err_not_friends', 'sc_err_blocked', 'sc_err_upload_rate', 'sc_err_upload_full', 'sc_err_upload_limit', 'sc_err_banned', 'sc_err_no_rights', 'sc_err_restricted', 'sc_err_only_admins', 'sc_err_not_member', 'sc_err_no_photos'].map(c => Social.errText({ code: c })));
     assert.strictEqual(new Set(t).size, t.length, 'each reason has its own text: ' + t.join(' | '));
   });

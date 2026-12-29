@@ -51,7 +51,7 @@
   };
   U.toast = function (text, kind) {
     var box = U.$('#toasts');
-    if (!box) return;
+    if (!box || !text) return;   // пустой текст — сказать нечего
     var t = U.el('div', { class: 'toast' + (kind ? ' toast--' + kind : ''), role: 'status' }, text);
     box.appendChild(t);
     setTimeout(function () { t.classList.add('toast--out'); }, 2600);

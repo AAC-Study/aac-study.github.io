@@ -53,6 +53,24 @@ function note(where, r) { calls++; seen[r.s] = (seen[r.s] || 0) + 1; if (r.s >= 
       // и совсем не объект / лишние ключи
       for (const body of ['[]', '"x"', '1', 'null', '{"zz":1}', '{bad json']) note('RPC ' + p + ' body ' + body, await call('POST', '/rest/v1' + p, body, U.tok));
     }
+    // странные формы jsonb в каждый jsonb-параметр: ключи, которые функции читают, со странными значениями.
+    // Отказ — только своим кодом (sc_err_…/raise), не сырой ошибкой базы (круг 27, BB7). Лимит частоты сбрасываем — он не про это
+    const JKEYS = ['title', 'about', 'bg', 'autodel_scope', 'slow_sec', 'autodel_sec', 'banned_words', 'only_admins', 'p_text', 'p_photos', 'p_files',
+      'p_stickers', 'p_links', 'p_reactions', 'p_add', 'p_pin', 'p_info', 'info', 'delete', 'ban', 'add', 'pin', 'promote', 'name', 'invite',
+      'type', 'text', 'images', 'email', 'hwRemind', 'nickStyle', 'msgStyle', 'zz'];
+    const JODD = [null, '', 'x', -1, 0, 1.5, 1e300, '9223372036854775808', true, false, [], [null], ['x', 1], {}, { a: [1] }, 'a'.repeat(5000), 'x\u0000y', '\u202Eabc', deep(50), 'infinity'];
+    // 22P05: \u0000 в JSON отклоняет сам PostgreSQL на входе, до функции — ничего не записано
+    const rawErr = (r) => r.s >= 400 && r.s < 500 && r.j && typeof r.j === 'object' && r.j.code && !/^(P0001|42501|PT\d+|PGRST\d+|42883|22P05)$/.test(String(r.j.code));
+    let jn = 0;
+    for (const p of rpcs) {
+      const props = ((((api.paths[p].post || {}).parameters || []).find((x) => x.in === 'body') || {}).schema || {}).properties || {};
+      for (const k of Object.keys(props).filter((x) => (props[x].format || props[x].type) === 'jsonb')) for (const jk of JKEYS) for (const v of JODD) {
+        if (jn++ % 15 === 0) await call('DELETE', '/rest/v1/sc_rate?user_id=eq.' + U.id, null, SK);
+        const args = {}; Object.keys(props).forEach((x) => { args[x] = goodFor(p, x, props[x].format || props[x].type); }); args[k] = { [jk]: v };
+        const r = await call('POST', '/rest/v1' + p, args, U.tok), w = 'JSONB ' + p + ' ' + k + '.' + jk + '=' + JSON.stringify(v).slice(0, 30);
+        note(w, r); if (rawErr(r)) bad.push(w + ' → raw ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 140));
+      }
+    }
     // столбцы, которые сайт пишет сам
     const writes = [
       ['POST', '/rest/v1/messages', (v) => ({ chat_id: grp, body: v })], ['POST', '/rest/v1/messages', (v) => ({ chat_id: v, body: 'x' })],

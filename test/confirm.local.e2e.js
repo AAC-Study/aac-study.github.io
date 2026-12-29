@@ -1,7 +1,7 @@
 /* Ссылка из письма «подтверди почту», которую не довели до конца (круг 26, K8/K9). Каждый путь — в браузере, на ЛОКАЛЬНОМ
    стеке (сайт с локальным config.js, Supabase на 127.0.0.1, почта в Mailpit), никогда не настоящий проект:
    SITE=http://127.0.0.1:8800/index.html PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/confirm.local.e2e.js
-   K8: подтвердил в другом браузере — нейтральное имя из начала почты; в своём — имя, введённое при регистрации.
+   K8: подтвердил в другом браузере — нейтральное «User xxxx» (не из почты); в своём — имя, введённое при регистрации.
    K9: «Нет», брошенная ссылка, старая ссылка, второй вариант Gmail — сразу «Забыли пароль» со своей причиной, без «отправить ещё раз». */
 'use strict';
 const { chromium } = require('playwright');
@@ -74,11 +74,11 @@ const follow = async (url) => (await fetch(url, { redirect: 'manual' })).headers
       await signup(A.p, 'Свой Ник', em); await open(A.p, await follow(await linkOf(em))); await setPass(A.p);
       await A.p.waitForTimeout(800); assert.strictEqual(nameOf(em), 'Свой Ник'); await A.ctx.close();
     });
-    await step('K8 other browser: neutral name from the email start (sign-up name is not used)', async () => {
+    await step('K8 other browser: neutral «User xxxx», not from the address (sign-up name is not used; round 27)', async () => {
       const A = await browser(), B = await browser(), em = 'k8other' + N + '@test.local';
       await signup(A.p, 'Чужое Имя', em); await open(B.p, await follow(await linkOf(em)));
       await B.p.click('.auth-link-btns .btn--primary'); await setPass(B.p);
-      assert.strictEqual(nameOf(em), 'k8other' + N); await A.ctx.close(); await B.ctx.close();
+      assert.ok(/^User [0-9a-f]{4}$/.test(nameOf(em)), nameOf(em)); await A.ctx.close(); await B.ctx.close();
     });
     let usedLink, emNo;
     await step('K9 «No» on the confirm question → «Forgot password» with why, email filled', async () => {

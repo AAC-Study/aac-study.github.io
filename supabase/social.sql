@@ -866,6 +866,21 @@ begin
   exception when others then raise notice 'bidi cleanup skipped: %', sqlerrm;
   end;
 end $$;
+-- имена и названия, сохранённые до запрета «Поддержки» и похожих на имя админа (круги 26–27, BA5): нейтральные.
+-- Админов сайта не трогаем. Ошибка — не роняет установку
+do $$
+declare n int;
+begin
+  begin
+    update public.profiles p set name = 'User ' || left(p.id::text, 4)
+      where p.role <> 'admin' and (public.name_reserved(p.name) or exists(select 1 from public.profiles a where a.role = 'admin' and a.id <> p.id
+                                    and public.name_look(a.name) = public.name_look(p.name) and public.name_look(a.name) <> ''));
+    get diagnostics n = row_count; if n > 0 then raise notice 'names: % profile(s) renamed to User xxxx', n; end if;
+    update public.chats set title = 'Group' where kind = 'group' and public.name_reserved(title);
+    get diagnostics n = row_count; if n > 0 then raise notice 'names: % group(s) renamed to Group', n; end if;
+  exception when others then raise notice 'reserved name cleanup skipped: %', sqlerrm;
+  end;
+end $$;
 
 -- служебная строка в чат
 create or replace function public.sc_system(p_chat uuid, p_actor uuid, p_event text, p_target uuid) returns void
@@ -1174,6 +1189,7 @@ declare me uuid := public.sc_uid(); k text; w text[];
                            'only_admins','slow_sec','autodel_sec','autodel_scope','banned_words'];
 begin
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
+  perform public.sc_rate_take('gupd', 20, 2);   -- правки группы по кругу (круг 27, BA1)
   if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["int",0,86400],"autodel_sec":["int",0,31622400],
       "banned_words":["array"],"only_admins":["boolean"],"p_text":["boolean"],"p_photos":["boolean"],"p_files":["boolean"],"p_stickers":["boolean"],
       "p_links":["boolean"],"p_reactions":["boolean"],"p_add":["boolean"],"p_pin":["boolean"],"p_info":["boolean"]}') then raise exception 'sc_err_generic'; end if;
@@ -1207,11 +1223,12 @@ begin
          > (select public.sc_level(xp) from public.profiles where id = me) then
     raise exception 'sc_err_locked';
   end if;
+  if p_patch->>'autodel_scope' is not null and p_patch->>'autodel_scope' not in ('all', 'except_admins') then raise exception 'sc_err_generic'; end if;   -- BB7
   if p_patch ? 'banned_words' then
     if exists(select 1 from jsonb_array_elements(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) x
               where jsonb_typeof(x) <> 'string') then raise exception 'sc_err_generic'; end if;
     select coalesce(array_agg(distinct left(btrim(x), 40)), '{}') into w
-      from jsonb_array_elements_text(p_patch->'banned_words') x where btrim(x) <> '';
+      from jsonb_array_elements_text(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) x where btrim(x) <> '';   -- null — пустой список (BB7)
   end if;
   update public.chats set
     title = case when p_patch ? 'title' then btrim(p_patch->>'title') else title end,
@@ -1239,6 +1256,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); other uuid;
 begin
   if not public.sc_can(p_chat, me, 'pin') then raise exception 'sc_err_no_rights'; end if;
+  perform public.sc_rate_take('pin', 20, 2);   -- закреп по кругу не должен молотить базу (круг 27, BA1)
   -- в личке — только пока друзья и никто никого не заблокировал (круг 3)
   if exists(select 1 from public.chats where id = p_chat and kind = 'direct') then
     select user_id into other from public.chat_members where chat_id = p_chat and user_id <> me limit 1;
@@ -1429,7 +1447,7 @@ begin
     if exists(select 1 from public.profiles where id = u and banned) then raise exception 'sc_err_banned' using errcode = '42501'; end if;
     if not public.quota_take(u, 'avatar_up', 1, 20, interval '1 hour') then raise exception 'sc_err_upload_rate' using errcode = '42501'; end if;
     if (select count(*) from storage.objects o where o.bucket_id = 'avatars' and (storage.foldername(o.name))[1] = u::text) >= 5 then
-      raise exception 'sc_err_upload_rate' using errcode = '42501';
+      raise exception 'sc_err_avatar_many' using errcode = '42501';
     end if;
   elsif new.bucket_id = 'chat' then
     u := public.sc_try_uuid((storage.foldername(new.name))[2]);
@@ -1617,14 +1635,18 @@ begin
 end $$;
 
 -- ---------- общий предел на человека (круг 26, K6) ----------
--- Всё, что человек хранит в базе (сообщения, черновики, отчёты, реакции, профиль с prefs, свои группы, устройства),
--- — одним счётчиком 'store', не больше 50 МБ (файлы — отдельно, 300 МБ в Storage, как раньше). И перезапись по кругу
--- (черновики, профиль, группа) — не больше 1 ГБ записи в сутки (это ~3000 сохранений большого рисунка) ('write_day', AM1). Dashboard/служба только считаются.
+-- Всё, что человек хранит в базе (сообщения, черновики, реакции, профиль с prefs, свои группы, устройства),
+-- — одним счётчиком 'store', не больше 50 МБ (файлы — отдельно, 300 МБ в Storage; отчёты о проблемах — свой предел).
+-- И запись по кругу (черновики, профиль, группа; вставка тоже — иначе «удалить и вставить» обходило) — не больше 1 ГБ
+-- в сутки ('write_day', AM1). Платит только тот, кто пишет: чужая запись (закреп участника, last_msg_at от сообщения)
+-- владельцу не мешает (круг 27, BA1). Служебные столбцы (last_msg_at, xp, last_seen…) не считаем. Dashboard/служба только считаются.
 create or replace function public.zz_store_acct() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 -- pub_prefs в profiles вычисляется после BEFORE-триггеров (здесь ещё пустой) — не считаем: он копия части prefs
 declare col text := tg_argv[0]; un uuid; uo uuid; bn bigint := 0; bo bigint := 0; me uuid := auth.uid();
+  sys text[] := array['pub_prefs', 'last_msg_at', 'last_seen', 'xp', 'banned', 'confirmed', 'role'];
 begin
+  if tg_op = 'UPDATE' and (to_jsonb(new) - sys) = (to_jsonb(old) - sys) then return new; end if;   -- только служебное
   if tg_op <> 'DELETE' then un := public.sc_try_uuid(to_jsonb(new)->>col); bn := octet_length((to_jsonb(new) - 'pub_prefs')::text); end if;
   if tg_op <> 'INSERT' then uo := public.sc_try_uuid(to_jsonb(old)->>col); bo := octet_length((to_jsonb(old) - 'pub_prefs')::text); end if;
   -- upsert (черновик, смена реакции): строка уже есть — посчитает триггер UPDATE
@@ -1637,20 +1659,22 @@ begin
   end if;
   if un is not null and (un is distinct from uo or bn > bo) then
     if not public.quota_take(un, 'store', case when un is distinct from uo then bn else bn - bo end,
-                             case when me is null then 9000000000000000000 else 50000000 end, interval '1000 years') then
+                             case when me is distinct from un then 9000000000000000000 else 50000000 end, interval '1000 years') then
       raise exception 'sc_err_store_full';
     end if;
   end if;
-  if tg_op = 'UPDATE' and me is not null and un is not null and tg_table_name in ('drafts', 'profiles', 'chats')
-     and not public.quota_take(un, 'write_day', bn, 1000000000, interval '1 day') then
+  if tg_op <> 'DELETE' and me is not null and tg_table_name in ('drafts', 'profiles', 'chats')
+     and not public.quota_take(me, 'write_day', bn, 1000000000, interval '1 day') then
     raise exception 'sc_err_write_budget';
   end if;
+  if tg_op = 'DELETE' and tg_table_name = 'profiles' then delete from public.sc_quota where user_id = old.id; end if;   -- аккаунт удалён
   return case when tg_op = 'DELETE' then old else new end;
 end $$;
 do $t$
 declare x text[];
 begin
-  foreach x slice 1 in array array[['messages', 'sender_id'], ['drafts', 'user_id'], ['issues', 'user_id'], ['reactions', 'user_id'],
+  drop trigger if exists zz_store_acct on public.issues;   -- у отчётов свой предел, удалить их человек не может (BB6)
+  foreach x slice 1 in array array[['messages', 'sender_id'], ['drafts', 'user_id'], ['reactions', 'user_id'],
                                    ['profiles', 'id'], ['chats', 'owner_id'], ['push_subs', 'user_id']] loop
     execute format('drop trigger if exists zz_store_acct on public.%I', x[1]);
     execute format('create trigger zz_store_acct before insert or update or delete on public.%I for each row execute function public.zz_store_acct(%L)', x[1], x[2]);
@@ -1661,7 +1685,6 @@ insert into public.sc_quota(user_id, kind, n, win)
   select u, 'store', sum(b), now() from (
     select sender_id u, octet_length(to_jsonb(m)::text) b from public.messages m where sender_id is not null
     union all select user_id, octet_length(to_jsonb(d)::text) from public.drafts d
-    union all select user_id, octet_length(to_jsonb(i)::text) from public.issues i where user_id is not null
     union all select user_id, octet_length(to_jsonb(r)::text) from public.reactions r
     union all select id, octet_length((to_jsonb(p) - 'pub_prefs')::text) from public.profiles p
     union all select owner_id, octet_length(to_jsonb(c)::text) from public.chats c where owner_id is not null

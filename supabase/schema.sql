@@ -82,18 +82,24 @@ create or replace function public.name_key(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
   select translate(lower(regexp_replace(normalize(coalesce(p, ''), NFKD),
     '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u0300-\u036F\u0483-\u0489\u0591-\u05C7\u0600-\u0605\u0610-\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u070F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u1AB0-\u1AFF\u1DC0-\u1DFF\u2000-\u200F\u2028-\u202F\u205F-\u206F\u20D0-\u20FF\u2800\u3000\u3164\uFE00-\uFE0F\uFE20-\uFE2F\uFEFF\uFFA0\uFFF0-\uFFFB\U000110BD\U000110CD\U0001BCA0-\U0001BCA3\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]+', '', 'g')),
-    'авекмнорстухѕіјԁԛԝүһӏɡοανρτικχυεβ', 'abekmhopctyxsijdqwyhlgoavptikxueb');
+    'авекмнорстухѕіјԁԛԝүһӏɡοανρτικχυεβսօոհπ', 'abekmhopctyxsijdqwyhlgoavptikxuebuonhп');
 $$;
 -- письмо справа налево «переворачивает» имя на экране («отчёт<RLO>fdp.exe» выглядит как «отчётexe.pdf»): одна проверка для всего,
 -- что показывается как имя или название — ник, название и описание группы, имя файла (круг 19, AM3)
 create or replace function public.has_bidi(p text) returns boolean
 language sql immutable as $$ select coalesce(p ~ '[\u202A-\u202E\u2066-\u2069]', false) $$;
--- «Поддержка/Support/תמיכה» (похожими буквами, со знаками и цифрами вокруг) — только у чата поддержки: иначе пуш от такого
--- имени или группы выглядел как от поддержки (круг 26, K1/AY3). Если база не знает букв (не UTF-8) — ничего не запрещаем.
+-- имя «на вид» без знаков и символов («Тест Админ!» = «Тест-Админ» = «Тест Админ»); цифры остаются (круг 27, BA4).
+-- Диапазоны перечислены явно: не зависит от того, знает ли база буквы (локаль)
+create or replace function public.name_look(p text) returns text
+language sql immutable set search_path = public, pg_temp as $$
+  select regexp_replace(public.name_key(p), '[!-/:-@\[-`{-~\u00A1-\u00BF\u00D7\u00F7\u02B0-\u02FF\u0374\u037E\u0387\u055A-\u055F\u0589\u058A\u05BE\u05C0\u05C3\u05C6\u05F3\u05F4\u2010-\u2027\u2030-\u205E\u20A0-\u20CF\u2100-\u214F\u2190-\u23FF\u2460-\u27BF\u2900-\u2BFF\u3001-\u303F\uFE30-\uFE6F\U0001F000-\U0001FAFF]+', '', 'g');
+$$;
+-- «Поддержка/Support/תמיכה» внутри имени или названия (похожими буквами, цифрами вместо букв, со знаками: «П0ддержка»,
+-- «Техподдержка», «Support Team», «Sսpport™») — только у чата поддержки; и значок поддержки 🛟 тоже (круг 26 K1, круг 27 BA4)
 create or replace function public.name_reserved(p text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
-  select regexp_replace(public.name_key(p), '[^[:alpha:]]+', '', 'g')
-         in (public.name_key('поддержка'), public.name_key('support'), public.name_key('תמיכה'));
+  select position('🛟' in coalesce(p, '')) > 0 or exists(select 1 from (select translate(public.name_look(p), '0134578', 'oleastb') s) x
+    where position(public.name_key('поддержк') in x.s) > 0 or position('support' in x.s) > 0 or position(public.name_key('תמיכ') in x.s) > 0);
 $$;
 create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
@@ -102,17 +108,18 @@ language sql stable security definer set search_path = public, pg_temp as $$
      and not public.name_reserved(p_name)
      and regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
      and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
-                    and public.name_key(a.name) = public.name_key(p_name));
+                    and public.name_look(a.name) = public.name_look(p_name) and public.name_look(a.name) <> '');
 $$;
 revoke execute on function public.name_ok(text, uuid) from public, anon, authenticated;
-revoke execute on function public.name_reserved(text) from public, anon, authenticated;
+revoke execute on function public.name_reserved(text), public.name_look(text) from public, anon, authenticated;
 
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.profile_name(p_meta jsonb, p_email text, p_id uuid) returns text
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare nm text; base text;
 begin
-  nm := left(coalesce(nullif(trim(p_meta->>'name'), ''), split_part(p_email, '@', 1)), 64);
+  -- без имени — нейтральное «User xxxx», не из почты: начало адреса (с +меткой) видели бы все (круг 27, BA3/BB2)
+  nm := left(coalesce(nullif(trim(p_meta->>'name'), ''), 'User ' || left(p_id::text, 4)), 64);
   -- имя не подошло — регистрацию не ломаем: «имя (2)», без невидимых символов (часть почты не показываем другим)
   if not public.name_ok(nm, p_id) then
     base := btrim(regexp_replace(nm, '[\u0001-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\U000E0000-\U000E0FFF]+', '', 'g'));
@@ -190,7 +197,7 @@ create or replace function public.handle_user_confirmed() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if old.email_confirmed_at is null and new.email_confirmed_at is not null then
-    -- по ссылке из письма: имя из регистрации мог ввести не хозяин почты (Y1) — ставим нейтральное из начала почты.
+    -- по ссылке из письма: имя из регистрации мог ввести не хозяин почты (Y1) — ставим нейтральное «User xxxx».
     -- Браузер, где регистрировались, после пароля сам вернёт введённое там имя (W4); хозяин меняет имя в настройках (круг 26, K8)
     update public.profiles set confirmed = true,
            name = public.profile_name(case when old.confirmation_sent_at is not null or old.invited_at is not null
@@ -457,8 +464,10 @@ begin
   -- причина — своим кодом, как в чате (круг 26, K7)
   if not public.me_ok() then raise exception 'sc_err_banned' using errcode = '42501'; end if;
   if (select count(*) from storage.objects o where o.bucket_id = 'avatars'
-        and (storage.foldername(o.name))[1] = auth.uid()::text) >= 5
-     or (select count(*) from storage.objects o where o.bucket_id = 'avatars'
+        and (storage.foldername(o.name))[1] = auth.uid()::text) >= 5 then
+    raise exception 'sc_err_avatar_many' using errcode = '42501';   -- 5 лежат: старые убираются сами (свой текст, BA7)
+  end if;
+  if (select count(*) from storage.objects o where o.bucket_id = 'avatars'
         and (storage.foldername(o.name))[1] = auth.uid()::text and o.created_at > now() - interval '1 hour') >= 20 then
     raise exception 'sc_err_upload_rate' using errcode = '42501';
   end if;
