@@ -149,6 +149,18 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
       assert.ok(d.s === 200 && Array.isArray(d.j) && d.j.length === 1, 'owner removes it: ' + JSON.stringify(d.j));
       assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(pth)), '0');
     });
+    // BR2: выгнанный не стирает через Storage файл своего живого сообщения; свой файл без сообщения — стирает
+    await step('kicked member cannot delete the file of his live message; his file with no message he can (BR2)', async () => {
+      const live = grp + '/' + V.id + '/br2-' + N + '.jpg', lone = grp + '/' + V.id + '/br2l-' + N + '.jpg';
+      for (const pth of [live, lone]) assert.strictEqual((await call('POST', '/storage/v1/object/chat/' + pth, JPG, V.tok, { 'Content-Type': 'image/jpeg' })).s, 200);
+      const m = (await call('POST', '/rest/v1/messages?select=id', { chat_id: grp, kind: 'photo', media_path: live }, V.tok, { Prefer: 'return=representation' })).j;
+      assert.ok(Array.isArray(m) && m[0], JSON.stringify(m));
+      sql("delete from public.sc_rate");
+      assert.strictEqual((await call('POST', '/rest/v1/rpc/sc_member_action', { p_chat: grp, p_user: V.id, p_action: 'kick', p_until: null, p_rights: {} }, E.tok)).s, 200);
+      const d = await call('DELETE', '/storage/v1/object/chat', { prefixes: [live, lone] }, V.tok);
+      assert.deepStrictEqual((Array.isArray(d.j) ? d.j : []).map((x) => x.name), [lone], 'only the file with no message: ' + JSON.stringify(d.j));
+      assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(live)), '1', 'evidence stays');
+    });
     await step('own upload through Storage is still counted (Storage writes the file without the user: BE2 skip must not hit it)', async () => {
       const r = await call('POST', '/storage/v1/object/avatars/' + E.id + '/own.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
       assert.strictEqual(r.s, 200, JSON.stringify(r.j));

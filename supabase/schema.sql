@@ -380,6 +380,12 @@ create policy "issues: reporter sees own" on public.issues for select to authent
 drop policy if exists "issues: admin reads" on public.issues;
 create policy "issues: admin reads" on public.issues for select to authenticated
   using (exists(select 1 from public.profiles p where p.id = auth.uid() and p.role = 'admin'));
+-- ручная заявка — та, что человек написал сам (форма «Сообщить о проблеме» на сайте и на экране входа). Новый ручной вид — добавить сюда
+create or replace function public.issue_manual(p jsonb) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select coalesce(jsonb_typeof(p) = 'object' and p->>'type' = any(array['user', 'guest']), false);
+$$;
+revoke execute on function public.issue_manual(jsonb) from public, anon, authenticated;
 -- список для админа: без картинок и html (было ~36 МБ за раз), одно сообщение — целиком (круг 3)
 create or replace function public.admin_issues(p_id bigint default null) returns json
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -389,27 +395,28 @@ begin
     return (select row_to_json(x) from (select i.id, i.info, i.resolved, i.created_at, p.name as who
       from public.issues i left join public.profiles p on p.id = i.user_id where i.id = p_id) x);
   end if;
-  -- нерешённые ручные заявки — первыми и никогда не прячем (на них приходит пуш, BO1); дальше нерешённые, потом решённые.
-  -- Автоматические ошибки — не больше 5 самых новых от одного человека, hidden — сколько ещё скрыто: иначе один аккаунт
+  -- ручные заявки (issue_manual: и вошедших, и гостей) никогда не прячем, нерешённые — первыми (на них приходит пуш, BO1, BQ1);
+  -- дальше нерешённые, потом решённые. Автоматические ошибки — не больше 5 самых новых от одного человека,
+  -- hidden — сколько ещё нерешённых скрыто: иначе один аккаунт
   -- вытеснял из 200 все чужие (BM1). Человек — это user_id; гость — адрес и email; ни того, ни другого — заявка сама по себе (BO2)
   return (select coalesce(json_agg(to_jsonb(x) - 'ord' order by x.ord), '[]'::json) from (
     -- без html, картинок и любых полей длиннее 2 КБ (сообщение пишет кто угодно, поля любые); heavy — догрузить целиком
     select i.id, l.info, i.resolved, i.created_at, p.name as who, l.info is distinct from i.info as heavy,
       case when jsonb_typeof(i.info) = 'object' and i.info ? 'images' then case when jsonb_typeof(i.info->'images') = 'array' then jsonb_array_length(i.info->'images') else 0 end end as img_n,
-      case when not i.pin and i.rn = 1 and i.n > 5 then i.n - 5 end as hidden,
-      row_number() over (order by i.pin desc, i.resolved, i.created_at desc, i.id desc) as ord
-    from (select i.*, row_number() over w as rn, count(*) over (partition by i.who_key, i.pin) as n from
-            (select i.*, coalesce(jsonb_typeof(i.info) = 'object' and i.info->>'type' = 'user' and not i.resolved, false) as pin,
+      case when not i.man and i.rn = 1 and i.nu > 5 then i.nu - 5 end as hidden,
+      row_number() over (order by (i.man and not i.resolved) desc, i.resolved, i.created_at desc, i.id desc) as ord
+    from (select i.*, row_number() over w as rn, count(*) filter (where not i.resolved) over (partition by i.who_key, i.man) as nu from
+            (select i.*, public.issue_manual(i.info) as man,
                     case when i.user_id is not null then 'u:' || i.user_id
                          when i.src is not null then 'g:' || i.src || ':' || coalesce(case when jsonb_typeof(i.info) = 'object' then i.info->>'email' end, '')
                          else 'i:' || i.id end as who_key
                from public.issues i) i
-          window w as (partition by i.who_key, i.pin order by i.resolved, i.created_at desc, i.id desc)) i
+          window w as (partition by i.who_key, i.man order by i.resolved, i.created_at desc, i.id desc)) i
     left join public.profiles p on p.id = i.user_id
     cross join lateral (select case when jsonb_typeof(i.info) = 'object'
         then (select coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) from jsonb_each(i.info) e where e.key not in ('html', 'images') and octet_length(e.value::text) <= 2000)
         when octet_length(i.info::text) <= 2000 then i.info end as info) l
-    where i.pin or i.rn <= 5
+    where i.man or i.rn <= 5
     order by ord limit 200) x);
 end $$;
 drop policy if exists "issues: admin deletes" on public.issues;

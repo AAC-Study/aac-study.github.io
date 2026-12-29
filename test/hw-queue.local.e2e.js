@@ -92,6 +92,14 @@ const HW = 'sql-2026-10-29-ptiha';
       assert.deepStrictEqual(await qv(), [null], 'not queued');
       await p.unroute('**/rest/v1/hw_done?on_conflict*');
     });
+    await step('an old-format queue entry (true/false) is converted once and keeps its time (round 34, BQ2)', async () => {
+      await p.evaluate(() => { const k = Object.keys(localStorage).find((x) => /^hw_q:/.test(x));   // есть с прошлых шагов
+        localStorage.setItem(k, JSON.stringify({ 'nope-hw-x': true })); });
+      const at = async () => { await p.reload(); await open(); await p.waitForTimeout(800);
+        return p.evaluate(() => { const k = Object.keys(localStorage).find((x) => /^hw_q:/.test(x)); const v = JSON.parse(localStorage.getItem(k))['nope-hw-x']; return v && v.on === true ? v.at : null; }); };
+      const a1 = await at(), a2 = await at();
+      assert.ok(typeof a1 === 'number' && a1 === a2, 'saved once, same time: ' + a1 + ' ' + a2);
+    });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
     await ctx.close();
   } finally {

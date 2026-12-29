@@ -96,11 +96,12 @@
      Запись очереди — {on, at}: стираем только ту, что отправляли (новее — остаётся); старше 14 дней — забываем */
   function qkey() { var u = me(); return 'hw_q:' + (u ? u.id : '-'); }
   function queued() {
-    var q = U.storage.get(qkey(), {}) || {}, out = {};
+    var q = U.storage.get(qkey(), {}) || {}, out = {}, changed = false;
     Object.keys(q).forEach(function (id) {
-      var v = q[id] && typeof q[id] === 'object' ? q[id] : { on: !!q[id], at: Date.now() };   // старый вид: true/false
-      if (Date.now() - v.at < 14 * 864e5) out[id] = v;
+      var v = q[id] && typeof q[id] === 'object' ? q[id] : (changed = true, { on: !!q[id], at: Date.now() });   // старый вид true/false — переводим один раз
+      if (Date.now() - v.at < 14 * 864e5) out[id] = v; else changed = true;
     });
+    if (changed) U.storage.set(qkey(), out);   // иначе отметка времени новая при каждом чтении: не совпадала и не старела (BQ2)
     return out;
   }
   function queue(id, v) { var q = queued(); if (v) q[id] = v; else delete q[id]; U.storage.set(qkey(), q); }

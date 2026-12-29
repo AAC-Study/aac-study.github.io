@@ -1500,11 +1500,18 @@ $$;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text
     and public.sc_can_upload(public.sc_try_uuid((storage.foldername(name))[1])) and public.sc_chat_path_free(name));
--- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12)
+-- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12).
+-- Файл живого сообщения — только с правами sc_delete_message: участник чата и своё сообщение, или админ с правом «удалять»;
+-- выгнанный не сотрёт своё отправленное фото, оставив сломанную картинку (BR2). Файл без сообщения — автор, как раньше
 create or replace function public.sc_file_del_ok(p_name text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select public.sess_ok() and ((storage.foldername(p_name))[2] = auth.uid()::text
-      or coalesce(public.sc_can(public.sc_try_uuid((storage.foldername(p_name))[1]), auth.uid(), 'delete'), false));
+  select public.sess_ok() and case
+    when exists(select 1 from public.messages m where m.media_path = p_name and not m.deleted and (m.expires_at is null or m.expires_at > now()))
+      then exists(select 1 from public.messages m join public.chat_members k on k.chat_id = m.chat_id and k.user_id = auth.uid()
+                  where m.media_path = p_name and not m.deleted and (m.expires_at is null or m.expires_at > now())
+                    and (m.sender_id = auth.uid() or coalesce(public.sc_can(m.chat_id, auth.uid(), 'delete'), false)))
+    else (storage.foldername(p_name))[2] = auth.uid()::text
+      or coalesce(public.sc_can(public.sc_try_uuid((storage.foldername(p_name))[1]), auth.uid(), 'delete'), false) end;
 $$;
 revoke execute on function public.sc_file_del_ok(text) from public, anon;
 grant execute on function public.sc_file_del_ok(text) to authenticated;

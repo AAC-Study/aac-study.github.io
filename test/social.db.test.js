@@ -1888,15 +1888,18 @@ step('round 32/33: admin list per sender, manual reports never hidden (BM1, BO1,
   admin(R + "insert into public.issues(user_id, info) select null, '{\"error\":\"gone\"}' from generate_series(1, 6)");
   const rid = admin(R + "insert into public.issues(user_id, info, resolved) values (" + q(x) + ", '{\"type\":\"user\",\"text\":\"done\"}', true) returning id");
   const list = JSON.parse(ok(A, "select public.admin_issues()"));
-  assert.deepStrictEqual(list.slice(0, 2).map((r) => String(r.id)), [fid, oman], 'unresolved manual reports first');
+  const man = (r) => !r.resolved && (r.info.type === 'user' || r.info.type === 'guest');
+  const firstAuto = list.findIndex((r) => !man(r));
+  assert.ok(firstAuto === 12 && list.slice(0, 12).every(man), 'unresolved manual reports first (2 users + 10 guests): ' + firstAuto);
+  assert.ok([fid, oman].every((id) => list.some((r) => String(r.id) === id)));
   const mine = list.filter((r) => r.who === 'R32 o' && r.info.error);
   assert.strictEqual(mine.length, 5, 'at most 5 automatic errors from one sender');
   assert.strictEqual(mine[0].hidden, 7, 'newest error row says how many are hidden: ' + JSON.stringify(mine[0]));
   assert.ok(list.filter((r) => r.who === 'R32 o').every((r) => r === mine[0] || r.hidden == null));
-  assert.strictEqual(list.filter((r) => r.info.type === 'guest' && !r.info.email).length, 5, 'guests from one address and no email: 5');
+  assert.strictEqual(list.filter((r) => r.info.type === 'guest' && !r.info.email).length, 7, 'guest reports are manual: all 7 shown (BQ1)');
   assert.strictEqual(list.filter((r) => r.info.type === 'guest' && r.info.email).length, 3, 'same address, other emails: each shown');
   assert.strictEqual(list.filter((r) => r.info.error === 'gone').length, 6, 'no person, no address: never grouped');
-  assert.ok(list.every((r) => r.hidden == null || r.hidden === 7 || r.hidden === 2), JSON.stringify(list.map((r) => r.hidden)));
+  assert.ok(list.every((r) => r.hidden == null || r.hidden === 7), JSON.stringify(list.map((r) => r.hidden)));
   assert.strictEqual(String(list[list.length - 1].id), rid, 'resolved after the unresolved');
   assert.ok(!('ord' in list[0]), 'no helper fields');
   admin("delete from public.issues");
@@ -1942,6 +1945,34 @@ step('round 32/33: admin list per sender, manual reports never hidden (BM1, BO1,
   assert.ok(/sc_err_rate/.test(e) && /HINT:\s+\d+/.test(e), 'rate code and hint kept: ' + e);
   assert.ok(Number(admin("select count(*) from pg_proc where position('aac_k4_guard' in prosrc) > 0")) >= 30, 'site functions guarded');
   assert.strictEqual(admin("select count(*) from pg_proc where prosrc like '%aac_k4_guard%aac_k4_guard%aac_k4_guard%'"), '0', 'not wrapped twice');
+});
+step('round 34: guest reports are manual too (BQ1); a kicked member cannot delete the file of his live message (BR2)', function () {
+  const R = "set session_replication_role = replica; ";
+  admin("delete from public.issues");
+  // 7 гостевых ручных с одного адреса и email — все видны, впереди 12 новых авто-ошибок; hidden — только нерешённые
+  admin(R + "insert into public.issues(user_id, info, src, created_at) select null, '{\"type\":\"guest\",\"text\":\"g\",\"email\":\"z@x.y\"}', 'ip34', now() - interval '3 days' - g * interval '1 minute' from generate_series(1, 7) g");
+  admin(R + "insert into public.issues(user_id, info, src) select null, '{\"error\":\"auto\",\"email\":\"z@x.y\"}', 'ip34' from generate_series(1, 300)");
+  admin(R + "insert into public.issues(user_id, info, src, resolved) select null, '{\"error\":\"old\",\"email\":\"z@x.y\"}', 'ip34', true from generate_series(1, 4)");
+  const list = JSON.parse(ok(A, "select public.admin_issues()"));
+  assert.deepStrictEqual(list.slice(0, 7).map((r) => r.info.type), Array(7).fill('guest'), 'guest manual reports first, all 7');
+  const autos = list.filter((r) => r.info.error === 'auto');
+  assert.strictEqual(autos.length, 5);
+  assert.strictEqual(autos[0].hidden, 295, 'only unresolved autos counted: ' + autos[0].hidden);
+  assert.strictEqual(list.filter((r) => r.info.error === 'old').length, 0, 'resolved autos behind the unresolved ones of the same person');
+  assert.strictEqual(admin("select public.issue_manual('{\"type\":\"user\"}') and public.issue_manual('{\"type\":\"guest\"}') and not public.issue_manual('{\"type\":\"checker_unparsed\"}') and not public.issue_manual('\"x\"')"), 't');
+  admin("delete from public.issues");
+  // BR2: файл живого сообщения — права как у sc_delete_message; файл без сообщения — автор может
+  const o = newUser('R34 o'), k = newUser('R34 k');
+  befriend(o, k); admin("delete from public.sc_rate");
+  const g = ok(o, rpc('sc_create_group', "'R34', array[" + q(k) + "]::uuid[]"));
+  const live = g + '/' + k + '/live.jpg', lone = g + '/' + k + '/lone.jpg';
+  admin("insert into storage.objects(bucket_id, name) values ('chat', " + q(live) + "), ('chat', " + q(lone) + ")");
+  ok(k, "insert into public.messages(chat_id, kind, media_path) values (" + q(g) + ", 'photo', " + q(live) + ")");
+  const del = (u, n) => ok(u, "select set_config('request.method', 'DELETE', false) \\g /dev/null\ndelete from storage.objects where name = " + q(n) + " returning name");
+  ok(o, rpc('sc_member_action', q(g) + ", " + q(k) + ", 'kick', null, '{}'"));
+  assert.strictEqual(del(k, live), '', 'kicked: cannot delete the file of his live message');
+  assert.strictEqual(del(k, lone), lone, 'own file with no message: still deletable');
+  assert.strictEqual(del(o, live), live, 'owner (delete right): can');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
