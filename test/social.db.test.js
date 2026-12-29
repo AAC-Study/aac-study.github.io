@@ -1375,6 +1375,35 @@ step('AM2 banned words seen "as it looks"; AM3 no bidi controls in file name, gr
   fails(x, "select public.sc_react(999999999, '👍')", 'sc_err_not_member');
   assert.strictEqual(ok(m, "select public.sc_react(" + mid + ", '👍')"), 'added');
 });
+step('AQ1 chat file path is single-use (no swap under a sent message); AQ2 re-request after decline is quiet for 7 days', function () {
+  const o = newUser('AQ own'), m = newUser('AQ mem');
+  befriend(o, m);
+  const g = ok(o, "select public.sc_create_group('AQ group', array[" + q(m) + "]::uuid[])");
+  const p = g + '/' + m + '/1-aq.pdf', ins = (path) => as(m, "insert into storage.objects(bucket_id, name) values ('chat', " + q(path) + ")");
+  admin('delete from public.sc_rate');
+  assert.ok(ins(p).ok, 'fresh path uploads');
+  ok(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(p) + ", 'a.pdf')");
+  ok(m, "delete from storage.objects where bucket_id = 'chat' and name = " + q(p));
+  assert.ok(/row-level security/.test(ins(p).err || ''), 'same path refused after delete');
+  assert.ok(ins(g + '/' + m + '/2-aq.pdf').ok, 'new path still fine');
+  assert.strictEqual(ok(o, rpc('sc_chat_path_free', q(g + '/' + m + '/3-aq.pdf'))), 'f', 'not own folder = false');
+  // AQ2
+  const x = newUser('AQ x'), y = newUser('AQ y'), z = newUser('AQ z');
+  const unseen = (u, a) => admin("select count(*) from public.sc_notifications where user_id = " + q(u) + " and actor_id = " + q(a) + " and kind = 'request' and not seen");
+  ok(x, rpc('sc_friend_request', q(y))); assert.strictEqual(unseen(y, x), '1');
+  ok(y, rpc('sc_friend_decline', q(x))); assert.strictEqual(unseen(y, x), '0');
+  assert.strictEqual(ok(x, rpc('sc_friend_request', q(y))), 'outgoing', 're-request still works');
+  assert.strictEqual(unseen(y, x), '0', 'no new unseen bell item');
+  assert.strictEqual(admin("select count(*) from public.friend_requests where from_id = " + q(x) + " and to_id = " + q(y)), '1');
+  ok(x, rpc('sc_friend_cancel', q(y))); ok(x, rpc('sc_friend_request', q(y)));
+  assert.strictEqual(unseen(y, x), '0', 'cancel + request again is quiet too');
+  assert.strictEqual(ok(y, rpc('sc_friend_accept', q(x))), 'friend', 'accept still works');
+  ok(x, rpc('sc_friend_request', q(z))); assert.strictEqual(unseen(z, x), '1', 'no decline = normal');
+  ok(z, rpc('sc_friend_decline', q(x)));
+  admin("update public.user_marks set declined_at = now() - interval '8 days' where owner_id = " + q(z) + " and target_id = " + q(x));
+  ok(x, rpc('sc_friend_request', q(z))); assert.strictEqual(unseen(z, x), '1', 'after 7 days a new bell item again');
+  assert.strictEqual(ok(z, "select pinned || '|' || blocked || '|' || removed from public.user_marks where target_id = " + q(x)), 'false|false|false', 'decline mark changes nothing else');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

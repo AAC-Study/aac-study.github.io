@@ -140,6 +140,8 @@ create table if not exists public.user_marks (
 
 -- когда удалил из друзей: «вернуть» можно только сразу (10 минут), дальше — обычная заявка (проверка 28.12)
 alter table public.user_marks add column if not exists removed_at timestamptz;
+-- когда отклонил заявку этого человека: повторная заявка в течение 7 дней — без нового «непрочитанного» и пуша (круг 21, AQ2)
+alter table public.user_marks add column if not exists declined_at timestamptz;
 
 create table if not exists public.sc_notifications (
   id bigint generated always as identity primary key,
@@ -240,7 +242,8 @@ begin
     return public.sc_friend_accept(p_to);   -- встречная заявка = дружба
   end if;
   insert into public.friend_requests(from_id, to_id) values (me, p_to) on conflict do nothing;
-  if found then
+  if found and not exists(select 1 from public.user_marks where owner_id = p_to and target_id = me
+                          and declined_at > now() - interval '7 days') then
     delete from public.sc_notifications where user_id = p_to and actor_id = me and kind = 'request';
     insert into public.sc_notifications(user_id, kind, actor_id) values (p_to, 'request', me);
   end if;
@@ -261,6 +264,10 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   delete from public.friend_requests where from_id = p_from and to_id = me;
+  if found then
+    insert into public.user_marks(owner_id, target_id, declined_at) values (me, p_from, now())
+      on conflict (owner_id, target_id) do update set declined_at = now();
+  end if;
   update public.sc_notifications set seen = true where user_id = me and actor_id = p_from and kind = 'request';
   return 'none';
 end $$;
@@ -1272,9 +1279,16 @@ create policy "chat files: members read" on storage.objects for select to authen
   using (bucket_id = 'chat' and public.sc_is_member(public.sc_try_uuid((storage.foldername(name))[1]))
          and coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/sign(/|$)');
 drop policy if exists "chat files: upload own" on storage.objects;
+-- путь одноразовый: под уже отправленным файлом (сообщение ещё есть, даже удалённое по сроку) другой файл не положить —
+-- иначе «удалить объект и загрузить снова» подменяло файл у всех без пометки (круг 21, AQ1). Сайт каждый раз берёт новый путь.
+create or replace function public.sc_chat_path_free(p_name text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select (storage.foldername(p_name))[2] = auth.uid()::text
+     and not exists(select 1 from public.messages m where m.media_path = p_name);
+$$;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text
-    and public.sc_can_upload(public.sc_try_uuid((storage.foldername(name))[1])));
+    and public.sc_can_upload(public.sc_try_uuid((storage.foldername(name))[1])) and public.sc_chat_path_free(name));
 -- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12)
 create or replace function public.sc_file_del_ok(p_name text) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
