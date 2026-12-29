@@ -20,8 +20,26 @@ const ODD = [null, '', ' ', 'x', 'null', 'undefined', -1, 0, 1.5, -0.5, 1e300, -
   '😀'.repeat(2000), '\u202Eabc', 'ש'.repeat(70), deep(300), Array.from({ length: 3000 }, (_, i) => i), { p_text: true, x: [{}] }, '1 day', '-1 year', '1e9 years'];
 // свои данные портят только своё: этих не трогаем (выход из группы и т. п. — нормально; здесь — то, что ломает сам прогон)
 const SKIP = new Set(['api_pre_request']);
-const bad = [], seen = {}; let calls = 0;
-function note(where, r) { calls++; seen[r.s] = (seen[r.s] || 0) + 1; if (r.s >= 500) bad.push(where + ' → ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 160)); }
+const bad = [], seen = {}, rawSeen = {}; let calls = 0;
+// K4 (круг 32): нигде нет сырого кода базы классов 22/23 и строки данных («Failing row contains»).
+// Кроме: PostgREST сам приводит тип параметра/столбца до нашего кода (uuid «x», число вне int) — там только эхо ввода;
+// 23505 на client_id сообщения — смысл «уже сохранено», сайт на него опирается (AV1)
+const PRE = /^(expected JSON array|invalid input syntax for type|value "[^"]*" is out of range for type|invalid input value for enum|unsupported Unicode escape sequence|date\/time field value out of range|invalid input syntax for type json|malformed array literal|array value must start)/;
+function rawK4(where, r) {
+  const t = JSON.stringify(r.j || '');
+  if (/Failing row contains/i.test(t)) return true;
+  const code = r.j && typeof r.j === 'object' ? String(r.j.code || '') : '';
+  if (!/^2[23]/.test(code)) return false;
+  if (code === '23505' && /messages_client_id/.test(t)) return false;
+  if (code === '22P05') return false;   // \u0000 в JSON: PostgreSQL отклоняет тело на входе, до функции
+  if (/^22/.test(code) && PRE.test(String(r.j.message || '')) && !/^JSONB /.test(where)) return false;
+  return true;
+}
+function note(where, r) {
+  calls++; seen[r.s] = (seen[r.s] || 0) + 1;
+  if (r.s >= 500) bad.push(where + ' → ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 160));
+  else if (rawK4(where, r)) { const k = (r.j.code || 'row') + ' ' + String(r.j.message || '').slice(0, 60); if (!rawSeen[k]) bad.push(where + ' → raw ' + r.s + ' ' + JSON.stringify(r.j).slice(0, 160)); rawSeen[k] = (rawSeen[k] || 0) + 1; }
+}
 
 (async () => {
   const N = Date.now() % 1e8, mk = async (n) => {

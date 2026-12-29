@@ -84,22 +84,45 @@
     if (!server()) return Promise.resolve(cache());
     if (loaded) return loaded;
     loaded = Store.sb.api('GET', '/rest/v1/hw_done?select=hw_id').then(function (rows) {
-      done = {}; (rows || []).forEach(function (r) { done[r.hw_id] = true; }); keep(); return done;
+      done = {}; (rows || []).forEach(function (r) { done[r.hw_id] = true; });
+      var q = queued(); Object.keys(q).forEach(function (id) { if (q[id]) done[id] = true; else delete done[id]; });   // ещё не отправленное — как нажато
+      keep(); flush(); return done;
     }, function () { loaded = null; return cache(); });   // таблицы ещё нет / нет сети — показываем то, что помним
     return loaded;
   }
   document.addEventListener('userchange', function () { done = null; loaded = null; });
   function isDone(id) { return !!cache()[id]; }
+  /* Не отправилось (нет сети, сбой, задания ещё нет в базе до setup — 403): отметку не теряем, отправим позже, как очки (BM3) */
+  function qkey() { var u = me(); return 'hw_q:' + (u ? u.id : '-'); }
+  function queued() { return U.storage.get(qkey(), {}) || {}; }
+  function queue(id, on) { var q = queued(); if (on === null) delete q[id]; else q[id] = on; U.storage.set(qkey(), q); }
+  function later(e) { return !e || !e.status || e.status >= 500 || e.status === 403; }
+  function send(id, on) {
+    return on
+      ? Store.sb.api('POST', '/rest/v1/hw_done?on_conflict=user_id,hw_id', { hw_id: id }, { headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' } })
+      : Store.sb.api('DELETE', '/rest/v1/hw_done?hw_id=eq.' + encodeURIComponent(id));
+  }
+  function flush() {
+    if (!server() || !me()) return;
+    var q = queued();
+    Object.keys(q).forEach(function (id) {
+      send(id, q[id]).then(function () { queue(id, null); }, function (e) {
+        if (later(e)) return;
+        queue(id, null); cache(); if (q[id]) delete done[id]; else done[id] = true; keep();   // отказ навсегда — вернуть как было
+      });
+    });
+  }
+  window.addEventListener('online', function () { setTimeout(flush, 1500); });
   function setDone(id, on) {
     cache();
     var was = !!done[id];
     if (on) done[id] = true; else delete done[id];
     keep();
     if (!server()) return Promise.resolve();
-    var req = on
-      ? Store.sb.api('POST', '/rest/v1/hw_done?on_conflict=user_id,hw_id', { hw_id: id }, { headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' } })
-      : Store.sb.api('DELETE', '/rest/v1/hw_done?hw_id=eq.' + encodeURIComponent(id));
-    return req.catch(function (e) { if (was) done[id] = true; else delete done[id]; keep(); throw e; });
+    return send(id, on).then(function () { queue(id, null); }, function (e) {
+      if (later(e)) { queue(id, on); return; }
+      if (was) done[id] = true; else delete done[id]; keep(); throw e;
+    });
   }
 
   /* кнопка внизу страницы задания */
@@ -123,8 +146,8 @@
     }
     function act(on) {
       var p = setDone(h.id, on); draw();
-      if (on && window.U && U.toast) U.toast(t('hr_done_on'), 'level');
-      p.catch(function () { draw(); U.toast(t('hr_err'), 'err'); });
+      // одно сообщение: успех — когда сохранено (или отложено), ошибка — только при отказе
+      p.then(function () { if (on) U.toast(t('hr_done_on'), 'level'); }, function () { draw(); U.toast(t('hr_err'), 'err'); });
     }
     draw();
     load().then(function () { if (box.isConnected) draw(); });

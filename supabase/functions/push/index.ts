@@ -282,9 +282,12 @@ async function hwTick() {
     const c: HwCfg = (p.prefs && typeof p.prefs.hwRemind === "object" && p.prefs.hwRemind) || {};
     if (c.on === false) continue;
     const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(c.time || "")) ? String(c.time) : HW_TIME;
-    const now = localNow(typeof c.tz === "string" && /^[A-Za-z_]+(\/[A-Za-z_+-]+){0,2}$/.test(c.tz) ? c.tz : HW_TZ) || localNow(HW_TZ)!;
+    // цифры и ± — для Etc/GMT-14 и т. п.; что такое пояс, решает Intl (неизвестный — null, тогда Израиль, BM6)
+    const now = localNow(typeof c.tz === "string" && /^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){0,2}$/.test(c.tz) ? c.tz : HW_TZ) || localNow(HW_TZ)!;
     const at = Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
-    if (now.min < at || now.min >= at + HW_WINDOW) continue;
+    // окно через полночь: 23:55 придёт в тик 00:00, а «день» — тот, в котором выбранное время (BM7)
+    if ((now.min - at + 1440) % 1440 >= HW_WINDOW) continue;
+    if (now.min < at) now.day = new Date(Date.parse(now.day + "T12:00:00Z") - 864e5).toISOString().slice(0, 10);
     const mine = new Set(done.filter((d) => d.user_id === p.id).map((d) => d.hw_id));
     const left = open.filter((i) => !mine.has(i.id));
     if (!left.length) continue;
@@ -340,9 +343,11 @@ Deno.serve(async (req) => {
     if (!uid && body.action === "hw_tick") {
       const k = await db("app_secrets?key=eq.cron_key&select=value");
       if (!k.length || typeof body.key !== "string" || body.key.length < 32 || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
+      // сначала стираем истёкшие сообщения (старой базе без функции — не мешаем), потом их файлы (BM4)
+      const purged = await db("rpc/sc_expired_purge", { method: "POST", body: JSON.stringify({ p_limit: 500 }) }).catch((e) => { console.error("purge", String(e)); return 0; });
       const swept = (await sweepFiles("chat", "sc_orphan_files")) + (await sweepFiles("avatars", "sc_orphan_avatars"));
       const r = await hwTick();
-      console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, убрано файлов ${swept}, ${Date.now() - t0} мс`);
+      console.log(`hw_tick: открытых заданий ${r.open}, отправлено ${r.sent}, стёрто истёкших сообщений ${purged}, убрано файлов ${swept}, ${Date.now() - t0} мс`);
       return json(r);
     }
     if (!uid) return json({ error: "not signed in" }, 401);
@@ -474,7 +479,8 @@ Deno.serve(async (req) => {
           // не шлём тем, кто выключил уведомления чата, и тем, кто прямо сейчас сидит в этом чате (отметка here_at, живёт 25 с)
           db(`chat_members?chat_id=eq.${m.chat_id}&user_id=neq.${uid}&muted=is.false&or=(here_at.is.null,here_at.lt.%22${ago(25e3)}%22)&select=user_id`),
           nameOf(uid),
-          db(`issues?user_id=eq.${uid}&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
+          // только ручная заявка (авто-ошибки проверки — тоже issues, но своего пуша не шлют, BM2)
+          db(`issues?user_id=eq.${uid}&info->>type=eq.user&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
           // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
           db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
           // «без звука» теперь тоже там (в строке участника его видели все, круг 30, BH1)

@@ -1063,7 +1063,9 @@
         wrap.appendChild(el('div', { class: 'card sc-gi__card' }, [
           el('p', { class: 'muted', style: 'margin-top:0' }, t('sc_banned_hint')), words,
           el('div', { class: 'sc-gi__save' }, btn('btn--ok', 'check', t('save'), function () {
-            upd({ banned_words: words.value.split(/[,\n]/) });
+            var list = words.value.split(/[,\n]/), seen = {};
+            list.forEach(function (w) { w = w.trim().slice(0, 40).toLowerCase(); if (w) seen[w] = 1; });
+            upd({ banned_words: list }, Object.keys(seen).length > 200 ? t('sc_banned_cut') : null);   // сохраняются первые 200
           }, 'set-words-save'))
         ]));
         return wrap;
@@ -1136,7 +1138,7 @@
       sc_perm_add: 'להוסיף משתתפים', sc_perm_pin: 'להצמיד הודעות', sc_perm_info: 'לשנות פרטי קבוצה',
       sc_only_admins: 'רק מנהלים כותבים', sc_only_admins_hint: 'כולם קוראים, רק מנהלים שולחים.', sc_slow: 'מצב איטי', sc_slow_hint: 'הודעה אחת בכל פרק זמן למשתתף.',
       sc_autodel: 'מחיקה אוטומטית', sc_autodel_hint: 'הודעות חדשות נעלמות אחרי הזמן הזה.', sc_autodel_scope: 'למי זה חל', sc_autodel_scope_hint: 'אפשר להשאיר הודעות של מנהלים.',
-      sc_scope_all: 'כולם', sc_scope_except: 'חוץ ממנהלים', sc_banned_words: 'מילים אסורות', sc_banned_hint: 'הודעות וכיתובים עם המילים האלה לא יישלחו. מפרידים בפסיק או בשורה חדשה.', sc_banned_ph: 'מילה, עוד מילה',
+      sc_scope_all: 'כולם', sc_scope_except: 'חוץ ממנהלים', sc_banned_words: 'מילים אסורות', sc_banned_hint: 'הודעות וכיתובים עם המילים האלה לא יישלחו. מפרידים בפסיק או בשורה חדשה.', sc_banned_ph: 'מילה, עוד מילה', sc_banned_cut: 'נשמרו 200 המילים הראשונות',
       sc_dur_s: '{n} שנ׳', sc_dur_m: '{n} דק׳', sc_dur_h: '{n} שע׳', sc_dur_d: '{n} ימים',
       sc_sys_created: '{a} יצר/ה את הקבוצה', sc_sys_added: '{a} הוסיף/ה את {b}', sc_sys_kicked: '{a} הוציא/ה את {b}', sc_sys_banned: '{a} חסם/ה את {b}', sc_sys_left: '{a} יצא/ה מהקבוצה'
     },
@@ -1168,7 +1170,7 @@
       sc_perm_add: 'Добавление участников', sc_perm_pin: 'Закрепление сообщений', sc_perm_info: 'Изменение данных группы',
       sc_only_admins: 'Пишут только админы', sc_only_admins_hint: 'Все читают, отправлять могут только админы.', sc_slow: 'Медленный режим', sc_slow_hint: 'Одно сообщение за промежуток времени.',
       sc_autodel: 'Автоудаление', sc_autodel_hint: 'Новые сообщения исчезнут через это время.', sc_autodel_scope: 'Для кого', sc_autodel_scope_hint: 'Сообщения админов можно оставлять.',
-      sc_scope_all: 'Для всех', sc_scope_except: 'Кроме админов', sc_banned_words: 'Запрещённые слова', sc_banned_hint: 'Сообщения и подписи с этими словами не отправятся. Через запятую или с новой строки.', sc_banned_ph: 'слово, ещё слово',
+      sc_scope_all: 'Для всех', sc_scope_except: 'Кроме админов', sc_banned_words: 'Запрещённые слова', sc_banned_hint: 'Сообщения и подписи с этими словами не отправятся. Через запятую или с новой строки.', sc_banned_ph: 'слово, ещё слово', sc_banned_cut: 'Сохранены первые 200 слов',
       sc_dur_s: '{n} с', sc_dur_m: '{n} мин', sc_dur_h: '{n} ч', sc_dur_d: '{n} дн.',
       sc_sys_created: '{a} создал(а) группу', sc_sys_added: '{a} добавил(а) {b}', sc_sys_kicked: '{a} удалил(а) {b}', sc_sys_banned: '{a} заблокировал(а) {b}', sc_sys_left: '{a} вышел(ла) из группы'
     },
@@ -1200,7 +1202,7 @@
       sc_perm_add: 'Add members', sc_perm_pin: 'Pin messages', sc_perm_info: 'Change group info',
       sc_only_admins: 'Only admins can write', sc_only_admins_hint: 'Everyone reads, only admins send.', sc_slow: 'Slow mode', sc_slow_hint: 'One message per member per interval.',
       sc_autodel: 'Auto-delete', sc_autodel_hint: 'New messages disappear after this time.', sc_autodel_scope: 'Applies to', sc_autodel_scope_hint: 'You can keep admins’ messages.',
-      sc_scope_all: 'Everyone', sc_scope_except: 'Except admins', sc_banned_words: 'Banned words', sc_banned_hint: 'Messages and captions with these words won’t be sent. Separate with commas or new lines.', sc_banned_ph: 'word, another word',
+      sc_scope_all: 'Everyone', sc_scope_except: 'Except admins', sc_banned_words: 'Banned words', sc_banned_hint: 'Messages and captions with these words won’t be sent. Separate with commas or new lines.', sc_banned_ph: 'word, another word', sc_banned_cut: 'The first 200 words were saved',
       sc_dur_s: '{n} s', sc_dur_m: '{n} min', sc_dur_h: '{n} h', sc_dur_d: '{n} d',
       sc_sys_created: '{a} created the group', sc_sys_added: '{a} added {b}', sc_sys_kicked: '{a} removed {b}', sc_sys_banned: '{a} banned {b}', sc_sys_left: '{a} left the group'
     }

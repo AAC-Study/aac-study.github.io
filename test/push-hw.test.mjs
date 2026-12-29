@@ -53,6 +53,11 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (p === 'sc_notifications') return J(W.notes || []);
   if (p === 'rpc/push_take') return J(0);
+  if (p === 'rpc/sc_expired_purge') { W.purged = (W.purged || 0) + 1; return J(2); }
+  if (p === 'issues' && W.issues) { const t = q.get('info->>type'); return J(W.issues.filter((i) => !t || 'eq.' + i.type === t)); }
+  if (p === 'messages' && W.msgs) return J(W.msgs);
+  if (p === 'chats' && W.chats) return J(W.chats);
+  if (p === 'chat_members' && W.members) return J(W.members);
   return J([]);
 };
 await import(pathToFileURL(tmp).href);
@@ -249,6 +254,44 @@ await step('round 31: only the address a browser gives is saved; one Google toke
   for (const v of ['https://android.googleapis.com/gcm/send/victim', 'https://fcm.googleapis.com/gcm/send/victim', 'https://fcm.googleapis.com/wp/victim']) assert.strictEqual(await save(v), 409, v);
   for (const v of ['https://fcm.googleapis.com/fcm/send/mine-1:APA91b_x', 'https://fcm.googleapis.com/wp/mine2', 'https://android.googleapis.com/gcm/send/mine3', 'https://updates.push.services.mozilla.com/wpush/v2/gAAAAABk_x-1',
     'https://web.push.apple.com/QGuQyavXut_x-1', 'https://wns2-par02p.notify.windows.com/w/?token=BQYAAABZ%2bkH%3d%3d']) assert.strictEqual(await save(v), 200, v);
+});
+await step('round 32: hw_tick wipes expired messages each run, even with no homework open (BM4)', async () => {
+  reset(); W.purged = 0; W.now = new RealDate('2026-11-04T09:05:00Z');
+  assert.strictEqual((await tick()).status, 200);
+  W.items = []; assert.strictEqual((await tick()).status, 200);
+  assert.strictEqual(W.purged, 2); W.now = null;
+});
+await step('round 32: Etc/GMT-14 is that zone, not Israel (BM6)', async () => {
+  reset(); W.subs = [sub('gmt', 'ru')]; W.profiles = [{ id: 'gmt', prefs: { hwRemind: { tz: 'Etc/GMT-14', time: '11:00' } } }];
+  W.now = new RealDate('2026-11-04T09:05:00Z'); await tick();   // 11:05 в Израиле, 23:05 в GMT+14
+  assert.deepStrictEqual(who(), [], 'not at Israel time');
+  W.now = new RealDate('2026-11-04T21:05:00Z'); await tick();   // 11:05 в GMT+14
+  assert.deepStrictEqual(who(), ['gmt']); W.now = null;
+});
+await step('round 32: 23:55 comes at the 00:00 tick, once; 23:00 does not come again after midnight (BM7)', async () => {
+  reset(); W.subs = [sub('late', 'ru'), sub('eleven', 'ru')];
+  W.profiles = [{ id: 'late', prefs: { hwRemind: { time: '23:55' } } }, { id: 'eleven', prefs: { hwRemind: { time: '23:00' } } }];
+  W.now = new RealDate('2026-11-04T21:00:00Z'); await tick();   // 23:00 в Израиле
+  assert.deepStrictEqual(who(), ['eleven']);
+  W.now = new RealDate('2026-11-04T21:50:00Z'); await tick();
+  assert.deepStrictEqual(who(), ['eleven'], '23:50: too early for 23:55');
+  W.now = new RealDate('2026-11-04T22:00:00Z'); await tick();   // 00:00 следующего дня
+  assert.deepStrictEqual(who(), ['eleven', 'late']);
+  W.now = new RealDate('2026-11-04T22:10:00Z'); await tick();
+  assert.deepStrictEqual(who(), ['eleven', 'late'], 'once a day, counted by the day of the chosen time');
+  W.now = new RealDate('2026-11-05T22:00:00Z'); await tick();
+  assert.deepStrictEqual(who(), ['eleven', 'eleven', 'late', 'late'], 'next night again (23:00 missed its tick: still within its 2 hours)'); W.now = null;
+});
+await step('round 32: support-chat push is skipped after a manual report only, not after an automatic error (BM2)', async () => {
+  reset(); W.subs = [sub('adm', 'ru')];
+  W.chats = [{ kind: 'support', title: null }]; W.members = [{ user_id: 'adm' }];
+  const send = async (id) => { W.msgs = [{ id, chat_id: 'sup', kind: 'text', body: 'help', created_at: new Date().toISOString() }];
+    await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'message', id }) })); };
+  W.issues = [{ type: 'checker_unparsed' }, { type: 'error' }]; await send(71);
+  assert.strictEqual(W.sent.length, 1, 'automatic error: the message push still goes');
+  W.issues = [{ type: 'user' }]; await send(72);
+  assert.strictEqual(W.sent.length, 1, 'manual report just sent its own push: no second one');
+  W.issues = W.msgs = W.chats = W.members = null;
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

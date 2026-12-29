@@ -611,7 +611,7 @@
       if (!me || me.role !== 'admin') return Promise.resolve([]);
       // openOnly: только счётчик для точки в меню, без info (там скриншоты, это мегабайты на каждый переход)
       var q = openOnly ? 'select=id,resolved,created_at&resolved=is.false&limit=200' : 'select=id,info,resolved,created_at,profiles(name)&order=created_at.desc,id.desc&limit=200';
-      var one = function (x) { return { id: x.id, at: x.created_at, who: x.profiles ? x.profiles.name : (x.who || ''), info: x.info, resolved: x.resolved, heavy: !!x.heavy, img_n: x.img_n }; };
+      var one = function (x) { return { id: x.id, at: x.created_at, who: x.profiles ? x.profiles.name : (x.who || ''), info: x.info, resolved: x.resolved, heavy: !!x.heavy, img_n: x.img_n, hidden: x.hidden }; };
       var old = function () { return api('GET', '/rest/v1/issues?' + q); };
       // список без html и картинок (иначе десятки МБ), тяжёлые поля — Store.issueFull по одному
       return (openOnly ? old() : Store.sb.compat(function () { return Store.sb.rpc('admin_issues', {}); }, old)).then(function (rows) {

@@ -216,7 +216,10 @@ step('storage: only members read, upload only into own folder', function () {
   fails(B, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + A + '/p.jpg') + ")", 'row-level security');
   fails(D, "insert into storage.objects(bucket_id, name) values ('chat', " + q(G + '/' + D + '/p.jpg') + ")", 'sc_err_not_member');   // причина словами (K7)
   assert.strictEqual(ok(D, "select count(*) from storage.objects where bucket_id = 'chat'"), '0');
-  assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '1');
+  assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '0', 'not sent yet: only its author (BN1)');
+  assert.strictEqual(ok(B, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '1');
+  admin("insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(G) + ", " + q(B) + ", 'photo', " + q(G + '/' + B + '/p.jpg') + ")");
+  assert.strictEqual(ok(C, "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(G + '/' + B + '/p.jpg')), '1', 'sent: members read');
 });
 step('public stats show only counts; internal helpers are not callable', function () {
   admin("insert into public.progress(user_id, key, points) values (" + q(B) + ", 'read:x', 10), (" + q(B) + ", 'solve:y', 20), (" + q(B) + ", 'solve:z', 20)");
@@ -284,7 +287,7 @@ step('security 03.11: drafts total size, prefs size, message chat id hidden from
   for (let i = 0; i < 40 && !err; i++) { const r = as(B, "insert into public.drafts(key, data) values ('big" + i + "', " + chunk + ")"); if (!r.ok) err = r.err; }
   assert(/too_many_drafts/.test(err), 'drafts over ~15 MB refused: ' + err.slice(0, 200));
   admin("delete from public.drafts where key like 'big%'");
-  fails(B, "update public.profiles set prefs = jsonb_build_object('x', repeat('y', 9000)) where id = '" + B + "'", 'profiles_prefs_size');
+  fails(B, "update public.profiles set prefs = jsonb_build_object('x', repeat('y', 9000)) where id = '" + B + "'", 'sc_err_generic');   // без сырой ошибки базы (K4)
   const mid = admin("select id from public.messages order by id limit 1");
   if (mid) {
     const cid = admin("select chat_id from public.messages where id = " + mid);
@@ -354,7 +357,7 @@ step('hardening: push endpoint allowlist, issue limits, award catalog', function
   admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/abc', " + q(B) + ", 'k', 'a')");
   for (let i = 0; i < 12; i++) admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/n" + i + "', " + q(B) + ", 'k', 'a')");
   assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(B)), '10', 'max 10 devices');
-  fails(B, "insert into public.issues(info) values (jsonb_build_object('t', repeat('x', 5000000)))", 'issues_info_size');
+  fails(B, "insert into public.issues(info) values (jsonb_build_object('t', repeat('x', 5000000)))", 'sc_err_generic');
   for (let i = 0; i < 10; i++) ok(D, "insert into public.issues(info) values ('{\"t\":1}')");
   fails(D, "insert into public.issues(info) values ('{\"t\":1}')", 'too_many_reports');
   // empty catalog: nothing is awarded (fail closed, 28.12)
@@ -624,7 +627,7 @@ step('P16 chat files: author or admin with delete right may delete; orphans list
   const mid = admin("select id from public.messages where media_path = " + q(f));
   ok(P.p, rpc('sc_delete_message', mid));
   assert.strictEqual(admin("select count(*) from public.sc_orphan_files(500) n where n = " + q(f)), '1', 'deleted message → orphan');
-  assert.strictEqual(ok(P.p, "delete from storage.objects where name = " + q(f) + " returning name"), f, 'owner (delete right) can');
+  assert.strictEqual(ok(P.p, "select set_config('request.method', 'DELETE', false) \\g /dev/null\ndelete from storage.objects where name = " + q(f) + " returning name"), f, 'owner (delete right) can');
   fails(P.p, "select public.sc_orphan_files(10)", 'permission denied');
 });
 step('P17/R6 uploads are counted in the transaction that writes the file (trigger on storage.objects)', function () {
@@ -1216,6 +1219,7 @@ step('AA1 no MFA factors; AA3 admin-created confirmed user keeps password; AA2 c
   assert.strictEqual(ok(x, sess(gone) + "select count(*) from public.chats"), '0');
   fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/aa2', " + q(x) + ", 'k', 'a')", 'permission denied');
   admin("insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/aa4.jpg') + ")");
+  admin("insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(dm) + ", " + q(x) + ", 'photo', " + q(dm + '/' + x + '/aa4.jpg') + ")");
   const path = function (pth) { return "select set_config('request.path', '" + pth + "', false) \\g /dev/null\n"; };
   const n = function (pth) { return ok(y, path(pth) + "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(dm + '/' + x + '/aa4.jpg')); };
   assert.strictEqual(n('/object/authenticated/chat/' + dm + '/' + x + '/aa4.jpg') + n('/object/list/chat'), '11', 'member reads and lists');
@@ -1866,6 +1870,68 @@ step('round 31: titles need a visible sign (BI4), banned person not revealed on 
   assert.strictEqual(admin("select string_agg(endpoint || '=' || (user_id = " + q(f) + "), ',' order by endpoint) from public.push_subs where endpoint like '%r31tok%'"),
     E + '=true,https://fcm.googleapis.com/fcm/send/r31tok2=false', 'copies removed, own merged, lone variant renamed');
   admin("delete from public.push_subs where endpoint like '%r31tok%'");
+});
+step('round 32: admin list per sender (BM1), expired messages purged (BM4), files only via a live message (BN1), member first (BN3), raw DB errors (K4)', function () {
+  const o = newUser('R32 o'), f = newUser('R32 f'), x = newUser('R32 x');
+  befriend(o, f);
+  admin("delete from public.sc_rate");
+  // BM1: 12 заявок одного, одна другого, 7 гостевых с одного адреса, решённая — после нерешённых
+  admin("delete from public.issues");
+  admin("set session_replication_role = replica; insert into public.issues(user_id, info, created_at) select " + q(o) + ", '{\"type\":\"user\",\"text\":\"spam\"}', now() - g * interval '1 minute' from generate_series(1, 12) g");
+  const fid = admin("set session_replication_role = replica; insert into public.issues(user_id, info, created_at) values (" + q(f) + ", '{\"type\":\"user\",\"text\":\"real\"}', now() - interval '1 day') returning id");
+  admin("set session_replication_role = replica; insert into public.issues(user_id, info, src) select null, '{\"type\":\"guest\",\"text\":\"g\"}', 'ipx' from generate_series(1, 7)");
+  const rid = admin("set session_replication_role = replica; insert into public.issues(user_id, info, resolved) values (" + q(x) + ", '{\"type\":\"user\",\"text\":\"done\"}', true) returning id");
+  const list = JSON.parse(ok(A, "select public.admin_issues()"));
+  const mine = list.filter((r) => r.who === 'R32 o');
+  assert.strictEqual(mine.length, 5, 'at most 5 from one sender');
+  assert.strictEqual(mine[0].hidden, 7, 'newest row says how many are hidden: ' + JSON.stringify(mine[0]));
+  assert.ok(mine.slice(1).every((r) => r.hidden == null));
+  assert.ok(list.some((r) => String(r.id) === fid), 'the real report from another person is there');
+  assert.strictEqual(list.filter((r) => r.info.type === 'guest').length, 5, 'guests from one address: 5');
+  assert.strictEqual(String(list[list.length - 1].id), rid, 'resolved after the unresolved');
+  admin("delete from public.issues");
+  // BM4: истёкшие сообщения стираются, вместе с реакцией и закрепом; живые — нет
+  const g = ok(o, rpc('sc_create_group', "'R32', array[" + q(f) + "]::uuid[]"));
+  admin("insert into storage.objects(bucket_id, name) values ('chat', " + q(g + '/' + o + '/live.jpg') + "), ('chat', " + q(g + '/' + o + '/exp.jpg') + "), ('chat', " + q(g + '/' + o + '/unsent.jpg') + ")");
+  const live = admin("insert into public.messages(chat_id, sender_id, body, media_path) values (" + q(g) + ", " + q(o) + ", 'live', " + q(g + '/' + o + '/live.jpg') + ") returning id");
+  const dead = admin("insert into public.messages(chat_id, sender_id, body, media_path, expires_at) values (" + q(g) + ", " + q(o) + ", 'old', " + q(g + '/' + o + '/exp.jpg') + ", now() - interval '2 minutes') returning id");
+  admin("insert into public.reactions(message_id, user_id, emoji) values (" + dead + ", " + q(f) + ", '👍')");
+  admin("update public.chats set pinned_msg_id = " + dead + " where id = " + q(g));
+  // BN1: участник видит только файл живого сообщения; автор — и свои неотправленные
+  const vis = (u) => ok(u, "select coalesce(string_agg(split_part(name, '/', 3), ',' order by name), '') from storage.objects where bucket_id = 'chat' and name like " + q(g + '/%'));
+  assert.strictEqual(vis(f), 'live.jpg', 'member: only the file of a live message');
+  assert.strictEqual(vis(o), 'exp.jpg,live.jpg,unsent.jpg', 'uploader: own files');
+  assert.strictEqual(vis(x), '', 'not a member: nothing');
+  fails(o, "select public.sc_expired_purge(10)", 'permission denied');
+  assert.strictEqual(admin("select public.sc_expired_purge(500)") >= '1', true);
+  assert.strictEqual(admin("select count(*) from public.messages where id in (" + live + ", " + dead + ")"), '1');
+  assert.strictEqual(admin("select count(*) from public.reactions where message_id = " + dead), '0');
+  assert.strictEqual(admin("select coalesce(pinned_msg_id::text, 'none') from public.chats where id = " + q(g)), 'none');
+  // BN3: не участник — «не участник» и для настоящей группы, и для случайного id
+  const rnd = '00000000-0000-4000-8000-000000000032';
+  for (const c of [g, rnd]) {
+    fails(x, rpc('sc_group_delete', q(c)), 'sc_err_not_member');
+    fails(x, rpc('sc_pin_message', q(c) + ', null'), 'sc_err_not_member');
+    fails(x, rpc('sc_group_update', q(c) + ", '{\"only_admins\": true}'"), 'sc_err_not_member');
+    fails(x, rpc('sc_group_add', q(c) + ", array[" + q(f) + "]::uuid[]"), 'sc_err_not_member');
+    fails(x, "insert into public.messages(chat_id, kind, body) values (" + q(c) + ", 'system', '{}')", 'sc_err_not_member');
+  }
+  // K4: 250 запрещённых слов — первые 200 по порядку; прямая запись с пустым/null — свой код, без сырого 23502/23514
+  admin("delete from public.sc_rate");
+  ok(o, rpc('sc_group_update', q(g) + ", jsonb_build_object('banned_words', (select jsonb_agg('w' || n order by n) from generate_series(1, 250) n))"));
+  assert.strictEqual(admin("select cardinality(banned_words) || ' ' || banned_words[1] || ' ' || banned_words[200] from public.chats where id = " + q(g)), '200 w1 w200');
+  for (const bad of ["insert into public.drafts(key, data) values ('', '{}')", "insert into public.drafts(key, data) values (null, '{}')",
+    "insert into public.issues(info) values (null)", "update public.profiles set prefs = null where id = " + q(o)]) {
+    const e = fails(o, bad, 'sc_err_generic');
+    assert.ok(!/2350[0-9]|23514|Failing row/.test(e), e);
+  }
+  // свои коды проходят как есть, с подсказкой (сколько ждать)
+  admin("delete from public.sc_rate");
+  let e = '';
+  for (let i = 0; i < 25 && !/sc_err_rate/.test(e); i++) { const r = as(o, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 0}'")); e = r.ok ? '' : r.err; }
+  assert.ok(/sc_err_rate/.test(e) && /HINT:\s+\d+/.test(e), 'rate code and hint kept: ' + e);
+  assert.ok(Number(admin("select count(*) from pg_proc where position('aac_k4_guard' in prosrc) > 0")) >= 30, 'site functions guarded');
+  assert.strictEqual(admin("select count(*) from pg_proc where prosrc like '%aac_k4_guard%aac_k4_guard%aac_k4_guard%'"), '0', 'not wrapped twice');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

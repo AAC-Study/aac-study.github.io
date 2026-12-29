@@ -1,0 +1,76 @@
+/* «Я сделал» на задании, которого ещё нет в базе (hw_items заполняет setup.html) — круг 32, BM3. Раньше: 403, отметка
+   пропадала и показывались сразу «Сделано» и «Не получилось». Теперь: одно «Сделано», отметка остаётся и уходит позже.
+   Только ЛОКАЛЬНЫЙ стек: SITE=http://127.0.0.1:8800/index.html SB_SECRET=... SB_ANON=... PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/hw-queue.local.e2e.js */
+'use strict';
+const { chromium } = require('playwright');
+const { execFileSync } = require('child_process');
+const assert = require('assert');
+const SITE = process.env.SITE || 'http://127.0.0.1:8800/index.html', URL = process.env.SB_URL || 'http://127.0.0.1:54321';
+const SK = process.env.SB_SECRET, PK = process.env.SB_ANON;
+if (!SK || !PK || !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(SITE) || !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(URL)) { console.log('local stack only'); process.exit(2); }
+const sql = (s) => execFileSync('psql', ['-U', process.env.PGUSER || 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-qtAX', '-c', s], { encoding: 'utf8' }).trim();
+async function call(method, path, body, tok) {
+  const h = Object.assign({ apikey: tok === SK ? SK : PK, 'Content-Type': 'application/json' }, tok ? { Authorization: 'Bearer ' + tok } : {});
+  const r = await fetch(URL + path, { method, headers: h, body: body == null ? undefined : JSON.stringify(body) });
+  const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { j = t; }
+  return { s: r.status, j };
+}
+let passed = 0, failed = 0;
+async function step(name, fn) {
+  try { await fn(); passed++; console.log('  ok   ' + name); }
+  catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').slice(0, 4).join('\n       ')); }
+}
+const HW = 'sql-2026-10-29-ptiha';
+
+(async () => {
+  const N = Date.now() % 1e8, email = 'hwq' + N + '@test.local';
+  const had = sql("select count(*) from public.hw_items where id = '" + HW + "'") !== '0';
+  if (had) { console.log('hw_items already has ' + HW + ': test needs it missing'); process.exit(2); }
+  const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Hwq-pass-12', email_confirm: true, user_metadata: { name: 'Hwq ' + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+  assert.strictEqual(u.s, 200, JSON.stringify(u.j));
+  const b = await chromium.launch();
+  const errs = [], posts = [];
+  try {
+    const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+    await ctx.route(/^(?!http:\/\/127\.0\.0\.1)/, (r) => r.abort());
+    await ctx.route('**/js/config.js*', async (r) => { const res = await r.fetch(); return r.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
+    const p = await ctx.newPage();
+    p.on('pageerror', (e) => errs.push(e.message));
+    p.on('response', (r) => { if (/rest\/v1\/hw_done/.test(r.url()) && r.request().method() === 'POST') posts.push(r.status()); });
+    await p.goto(SITE); await p.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); }); await p.reload();
+    await p.waitForSelector('#f-email'); await p.fill('#f-email', email); await p.fill('#f-pass', 'Hwq-pass-12');
+    await p.click('form button[type=submit]'); await p.waitForSelector('.side', { timeout: 15000 });
+    const open = async () => { await p.goto(SITE + '#/homework/' + HW); await p.waitForSelector('.hw-done__btn'); await p.waitForTimeout(1200); };
+    await step('homework not in the database yet: one «done» message, no error, the mark stays', async () => {
+      await open();
+      await p.click('.hw-done__btn:not(.is-done)');
+      await p.waitForTimeout(2000);
+      const t = await p.$$eval('.toast', (x) => x.map((e) => e.textContent));
+      assert.ok(t.length === 1 && /Сделано/.test(t[0]), JSON.stringify(t));
+      assert.deepStrictEqual(posts, [403], 'the database refused it: ' + JSON.stringify(posts));
+      assert.ok(await p.$('.hw-done__btn.is-done'), 'mark kept');
+      const q = await p.evaluate((id) => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => JSON.parse(localStorage.getItem(k))[id]), HW);
+      assert.deepStrictEqual(q, [true], 'queued for later');
+    });
+    await step('after a reload the mark is still there', async () => {
+      await p.reload(); await open();
+      assert.ok(await p.$('.hw-done__btn.is-done'), 'mark lost on reload');
+    });
+    await step('once setup adds the homework, the next visit sends it and the queue empties', async () => {
+      sql("insert into public.hw_items(id, title) values ('" + HW + "', '{\"ru\":\"t\"}')");
+      await p.reload(); await open(); await p.waitForTimeout(1500);
+      assert.strictEqual(sql("select count(*) from public.hw_done where user_id = '" + u.j.id + "' and hw_id = '" + HW + "'"), '1', 'saved on the server');
+      const q = await p.evaluate(() => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => Object.keys(JSON.parse(localStorage.getItem(k))).length));
+      assert.deepStrictEqual(q, [0], 'queue empty');
+      assert.ok(await p.$('.hw-done__btn.is-done'));
+    });
+    await step('no page errors', async () => assert.deepStrictEqual(errs, []));
+    await ctx.close();
+  } finally {
+    sql("delete from public.hw_items where id = '" + HW + "'");
+    await call('DELETE', '/auth/v1/admin/users/' + u.j.id, null, SK);
+    await b.close();
+  }
+  console.log('\n' + passed + ' passed, ' + failed + ' failed');
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

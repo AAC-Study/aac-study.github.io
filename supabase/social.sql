@@ -534,6 +534,12 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select m.chat_id from public.messages m where m.id = p_msg and (m.expires_at is null or m.expires_at > now())
     and exists(select 1 from public.chat_members k where k.chat_id = m.chat_id and k.user_id = auth.uid());
 $$;
+-- не участник — всегда сначала «не участник», до любых других проверок: чужой не отличит настоящую группу от случайного id (BN3)
+create or replace function public.sc_need_member(p_chat uuid) returns void
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+begin
+  if not exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid()) then raise exception 'sc_err_not_member'; end if;
+end $$;
 -- запрещённые слова ищем «на вид», как имена (name_key): без невидимых и надстрочных знаков (и зачёркивания U+0336),
 -- NFKD (ｐｌｏｈ → ploh), похожие латинские/кириллические буквы — одни и те же; знаки внутри слова («пло·хое», «пло-хое»)
 -- не разрывают слово. Пробелы остаются границей: слово не ищем через два соседних (круг 19, AM2)
@@ -759,6 +765,7 @@ begin
   if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
   select * into c from public.chats where id = new.chat_id;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
+  if coalesce(current_setting('sc.internal', true), '') <> '1' then perform public.sc_need_member(new.chat_id); end if;   -- BN3
   new.created_at := now(); new.updated_at := now(); new.deleted := false; new.edited_at := null; new.expires_at := null;
 
   if new.kind = 'system' then
@@ -1106,6 +1113,7 @@ create or replace function public.sc_group_add(p_chat uuid, p_users uuid[]) retu
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); x uuid; n int := 0; total int; b public.chat_bans;
 begin
+  perform public.sc_need_member(p_chat);   -- BN3
   -- размер — до любой работы: в группе всё равно не больше 50 (огромный список занимал базу на секунды, круг 5)
   if coalesce(cardinality(p_users), 0) > 50 then raise exception 'sc_err_group_full'; end if;
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
@@ -1167,6 +1175,7 @@ create or replace function public.sc_member_action(p_chat uuid, p_user uuid, p_a
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); a public.chat_members; t public.chat_members; ok boolean; until_at timestamptz;
 begin
+  perform public.sc_need_member(p_chat);   -- BN3
   -- срок — текстом и проверяем сами: «not-a-date» в параметре timestamptz давал сырую ошибку базы (круг 8)
   if p_until is not null then
     begin until_at := p_until::timestamptz; exception when others then raise exception 'sc_err_generic'; end;
@@ -1260,6 +1269,7 @@ create or replace function public.sc_group_delete(p_chat uuid) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_need_member(p_chat);   -- BN3
   if not exists(select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
       where m.chat_id = p_chat and m.user_id = me and m.role = 'owner' and c.kind = 'group') then
     raise exception 'sc_err_no_rights';
@@ -1275,6 +1285,7 @@ declare me uuid := public.sc_uid(); k text; w text[];
   set_keys text[] := array['p_text','p_photos','p_files','p_stickers','p_links','p_reactions','p_add','p_pin','p_info',
                            'only_admins','slow_sec','autodel_sec','autodel_scope','banned_words'];
 begin
+  perform public.sc_need_member(p_chat);   -- BN3: до лимита частоты и прав
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   perform public.sc_rate_take('gupd', 20, 2);   -- правки группы по кругу (круг 27, BA1)
   if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["int",0,86400],"autodel_sec":["int",0,31622400],
@@ -1316,8 +1327,11 @@ begin
   if p_patch ? 'banned_words' then
     if exists(select 1 from jsonb_array_elements(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) x
               where jsonb_typeof(x) <> 'string') then raise exception 'sc_err_generic'; end if;
-    select coalesce(array_agg(distinct left(btrim(x), 40)), '{}') into w
-      from jsonb_array_elements_text(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) x where btrim(x) <> '';   -- null — пустой список (BB7)
+    -- больше 200 — первые 200 по порядку, а не сырая ошибка базы (K4); null — пустой список (BB7)
+    select coalesce(array_agg(v order by o), '{}') into w from (
+      select left(btrim(x), 40) v, min(o) o
+        from jsonb_array_elements_text(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) with ordinality t(x, o)
+       where btrim(x) <> '' group by 1 order by 2 limit 200) a;
   end if;
   update public.chats set
     title = case when p_patch ? 'title' then btrim(p_patch->>'title') else title end,
@@ -1345,6 +1359,7 @@ create or replace function public.sc_pin_message(p_chat uuid, p_msg bigint) retu
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); other uuid;
 begin
+  perform public.sc_need_member(p_chat);   -- BN3
   if not public.sc_can(p_chat, me, 'pin') then raise exception 'sc_err_no_rights'; end if;
   perform public.sc_rate_take('pin', 20, 2);   -- закреп по кругу не должен молотить базу (круг 27, BA1)
   -- в личке — только пока друзья и никто никого не заблокировал (круг 3)
@@ -1465,11 +1480,15 @@ do $b$ begin
 exception when others then raise notice 'chat bucket: %', sqlerrm;
 end $b$;
 
-drop policy if exists "chat files: members read" on storage.objects;
--- без подписанных ссылок (/object/sign): они работают без входа и после исключения из чата; сайт их не делает (круг 13, AA4)
-create policy "chat files: members read" on storage.objects for select to authenticated
-  using (bucket_id = 'chat' and public.sc_is_member(public.sc_try_uuid((storage.foldername(name))[1]))
-         and coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/sign(/|$)');
+-- участник видит файл, только если на него указывает живое сообщение этого чата или файл его собственный (ещё не отправлен,
+-- повтор отправки): иначе истёкшие, неотправленные и потерянные файлы видели все, и вступившие позже (BN1)
+create or replace function public.sc_chat_file_ok(p_name text) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select public.sc_is_member(public.sc_try_uuid((storage.foldername(p_name))[1]))
+     and ((storage.foldername(p_name))[2] = auth.uid()::text
+          or exists(select 1 from public.messages m where m.media_path = p_name and not m.deleted
+                      and m.chat_id = public.sc_try_uuid((storage.foldername(p_name))[1]) and (m.expires_at is null or m.expires_at > now())));
+$$;
 drop policy if exists "chat files: upload own" on storage.objects;
 -- путь одноразовый: под уже отправленным файлом (сообщение ещё есть, даже удалённое по сроку) другой файл не положить —
 -- иначе «удалить объект и загрузить снова» подменяло файл у всех без пометки (круг 21, AQ1). Сайт каждый раз берёт новый путь.
@@ -1489,6 +1508,12 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 revoke execute on function public.sc_file_del_ok(text) from public, anon;
 grant execute on function public.sc_file_del_ok(text) to authenticated;
+drop policy if exists "chat files: members read" on storage.objects;
+-- без подписанных ссылок (/object/sign): они работают без входа и после исключения из чата; сайт их не делает (круг 13, AA4)
+-- удаление (Storage: DELETE … RETURNING) проверяет и чтение: удалить файл чужого удалённого сообщения админ с правом «удалять» может
+create policy "chat files: members read" on storage.objects for select to authenticated
+  using (bucket_id = 'chat' and (public.sc_chat_file_ok(name) or (current_setting('request.method', true) = 'DELETE' and public.sc_file_del_ok(name)))
+         and coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/sign(/|$)');
 drop policy if exists "chat files: delete own" on storage.objects;
 create policy "chat files: delete own" on storage.objects for delete to authenticated
   using (bucket_id = 'chat' and public.sc_file_del_ok(name));
@@ -1504,6 +1529,21 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 revoke execute on function public.sc_orphan_files(int) from public, anon, authenticated;
 grant execute on function public.sc_orphan_files(int) to service_role;
+-- сообщения с истёкшим сроком (автоудаление) стираем по-настоящему: раз в 10 минут из hw_tick, кусками (BM4).
+-- Реакции уходят каскадом, закреп с такого сообщения снимаем; файлы потом уберёт sc_orphan_files
+create or replace function public.sc_expired_purge(p_limit int default 500) returns int
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare n int;
+begin
+  with d as (delete from public.messages where id in (select m.id from public.messages m
+      where m.expires_at is not null and m.expires_at < now() - interval '1 minute'
+      order by m.expires_at limit least(greatest(coalesce(p_limit, 500), 1), 2000)) returning id, chat_id),
+    u as (update public.chats c set pinned_msg_id = null from d where c.id = d.chat_id and c.pinned_msg_id = d.id returning 1)
+  select count(*) into n from d;
+  return n;
+end $$;
+revoke execute on function public.sc_expired_purge(int) from public, anon, authenticated;
+grant execute on function public.sc_expired_purge(int) to service_role;
 
 -- Лимиты файлов, точно и для одновременных загрузок (проверка 28.12, круг 2).
 -- Storage проверяет права в транзакции, которую откатывает, а файл записывает потом отдельно —
@@ -1521,6 +1561,12 @@ begin
   -- запись по подписанной ссылке делает сам Storage (service_role) — закрыта всем, и уже выданные ссылки тоже (круг 30, BG1)
   if new.bucket_id in ('avatars', 'chat') and coalesce(current_setting('storage.operation', true), '') in ('storage.object.sign_upload_url', 'storage.object.upload_signed') then
     raise exception 'sc_err_generic' using errcode = '42501';
+  end if;
+  -- чужая папка (или без входа): молча дальше, откажет политика — до проверки «путь занят», иначе по ответу узнавали,
+  -- есть ли сообщение с этим путём в чужом чате (BN2). Сам Storage (is_service) проверяем дальше, как раньше
+  if new.bucket_id in ('avatars', 'chat') and not public.is_service()
+     and (storage.foldername(new.name))[case when new.bucket_id = 'chat' then 2 else 1 end] is distinct from auth.uid()::text then
+    return new;
   end if;
   -- на файл уже есть сообщение: не заменять и не переносить никому, и Storage тоже (иначе отправленное фото подменяли, BG1)
   if exists(select 1 from public.messages m where m.media_path = any(array[case when new.bucket_id = 'chat' then new.name end,
@@ -1852,6 +1898,56 @@ begin
   grant execute on function public.report_issue_guest(jsonb) to anon;
   grant execute on function public.api_pre_request() to anon, authenticated;   -- в том же блоке: без окна 403 при повторном запуске (AF5)
 end $$;
+-- K4 (закрываем семью): сырые ошибки базы классов 22 и 23 (проверка, тип, число вне диапазона, длина, null, ключ…)
+-- от странного ввода — общим sc_err_generic, без строки данных в ответе. Один раз для всех, а не по полю: каждую
+-- функцию сайта с параметрами и каждую функцию триггера оборачиваем в блок-перехватчик. Свои коды (одно слово:
+-- sc_err_…, err_…, not_admin) проходят как есть, со всеми полями (hint — сколько ждать). Помощники политик не трогаем.
+-- Повторный запуск setup пересоздаёт функции выше — и они снова оборачиваются здесь; метка aac_k4_guard — уже обёрнута.
+do $w$
+declare r record; head text; body text; src text;
+begin
+  for r in select p.oid, p.prosrc from pg_proc p join pg_language l on l.oid = p.prolang
+           where p.pronamespace = 'public'::regnamespace and l.lanname = 'plpgsql' and position('aac_k4_guard' in p.prosrc) = 0
+             and not exists(select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')
+             and ((p.pronargs > 0 and has_function_privilege('authenticated', p.oid, 'execute')
+                   and not exists(select 1 from pg_depend d where d.refobjid = p.oid and d.classid = 'pg_policy'::regclass))
+               or exists(select 1 from pg_trigger t where t.tgfoid = p.oid and not t.tgisinternal)) loop
+    head := substring(r.prosrc from '^((\s*#[^\n]*\n)*)');   -- #variable_conflict и т. п. — только в самом начале
+    body := regexp_replace(substr(r.prosrc, coalesce(length(head), 0) + 1), ';?\s*$', '');
+    src := coalesce(head, '') || E'\n<<aac_k4_guard>>\nbegin\n' || body || E';\nexception when others then\n'
+      || E'  if sqlstate ~ ''^2[23]'' and sqlerrm !~ ''^[a-z][a-z0-9_]*$'' then raise exception ''sc_err_generic''; end if;\n  raise;\nend\n';
+    src := replace(pg_get_functiondef(r.oid), '$function$' || r.prosrc || '$function$', '$function$' || src || '$function$');
+    if position('aac_k4_guard' in src) = 0 then raise notice 'K4 guard: % not wrapped', r.oid::regprocedure; continue; end if;
+    begin execute src; exception when others then raise notice 'K4 guard: % kept as is (%)', r.oid::regprocedure, sqlerrm; end;   -- setup не останавливаем
+  end loop;
+end $w$;
+-- то же для прямой записи сайта в таблицы (REST): «не пусто» и проверки столбцов смотрим до самой записи, последним
+-- триггером BEFORE (имя на zzz — после остальных, они могли поправить строку) — отказ sc_err_generic вместо сырого 23502/23514.
+-- Таблицы — все, куда authenticated может писать хоть один столбец. Dashboard/SQL и функция push (service) — как раньше
+create or replace function public.sc_row_guard() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare j jsonb := to_jsonb(new); a record; ok boolean;
+begin
+  if public.is_service() then return new; end if;
+  for a in select attname from pg_attribute where attrelid = tg_relid and attnum > 0 and not attisdropped and attnotnull and attgenerated = '' loop
+    if j->a.attname is null or jsonb_typeof(j->a.attname) = 'null' then raise exception 'sc_err_generic'; end if;
+  end loop;
+  for a in select pg_get_expr(conbin, conrelid) e from pg_constraint where conrelid = tg_relid and contype = 'c' loop
+    execute format('select coalesce((%s), true) from (select ($1::%s).*) _', a.e, tg_relid::regclass) into ok using new;
+    if not ok then raise exception 'sc_err_generic'; end if;
+  end loop;
+  return new;
+end $$;
+revoke execute on function public.sc_row_guard() from public, anon, authenticated;
+do $g$
+declare r record;
+begin
+  for r in select c.oid::regclass t from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'
+           and (has_any_column_privilege('authenticated', c.oid, 'INSERT') or has_any_column_privilege('authenticated', c.oid, 'UPDATE')) loop
+    execute format('drop trigger if exists zzz_k4_row on %s', r.t);
+    execute format('create trigger zzz_k4_row before insert or update on %s for each row execute function public.sc_row_guard()', r.t);
+  end loop;
+end $g$;
 do $$ begin
   alter role authenticator set pgrst.db_pre_request = 'public.api_pre_request';
   notify pgrst, 'reload config';

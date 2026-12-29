@@ -93,6 +93,62 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
     await step('chat file in victim\'s folder: 300 MB used', () => same(file,
       () => sql("set session_replication_role = replica; insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(grp + '/' + V.id + '/big') + ", '{\"size\": 300000000}')"),
       () => sql("set session_replication_role = replica; delete from storage.objects where bucket_id = 'chat' and name = " + q(grp + '/' + V.id + '/big'))));
+    // BN2: «путь занят сообщением» не раньше «чужая папка»: по ответу не узнать, есть ли в чужом чате сообщение с этим путём
+    const used = grp + '/' + V.id + '/used-' + N + '.jpg';
+    await step('chat file into victim\'s folder on a path a victim\'s message uses (BN2)', () => same(
+      (tok) => call('POST', '/storage/v1/object/chat/' + used, JPG, tok, { 'Content-Type': 'image/jpeg' }),
+      () => sql("insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(grp) + ", " + q(V.id) + ", 'photo', " + q(used) + ")"),
+      () => sql("delete from public.messages where media_path = " + q(used))));
+    // BN3: не участник получает одно и то же от каждой функции чата — что для настоящей чужой группы, что для случайного id
+    await step('every chat function: a real foreign group and a random id answer the same (BN3)', async () => {
+      const X = await mk('x');
+      const msg = Number(sql("insert into public.messages(chat_id, sender_id, body) values (" + q(grp) + ", " + q(V.id) + ", 'hi') returning id").split('\n')[0]);
+      const rndChat = '00000000-0000-4000-8000-' + String(N).padStart(12, '0'), rndMsg = msg + 1000000;
+      const api = (await call('GET', '/rest/v1/', null, SK)).j;
+      const val = { p_users: [V.id], p_user: V.id, p_action: 'kick', p_until: null, p_rights: {}, p_patch: { only_admins: true }, p_on: true, p_emoji: '👍', p_members: [V.id] };
+      const fns = Object.keys(api.paths).filter((p) => p.startsWith('/rpc/')).map((p) => {
+        const prm = ((api.paths[p].post || {}).parameters || []).find((x) => x.in === 'body');
+        return [p, Object.keys((prm && prm.schema && prm.schema.properties) || {})];
+      }).filter(([, ks]) => ks.includes('p_chat') || ks.includes('p_msg'));
+      assert.ok(fns.length >= 12, 'chat functions found: ' + fns.length);
+      const diff = [];
+      for (const [p, ks] of fns) {
+        const args = (chat, m) => { const a = {}; ks.forEach((k) => { a[k] = k === 'p_chat' ? chat : k === 'p_msg' ? m : val[k] !== undefined ? val[k] : 'x'; }); return a; };
+        for (let i = 0; i < 3; i++) {   // и после нескольких раз подряд (лимит частоты — тоже после «не участник»)
+          sql("delete from public.sc_rate where user_id = " + q(X.id));
+          const a = await call('POST', '/rest/v1' + p, args(grp, msg), X.tok), b = await call('POST', '/rest/v1' + p, args(rndChat, rndMsg), X.tok);
+          if (shape(a) !== shape(b)) { diff.push(p + ': ' + shape(a) + ' vs ' + shape(b)); break; }
+        }
+      }
+      for (const kind of ['system', 'text']) {
+        const a = await call('POST', '/rest/v1/messages', { chat_id: grp, kind, body: 'x' }, X.tok), b = await call('POST', '/rest/v1/messages', { chat_id: rndChat, kind, body: 'x' }, X.tok);
+        if (shape(a) !== shape(b)) diff.push('messages ' + kind + ': ' + shape(a) + ' vs ' + shape(b));
+      }
+      // лимит частоты не раньше «не участник»: 25 правок подряд в чужую группу
+      sql("delete from public.sc_rate where user_id = " + q(X.id));
+      let last; for (let i = 0; i < 25; i++) last = await call('POST', '/rest/v1/rpc/sc_group_update', { p_chat: grp, p_patch: { only_admins: true } }, X.tok);
+      if (!/sc_err_not_member/.test(JSON.stringify(last.j))) diff.push('sc_group_update x25: ' + shape(last));
+      assert.deepStrictEqual(diff, []);
+    });
+    // BN1 через настоящий Storage: файл видят, пока на него указывает живое сообщение; автор — всегда; админ чата удаляет чужой
+    await step('chat file read only via a live message; author always; owner deletes a deleted message\'s file (BN1)', async () => {
+      const pth = grp + '/' + V.id + '/bn1-' + N + '.jpg';
+      const get = (tok) => call('GET', '/storage/v1/object/authenticated/chat/' + pth, null, tok).then((r) => r.s);
+      assert.strictEqual((await call('POST', '/storage/v1/object/chat/' + pth, JPG, V.tok, { 'Content-Type': 'image/jpeg' })).s, 200);
+      assert.notStrictEqual(await get(E.tok), 200, 'not sent yet: other member cannot read');
+      assert.strictEqual(await get(V.tok), 200, 'author reads (composer preview, retry)');
+      const m = (await call('POST', '/rest/v1/messages?select=id', { chat_id: grp, kind: 'photo', media_path: pth }, V.tok, { Prefer: 'return=representation' })).j;
+      assert.ok(Array.isArray(m) && m[0], JSON.stringify(m));
+      assert.strictEqual(await get(E.tok), 200, 'sent: member reads');
+      sql("update public.messages set expires_at = now() - interval '1 second' where id = " + m[0].id);
+      assert.notStrictEqual(await get(E.tok), 200, 'expired: member cannot read');
+      sql("update public.messages set expires_at = null where id = " + m[0].id);
+      assert.strictEqual((await call('POST', '/rest/v1/rpc/sc_delete_message', { p_msg: m[0].id }, E.tok)).s, 204);
+      assert.notStrictEqual(await get(E.tok), 200, 'deleted message: member cannot read');
+      const d = await call('DELETE', '/storage/v1/object/chat', { prefixes: [pth] }, E.tok);
+      assert.ok(d.s === 200 && Array.isArray(d.j) && d.j.length === 1, 'owner removes it: ' + JSON.stringify(d.j));
+      assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(pth)), '0');
+    });
     await step('own upload through Storage is still counted (Storage writes the file without the user: BE2 skip must not hit it)', async () => {
       const r = await call('POST', '/storage/v1/object/avatars/' + E.id + '/own.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
       assert.strictEqual(r.s, 200, JSON.stringify(r.j));
