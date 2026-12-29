@@ -597,13 +597,14 @@ begin
     exception when others then skipped := skipped || r.id::text;
     end;
   end loop;
+  perform set_config('aac.setup_cleanup', case when cardinality(skipped) > 0 then 'skipped' else '' end, false);   -- для строки результата (setup_report)
   if cardinality(skipped) > 0 then raise notice 'чистка оформления пропустила профили (поправить вручную): %', skipped; end if;
   -- Фон группы: только неизвестные сайту id. Уровни тут не смотрим: старая база фон не проверяла, а ставить его могли
   -- и участники с правом «информация», и владелец, которого уже нет, — честный фон пропал бы (круг 8)
   begin
     update public.chats c set bg = null
       where c.bg is not null and not exists(select 1 from public.sc_style_levels s where s.kind = 'bg' and s.id = c.bg);
-  exception when others then raise notice 'чистка фона групп пропущена: %', sqlerrm;
+  exception when others then raise notice 'чистка фона групп пропущена: %', sqlerrm; perform set_config('aac.setup_cleanup', 'skipped', false);
   end;
 end $$;
 
@@ -1465,6 +1466,28 @@ declare ok boolean := true;
 begin
   begin ok := coalesce(public.sess_ok(), true); exception when others then ok := true; end;
   if not ok then raise exception 'session_revoked' using errcode = 'PT401'; end if;
+end $$;
+
+-- Строка результата установки (круг 18, AL3): что не вышло, видно в результате Run, а не только в NOTICE
+-- (SQL Editor может их не показать). Смотрим на итог в базе; чистку оформления — по отметке из её блока.
+create or replace function public.setup_report() returns text
+language plpgsql set search_path = public, pg_temp as $$
+declare out text := ''; bad boolean := false; ok boolean; c text[];
+begin
+  -- каждая проверка — отдельный запрос: нет прав на одну таблицу — ✗ только у неё
+  foreach c slice 1 in array array[
+    ['Напоминания', 'select exists(select 1 from pg_extension where extname = ''pg_cron'')'],
+    ['Аватарки', 'select exists(select 1 from storage.buckets where id = ''avatars'' and allowed_mime_types is not null)'],
+    ['Файлы чата', 'select exists(select 1 from storage.buckets where id = ''chat'' and not public and allowed_mime_types is not null)'],
+    ['Лимит файлов', 'select exists(select 1 from pg_trigger where tgname = ''aac_storage_quota'' and tgrelid = ''storage.objects''::regclass)'],
+    ['Без 2FA', 'select exists(select 1 from pg_trigger where tgname = ''mfa_block'' and tgrelid = ''auth.mfa_factors''::regclass) and not exists(select 1 from auth.mfa_factors)'],
+    ['Выход сразу', 'select exists(select 1 from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname = ''authenticator'' and ''pgrst.db_pre_request=public.api_pre_request'' = any(s.setconfig))'],
+    ['Оформление', 'select coalesce(current_setting(''aac.setup_cleanup'', true), '''') = '''' and not exists(select 1 from public.chats c where c.bg is not null and not exists(select 1 from public.sc_style_levels l where l.kind = ''bg'' and l.id = c.bg))']] loop
+    begin execute c[2] into ok; exception when others then ok := false; end;   -- не смогли посмотреть — считаем, что не вышло
+    out := out || ' ' || c[1] || ': ' || case when ok then '✓' else '✗' end;
+    bad := bad or not coalesce(ok, false);
+  end loop;
+  return 'Готово! База настроена.' || out || case when bad then ' — есть ✗: напиши Claude' else '' end;
 end $$;
 
 -- Функции (проверка 28.12, круг 2): снаружи можно звать только то, что зовёт сайт, и помощники политик

@@ -31,16 +31,17 @@
 <body>
 <main>
   <h1>Настройка базы</h1>
-  <p>Делается один раз. Нужно только администратору сайта.</p>
+  <p>Делается при установке и при каждом обновлении базы. Нужно только администратору сайта.</p>
 
   <div class="card">
     <h2><span class="n">1</span>Код приглашения</h2>
-    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. Минимум 6 символов.</p>
+    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. Минимум 6 символов. Запускаешь повторно — впиши текущий код (он есть на странице админа), иначе он заменится этим.</p>
     <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="например AAC-2026-...">
     <button id="copyDb" disabled>Скопировать код базы</button>
     <div class="err" id="err1"></div>
-    <p>Потом в Supabase: <b>SQL Editor</b> → <b>New query</b> → вставить → <b>Run</b>.</p>
-    <p>Один раз: <b>Authentication</b> → <b>Multi-Factor</b> → <b>TOTP</b>, <b>Phone</b> и <b>WebAuthn</b> → <b>Disabled</b> → <b>Save</b>. Сайт двухфакторный вход не использует. Код базы удаляет уже добавленные факторы; проверить: <b>SQL Editor</b> → <code>select count(*) from auth.mfa_factors</code> → должно быть 0.</p>
+    <p>Потом в Supabase: <b>SQL Editor</b> → <b>New query</b> → вставить → <b>Run</b>. Запускать, когда на сайте мало людей: на секунду несколько запросов могут не пройти.</p>
+    <p>После <b>Run</b> в строке результата всё должно быть ✓. Есть ✗ — скопировать эту строку и написать Claude.</p>
+    <p>Один раз: <b>Authentication</b> → <b>Multi-Factor</b> → <b>TOTP</b>, <b>Phone</b> и <b>WebAuthn</b> → <b>Disabled</b> → <b>Save</b>. Сайт двухфакторный вход не использует. Код базы удаляет уже добавленные факторы; проверить: <b>SQL Editor</b> → <code>select count(*) from auth.mfa_factors</code> → должно быть 0. Не 0 — проверить, что MFA выключен (как выше), и снова <b>Run</b>; всё ещё не 0 — написать Claude.</p>
     <p>После <b>Run</b> проверить: <b>SQL Editor</b> → <code>select value from public.app_secrets where key = 'session_check';</code> → должно быть <code>on</code>. Если начинается с <code>off</code>, после смены пароля или «выйти» старый вход ещё до 1 часа работает. Ровно <code>off</code> — выключали сами; включить: <code>update public.app_secrets set value = 'on' where key = 'session_check';</code>. <code>off (self-test …)</code> — выключила проверка при установке, причина в скобках: не включать, написать Claude.</p>
   </div>
 
@@ -52,8 +53,9 @@
   </div>
 
   <div class="card">
-    <h2><span class="n">3</span>Красивые письма (по желанию)</h2>
-    <p>В Supabase: <b>Authentication</b> → <b>Emails</b> → вкладка письма. В поле <b>Subject</b> вставить тему, в поле с текстом письма вставить письмо → <b>Save</b>.</p>
+    <h2><span class="n">3</span>Письма</h2>
+    <p>При обновлении сайта — обязательно, все письма заново: в старых письмах имя (<code>{{ .Data.name }}</code>) и старые тексты. Новый проект — по желанию.</p>
+    <p>В Supabase: <b>Authentication</b> → <b>Emails</b> (страница <b>Email Templates</b>) → вкладка письма. В поле <b>Subject</b> вставить тему, в поле с текстом письма вставить письмо → <b>Save</b>.</p>
     <p>На новых бесплатных проектах Supabase даёт менять письма только после подключения своей почты (SMTP).</p>
     <div id="mails"></div>
     <div class="err" id="err3"></div>
@@ -170,7 +172,7 @@
     err1.textContent = '';
     var sql = files.schema + '\n\n' + files.social + (files.keys || '') + (files.hw || '') +
       "\n\n-- код приглашения\nupdate public.app_secrets set value = '" + code + "' where key = 'invite_code';\n" +
-      "select 'Готово! База настроена.' || case when exists (select 1 from pg_extension where extname = 'pg_cron') then ' Напоминания: ✓' else ' Напоминания: ✗ (напиши Claude)' end as result;\n";
+      "select public.setup_report() as result;\n";
     copy(sql, dbBtn, 'Скопировать код базы');
   });
   fnBtn.addEventListener('click', function () { copy(files.fn, fnBtn, 'Скопировать код функции push'); });

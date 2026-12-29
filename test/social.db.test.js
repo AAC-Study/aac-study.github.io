@@ -1325,6 +1325,14 @@ step('AH5 switch text; AH4 self-test counts rows, not stats; AH1 policy helpers 
   assert.strictEqual(admin("select email from auth.users where id = " + q(m)), 'agfree.one@gmail.com');
   assert.ok(v);
 });
+step('AL3 setup result row: each outcome ✓/✗, any ✗ → «напиши Claude»; not callable by users', function () {
+  const r = admin("select public.setup_report()");
+  assert.ok(/^Готово! База настроена\. Напоминания: [✓✗] Аватарки: [✓✗] Файлы чата: [✓✗] Лимит файлов: [✓✗] Без 2FA: [✓✗] Выход сразу: [✓✗] Оформление: ✓/.test(r), r);
+  assert.strictEqual(/✗/.test(r), / — есть ✗: напиши Claude$/.test(r), r);
+  const sk = psql(['-d', DB], "select set_config('aac.setup_cleanup', 'skipped', false) \\g /dev/null\nselect public.setup_report();").trim();
+  assert.ok(/Оформление: ✗ — есть ✗: напиши Claude$/.test(sk), sk);
+  assert.ok(!as(newUser('AL r'), "select public.setup_report()").ok, 'users cannot call it');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);
