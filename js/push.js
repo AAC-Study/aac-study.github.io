@@ -90,14 +90,22 @@
         return s || registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) });
       });
     }).then(function (sub) {
-      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua }).catch(function (e) {
+      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua }).then(function () { return sub; }, function (e) {
         // адрес этого браузера записан на другой аккаунт (сменили вход) — берём новый адрес, старый перестанет получать пуши
         if (!e || e.status !== 409) throw e;
         return sub.unsubscribe().then(function () {
           return registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(U.storage.get('push_vapid', '')) });
-        }).then(function (s2) { return fn({ action: 'save', sub: s2.toJSON(), lang: lang, ua: ua }); });
+        }).then(function (s2) { return fn({ action: 'save', sub: s2.toJSON(), lang: lang, ua: ua }).then(function () { return s2; }); });
       });
-    }).then(function () { synced = (Store.auth.current() || {}).id + '|' + lang; });
+    }).then(function (sub) {
+      synced = (Store.auth.current() || {}).id + '|' + lang;
+      U.storage.set('push_saved', (Store.auth.current() || {}).id + '|' + sub.endpoint);   // «включено» = сервер принял это устройство
+    }, function (e) {
+      // сервер не принял адрес этого браузера: выключено и понятная причина, а не «включено» без устройства (BK2)
+      if (e && (e.status === 400 || e.status === 409)) { U.storage.set('push_saved', ''); throw new Error('push_old'); }
+      if (U.storage.get('push_saved', null) === null) U.storage.set('push_saved', '');   // сбой до первого «принято» — тоже не «включено»
+      throw e;
+    });
   }
   var synced = null;
   var Push = {
@@ -107,7 +115,10 @@
       if (reason() || Notification.permission !== 'granted') return Promise.resolve(false);
       if (U.storage.get('push_on', null) === false) return Promise.resolve(false);   // выключил сам кнопкой
       if (!server()) return Promise.resolve(true);
-      return mySub().then(function (s) { return !!s; }, function () { return false; });
+      return mySub().then(function (s) {
+        var saved = U.storage.get('push_saved', null);   // null — включили до этой проверки: как раньше
+        return !!s && (saved === null || saved === (Store.auth.current() || {}).id + '|' + s.endpoint);
+      }, function () { return false; });
     },
     /* вызывать только из нажатия кнопки (так требуют браузеры) */
     enable: function () {
@@ -180,7 +191,7 @@
     if (synced === key) return;
     synced = key;
     reg().then(subscribeAndSave).then(function () { U.storage.set('push_on', true); })
-      .catch(function () { synced = null; /* попробуем в следующий раз */ });
+      .catch(function (e) { if (!e || e.message !== 'push_old') synced = null; /* сбой сети — в следующий раз; отказ сервера — не повторяем */ });
   }
   document.addEventListener('langchange', syncLang);
   document.addEventListener('userchange', syncLang);
