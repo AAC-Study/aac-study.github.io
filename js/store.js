@@ -301,11 +301,27 @@
         })
         .catch(function () { Store.linkNote = 'auth_link_bad'; });
     }
+    /* выход (сам или по сроку): пуши этого аккаунта на этот браузер больше не идут (круг 13, AB3). Пока вход действует,
+       функция push удаляет подписку; не вышло — отписываемся в браузере. При следующем входе push.js запишет её снова. */
+    function dropPush(tok) {
+      if (!tok || !navigator.serviceWorker || !navigator.serviceWorker.getRegistration) return Promise.resolve();
+      return navigator.serviceWorker.getRegistration().then(function (r) { return r && r.pushManager ? r.pushManager.getSubscription() : null; })
+        .then(function (s) {
+          if (!s) return null;
+          return http('POST', '/functions/v1/push', { action: 'remove', endpoint: s.endpoint }, { headers: { Authorization: 'Bearer ' + tok } })
+            .catch(function () { return s.unsubscribe(); });
+        }).catch(function () {});
+    }
     function expireAtStart() {
       if (!sess) return Promise.resolve();
       if (!Policy.expired()) { Policy.ensure(); return Promise.resolve(); }
       Store.linkNote = 'auth_expired';
-      var p = http('POST', '/auth/v1/logout?scope=local', {}).catch(function () {});   // отзываем вход и на сервере
+      // токен за время простоя мог истечь: берём свежий, чтобы функция push успела удалить подписку
+      var p = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: sess.refresh_token }, { auth: false })
+        .then(function (r) { return r.access_token; }, function () { return sess.access_token; })
+        .then(function (tok) {
+          return dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });   // отзываем вход и на сервере
+        }).catch(function () {});
       return p.then(function () { saveSess(null); me = null; U.storage.set('sb_me_cache', null); Policy.clear(); });
     }
     /* Быстрое открытие: человек уже входил на этом устройстве — сразу показываем сайт по сохранённому профилю,
@@ -448,7 +464,8 @@
         });
       },
       signOut: function () {
-        var p = sess ? http('POST', '/auth/v1/logout?scope=local', {}).catch(function () {}) : Promise.resolve();
+        var tok = sess && sess.access_token;
+        var p = tok ? dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); }).catch(function () {}) : Promise.resolve();
         saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear(); emit(); return p;
       }
     };

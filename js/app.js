@@ -489,7 +489,7 @@
       Store.auth.setPassword(a.value).then(function () {
         var rm = extra && extra.querySelector('input');
         if (rm) Store.policy.start(rm.checked);   // первый пароль после подтверждения: как «Запомнить меня» при входе (круг 12)
-        U.toast(t('pw_done'));
+        U.toast(t(Store.mustPass ? 'pw_first_done' : 'pw_done'));   // первый пароль после подтверждения (круг 13, AB4)
         onDone();
       }, function (er) { btn.disabled = false; showErr(t(er.code || 'err_pass_save')); });
     });
@@ -521,7 +521,7 @@
     var remember = must ? el('label', { class: 'remember' }, [el('input', { type: 'checkbox', id: 'f-remember' }),
       el('span', null, [el('b', null, t('remember_me')), el('small', null, t('remember_hint'))])]) : null;
     authShell(app, [
-      el('h1', { style: 'font-size:24px' }, t('pw_new_title')),
+      el('h1', { style: 'font-size:24px' }, t(must ? 'pw_first_title' : 'pw_new_title')),
       must ? el('p', { class: 'muted' }, t('pw_need')) : null,
       newPassForm(function () { Store.pendingReset = false; Store.mustPass = false; App.go('/'); render(); }, remember),
       must ? null : el('div', { class: 'auth__switch' }, [el('button', { type: 'button', onclick: function () { Store.pendingReset = false; App.go('/'); render(); } }, t('pw_later'))])

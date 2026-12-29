@@ -174,7 +174,8 @@
   function syncLang() {
     if (!server() || reason() || Notification.permission !== 'granted') return;
     var me = Store.auth.current();
-    if (!me || U.storage.get('push_on', null) === false) return;
+    if (!me) { synced = null; return; }   // вышел: при новом входе подписка запишется снова (выход её удаляет, круг 13 AB3)
+    if (U.storage.get('push_on', null) === false) return;
     var key = me.id + '|' + I18N.lang;
     if (synced === key) return;
     synced = key;

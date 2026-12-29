@@ -206,7 +206,7 @@ revoke execute on function public.sc_mark(uuid, uuid, text, boolean) from public
 create or replace function public.sc_uid() returns uuid
 language plpgsql stable set search_path = public, pg_temp as $$
 begin
-  if auth.uid() is null then raise exception 'sc_err_auth'; end if;
+  if auth.uid() is null or not public.sess_ok() then raise exception 'sc_err_auth'; end if;   -- sess_ok: круг 13, AA2
   if exists(select 1 from public.profiles where id = auth.uid() and banned) then raise exception 'sc_err_banned'; end if;
   return auth.uid();
 end $$;
@@ -442,7 +442,7 @@ alter table public.reactions enable row level security;
 create or replace function public.sc_is_member(p_chat uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
-     and not exists(select 1 from public.profiles where id = auth.uid() and banned);
+     and not exists(select 1 from public.profiles where id = auth.uid() and banned) and public.sess_ok();
 $$;
 create or replace function public.sc_try_uuid(p text) returns uuid
 language plpgsql immutable as $$
@@ -1237,8 +1237,10 @@ exception when others then raise notice 'chat bucket: %', sqlerrm;
 end $b$;
 
 drop policy if exists "chat files: members read" on storage.objects;
+-- без подписанных ссылок (/object/sign): они работают без входа и после исключения из чата; сайт их не делает (круг 13, AA4)
 create policy "chat files: members read" on storage.objects for select to authenticated
-  using (bucket_id = 'chat' and public.sc_is_member(public.sc_try_uuid((storage.foldername(name))[1])));
+  using (bucket_id = 'chat' and public.sc_is_member(public.sc_try_uuid((storage.foldername(name))[1]))
+         and coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/sign(/|$)');
 drop policy if exists "chat files: upload own" on storage.objects;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text

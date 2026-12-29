@@ -164,7 +164,8 @@ drop table if exists public.signup_repeat;
 create or replace function public.signup_guard() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if old.email_confirmed_at is null and new.email_confirmed_at is not null then
+  -- только подтверждение по письму: аккаунт, созданный админом сразу подтверждённым, пароль сохраняет (круг 13, AA3)
+  if old.email_confirmed_at is null and new.email_confirmed_at is not null and old.confirmation_sent_at is not null then
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
     delete from public.push_subs where user_id = new.id;
@@ -184,6 +185,19 @@ end $$;
 revoke execute on function public.signup_guard() from public, anon, authenticated;
 drop trigger if exists signup_guard on auth.users;
 create trigger signup_guard before update on auth.users for each row execute function public.signup_guard();
+-- двухфакторный вход сайт не использует: чужой, добавивший фактор с украденного входа, запер бы хозяину смену пароля
+-- (insufficient_aal). Основное — выключить MFA в Dashboard (setup.html); это запасная защита (круг 13, AA1).
+create or replace function public.mfa_block() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  raise exception 'mfa_disabled' using errcode = 'PT403';
+end $$;
+revoke execute on function public.mfa_block() from public, anon, authenticated;
+do $$ begin
+  drop trigger if exists mfa_block on auth.mfa_factors;
+  create trigger mfa_block before insert on auth.mfa_factors for each row execute function public.mfa_block();
+exception when others then raise notice 'mfa_block: % (turn MFA off in Dashboard)', sqlerrm;
+end $$;
 -- смена почты тоже только на разрешённую
 create or replace function public.check_email_change() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
@@ -358,14 +372,33 @@ drop policy if exists "push: own read" on public.push_subs;
 create policy "push: own read" on public.push_subs for select to authenticated using (user_id = auth.uid());
 drop policy if exists "push: own delete" on public.push_subs;
 create policy "push: own delete" on public.push_subs for delete to authenticated using (user_id = auth.uid());
+-- сайт пишет подписки только через функцию push (service_role): старый токен после смены пароля
+-- не вернёт своё устройство прямым POST /rest/v1/push_subs (круг 13, AA2)
+revoke insert, update, delete on public.push_subs from anon, authenticated;
 
 -- ---------- админка: код приглашения и бан ----------
 -- banned меняет только админ (через admin_ban); сам человек его поменять не может (update разрешён только на name, avatar_url, frame, prefs).
 alter table public.profiles add column if not exists banned boolean not null default false;
 
+-- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
+-- Нет доступа к auth.sessions (Supabase может закрыть) — никого не блокируем, только NOTICE ниже.
+create or replace function public.sess_ok() returns boolean
+language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare sid text := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
+begin
+  if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+     or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
+  return exists(select 1 from auth.sessions where id = sid::uuid);
+end $$;
+revoke execute on function public.sess_ok() from public, anon, authenticated;
+do $$ begin
+  if not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then
+    raise notice 'auth.sessions: no access, an old token keeps working up to 1 hour after a password change';
+  end if;
+end $$;
 create or replace function public.me_ok() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists(select 1 from public.profiles where id = auth.uid() and not banned);
+  select exists(select 1 from public.profiles where id = auth.uid() and not banned) and public.sess_ok();
 $$;
 -- запись без пользователя: SQL Editor, Dashboard, pg_cron, функция push (service_role). Тогда проверки «за человека»
 -- в триггерах не делаем (иначе правка в Dashboard падала, круг 4). Браузер сюда не попадает: у него роль anon/authenticated.
@@ -376,7 +409,7 @@ $$;
 revoke execute on function public.is_service() from public, anon, authenticated;
 create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin' and not banned);
+  select exists(select 1 from public.profiles where id = auth.uid() and role = 'admin' and not banned) and public.sess_ok();
 $$;
 
 create or replace function public.admin_invite_get() returns text
@@ -428,7 +461,8 @@ create policy "push: own update" on public.push_subs for update to authenticated
 
 -- забаненный со старым токеном видит только себя (проверка 28.12, круг 2)
 drop policy if exists "profiles: read by members" on public.profiles;
-create policy "profiles: read by members" on public.profiles for select to authenticated using (id = auth.uid() or (confirmed and public.me_ok()));
+-- (select …) — один раз на запрос, а не на каждую строку (в me_ok теперь ещё проверка входа, круг 13)
+create policy "profiles: read by members" on public.profiles for select to authenticated using (id = auth.uid() or (confirmed and (select public.me_ok())));
 
 -- ---------- что из профиля видят другие (проверка 28.12) ----------
 -- Другим видны только эти столбцы; last_seen (в сети ли) — только через sc_presence, где учтена блокировка.
