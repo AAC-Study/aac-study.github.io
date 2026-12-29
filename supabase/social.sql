@@ -1481,9 +1481,10 @@ declare f text;
     'sc_group_delete(uuid)', 'sc_group_update(uuid,jsonb)', 'sc_pin_message(uuid,bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
     'sc_seen()', 'sc_presence(uuid[])',
-    -- в политиках и в вычисляемом столбце pub_prefs
+    -- в политиках и в вычисляемом столбце pub_prefs; sc_msg_chat — в политике прошлой версии (откат на старый SQL, круг 16 AH1)
     'me_ok()', 'sc_is_member(uuid)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
-    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()'];
+    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()', 'sc_msg_chat(bigint)'];
+  r record;
 begin
   for f in select p.oid::regprocedure::text from pg_proc p
            where p.pronamespace = 'public'::regnamespace
@@ -1492,6 +1493,15 @@ begin
   end loop;
   foreach f in array site loop
     execute format('grant execute on function public.%s to authenticated', f);
+  end loop;
+  -- всё, что зовут политики (таблицы и Storage), — тем ролям, к которым политика относится: иначе 403 на всю таблицу
+  -- (политика «для всех» — только authenticated: anon помощников не получает)
+  for r in select distinct d.refobjid::regprocedure::text fn, coalesce(g.rolname, 'authenticated') rl
+           from pg_policy pol join pg_depend d on d.classid = 'pg_policy'::regclass and d.objid = pol.oid and d.refclassid = 'pg_proc'::regclass
+           join pg_proc p on p.oid = d.refobjid and p.pronamespace = 'public'::regnamespace
+           cross join unnest(pol.polroles) x left join pg_roles g on g.oid = x
+           where g.rolname in ('anon', 'authenticated') or x = 0 loop
+    execute format('grant execute on function %s to %I', r.fn, r.rl);
   end loop;
   grant execute on function public.report_issue_guest(jsonb) to anon;
   grant execute on function public.api_pre_request() to anon, authenticated;   -- в том же блоке: без окна 403 при повторном запуске (AF5)

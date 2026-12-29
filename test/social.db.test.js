@@ -290,7 +290,8 @@ step('security 03.11: drafts total size, prefs size, message chat id hidden from
     const cid = admin("select chat_id from public.messages where id = " + mid);
     const members = admin("select string_agg(user_id::text, ',') from public.chat_members where chat_id = '" + cid + "'");
     const outsider = [A, B, C].filter(u => members.indexOf(u) < 0)[0];
-    if (outsider) fails(outsider, "select public.sc_msg_chat(" + mid + ")", 'permission denied');   // круг 4: снаружи закрыта совсем
+    // открыта снова для старой политики реакций (откат, круг 16 AH1), но чужой чат не выдаёт
+    if (outsider) assert.strictEqual(ok(outsider, "select coalesce(public.sc_msg_chat(" + mid + ")::text, 'null')"), 'null');
   }
 });
 step('presence: sc_seen marks me, sc_presence shows others, not to blocked people, not to anon', function () {
@@ -961,10 +962,10 @@ step('H1 Dashboard/SQL (no user) can edit messages and profiles; a browser role 
   assert.strictEqual(admin("select public.is_service()"), 't');
   assert.strictEqual(admin("set role authenticated; select (select auth.uid()) is null and coalesce(current_setting('role', true), 'none') not in ('anon', 'authenticated')"), 'f');
 });
-step('H2 is_admin() and sc_msg_chat() are not callable from outside', function () {
+step('H2 is_admin() is not callable from outside; sc_msg_chat() gives nothing for a stranger', function () {
   fails(R3.x, "select public.is_admin()", 'permission denied');
   fails(A, "select public.is_admin()", 'permission denied');
-  fails(R3.x, "select public.sc_msg_chat(1)", 'permission denied');
+  assert.strictEqual(ok(R3.x, "select coalesce(public.sc_msg_chat(1)::text, 'null')"), 'null');
 });
 /* ---------- круг 5 (I/J) ---------- */
 step('I2 whoever edits an admin\'s rights becomes the one who appointed him', function () {
@@ -1277,6 +1278,41 @@ step('AF2 one switch: session_check off → closed session allowed; a blind chec
   const p2 = g('ab.c+p@gmail.com'.replace('ab.c+p', 'zz+p'), false), p3 = g('z.z+q@gmail.com', false);   // две «+метки» до подтверждения
   admin("update auth.users set email_confirmed_at = now(), confirmation_sent_at = now() - interval '1 minute' where id = " + q(p2));
   assert.throws(function () { admin("update auth.users set confirmation_sent_at = now() where id = " + q(p3) + "; update auth.users set email_confirmed_at = now() where id = " + q(p3)); }, /email_already_registered/);
+});
+step('AH5 switch text; AH4 self-test counts rows, not stats; AH1 policy helpers stay executable; AG1 email change onto a taken Gmail', function () {
+  const x = newUser('AH x'), gone = '41111111-2222-4333-8444-555555555555';
+  admin("insert into auth.sessions(user_id) values (" + q(x) + "), (" + q(x) + ")");
+  const sess = "select set_config('request.jwt.claims', '{\"session_id\":\"" + gone + "\"}', false) \\g /dev/null\n";
+  admin("update public.app_secrets set value = ' OFF ' where key = 'session_check'");
+  assert.strictEqual(ok(x, sess + "select public.sess_ok()::text"), 'true', "' OFF ' = off");
+  admin("update public.app_secrets set value = 'on' where key = 'session_check'");
+  const setup = function () { const r = require('child_process').spawnSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr); return (r.stderr.match(/NOTICE:\s+session check.*/g) || []).join('\n'); };
+  assert.strictEqual(setup(), '', 'owner sees everything: no notice');
+  admin("drop role if exists sctest_blind; create role sctest_blind; grant sctest_blind to current_user; grant usage on schema auth to sctest_blind; grant usage, create on schema public to sctest_blind; grant select on auth.sessions to sctest_blind; alter function public.sess_ok() owner to sctest_blind; alter table auth.sessions enable row level security");
+  try {
+    let n = setup();   // всё скрыто: решает подсчёт, не статистика
+    assert.ok(/turned OFF: sctest_blind sees none of \d+ rows/.test(n) && !/On:/.test(n), n);
+    admin("update public.app_secrets set value = 'on' where key = 'session_check'; create policy sctest_part on auth.sessions for select to sctest_blind using (user_id = " + q(x) + ")");
+    n = setup();       // видит часть строк — живые входы отказали бы
+    assert.ok(/turned OFF: sctest_blind sees 2 of \d+ rows/.test(n) && !/On:/.test(n), n);
+    assert.strictEqual(admin("select value from public.app_secrets where key = 'session_check'"), 'off');
+  } finally { admin("drop policy if exists sctest_part on auth.sessions; alter table auth.sessions disable row level security; alter function public.sess_ok() owner to current_user; revoke all on auth.sessions from sctest_blind; revoke usage on schema auth from sctest_blind; revoke usage, create on schema public from sctest_blind; drop role sctest_blind"); }
+  assert.ok(/On: update/.test(setup()), 'off by choice: hint how to turn on');
+  admin("update public.app_secrets set value = 'on' where key = 'session_check'");
+  // AH1: функции из политик (и sc_msg_chat из политики прошлой версии) доступны authenticated
+  assert.strictEqual(admin("select count(*) from pg_policy pol join pg_depend d on d.classid = 'pg_policy'::regclass and d.objid = pol.oid and d.refclassid = 'pg_proc'::regclass join pg_proc p on p.oid = d.refobjid and p.pronamespace = 'public'::regnamespace where not has_function_privilege('authenticated', p.oid, 'execute')"), '0');
+  assert.strictEqual(admin("select has_function_privilege('authenticated', 'public.sc_msg_chat(bigint)', 'execute')"), 't');
+  // AG1: смена почты (запрос пользователя, админ) на чужой Gmail
+  admin("update public.app_secrets set value = '' where key = 'email_domains'");
+  const g = function (em) { return admin("insert into auth.users(email, raw_user_meta_data, email_confirmed_at) values ('" + em + "', '{\"name\":\"H " + em.slice(0, 6) + "\",\"invite\":\"TEST\"}', now()) returning id"); };
+  const v = g('vi.ct.im@gmail.com'), m = g('agmover@mail.ru'), w = g('wvw.self@gmail.com');
+  for (const em of ['victim+b@gmail.com', 'V.I.C.T.I.M@googlemail.com'])
+    assert.throws(function () { admin("update auth.users set email = '" + em + "' where id = " + q(m)); }, /email_already_registered/, em);
+  admin("update auth.users set email = 'wvwself@gmail.com' where id = " + q(w));   // свой же ящик — можно
+  admin("update auth.users set email = 'agfree.one@gmail.com' where id = " + q(m));
+  assert.strictEqual(admin("select email from auth.users where id = " + q(m)), 'agfree.one@gmail.com');
+  assert.ok(v);
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

@@ -222,12 +222,15 @@ do $$ begin
   create trigger mfa_block before insert on auth.mfa_factors for each row execute function public.mfa_block();
 exception when others then raise notice 'mfa_block: % (turn MFA off in Dashboard)', sqlerrm;
 end $$;
--- смена почты тоже только на разрешённую
+-- смена почты тоже только на разрешённую и не на чужой Gmail (смена, админ, подтверждение — всё идёт через этот UPDATE)
 create or replace function public.check_email_change() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if new.email is distinct from old.email and not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
+  end if;
+  if new.email is distinct from old.email and public.gmail_taken(new.email, new.id) then
+    raise exception 'email_already_registered' using errcode = 'PT400';
   end if;
   return new;
 end $$;
@@ -235,7 +238,7 @@ drop trigger if exists check_email_change on auth.users;
 create trigger check_email_change before update of email on auth.users
   for each row execute function public.check_email_change();
 -- отказ уже при запросе (круг 2) убран: ошибка базы сбрасывала частотный лимит GoTrue и письма уходили каждый раз (круг 5).
--- Отказ остаётся при подтверждении (check_email_change выше).
+-- Отказ остаётся при подтверждении (check_email_change выше). Так же и для чужого Gmail: письмо GoTrue шлёт до записи в базу.
 drop trigger if exists check_email_change_req on auth.users;
 drop function if exists public.check_email_change_req();
 
@@ -335,14 +338,14 @@ do $b$ begin
 exception when others then raise notice 'avatars bucket: %', sqlerrm;
 end $b$;
 -- вход, закрытый на сервере (смена пароля, «выйти»), без доступа сразу, а не через час, когда истечёт токен (круг 13, AA2).
--- Сайт не должен упасть из-за этой проверки (круг 15, AF2): один выключатель app_secrets.session_check ('on'/'off');
+-- Сайт не должен упасть из-за этой проверки (круг 15, AF2): один выключатель app_secrets.session_check ('on'/'off', регистр и пробелы не важны);
 -- нет прав, Supabase прячет строки auth.sessions (таблица «пустая») или любая ошибка — пускаем.
 insert into public.app_secrets(key, value) values ('session_check', 'on') on conflict (key) do nothing;   -- выбор хозяина не трогаем
 create or replace function public.sess_ok() returns boolean
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare sid text;
 begin
-  if coalesce((select value from public.app_secrets where key = 'session_check'), 'on') = 'off' then return true; end if;
+  if coalesce((select lower(btrim(value)) from public.app_secrets where key = 'session_check'), 'on') = 'off' then return true; end if;
   sid := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'session_id';
   if sid is null or sid !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
      or not coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false) then return true; end if;
@@ -351,22 +354,35 @@ exception when others then return true;
 end $$;
 revoke execute on function public.sess_ok() from public, anon;
 grant execute on function public.sess_ok() to authenticated;   -- зовут политики Storage (круг 14)
--- проверка при установке — с правами владельца sess_ok: видит ли он auth.sessions. Не видит — выключатель в 'off'.
+-- проверка при установке — с правами владельца sess_ok: видит ли он все строки auth.sessions. Не видит — выключатель в 'off'.
+-- Сколько строк на самом деле — по счёту без владельца (postgres в Supabase обходит RLS) и живым refresh_tokens;
+-- статистика (приблизительная, бывает пустой — круг 16, AH4) — только когда точно сосчитать нечем.
 do $$
 declare own text := (select proowner::regrole::text from pg_proc where oid = 'public.sess_ok()'::regprocedure);
-  can boolean; vis boolean := false; est bigint;
+  can boolean; n_own bigint; n_ref bigint := 0; est bigint; why text;
 begin
+  -- сначала эталон, потом счёт владельца: вход между ними только прибавляет владельцу
+  begin n_ref := (select count(*) from auth.sessions); exception when others then null; end;
+  begin n_ref := greatest(n_ref, (select count(distinct session_id) from auth.refresh_tokens where not revoked)); exception when others then null; end;
+  est := greatest(coalesce(pg_stat_get_live_tuples(to_regclass('auth.sessions')), 0),
+                 coalesce((select reltuples::bigint from pg_class where oid = to_regclass('auth.sessions')), 0));
   begin execute format('set local role %s', own); exception when others then null; end;   -- не вышло — проверяем как есть
   can := coalesce(has_table_privilege(to_regclass('auth.sessions'), 'select'), false);
-  if can then vis := exists(select 1 from auth.sessions); end if;
+  if can then n_own := (select count(*) from auth.sessions); end if;
   reset role;
-  est := greatest(coalesce(pg_stat_get_live_tuples(to_regclass('auth.sessions')), 0),
-                  coalesce((select reltuples::bigint from pg_class where oid = to_regclass('auth.sessions')), 0));
-  if not can or (not vis and est > 0) then
-    update public.app_secrets set value = 'off' where key = 'session_check';
-    raise notice 'session check: auth.sessions is not readable by %, turned OFF', own;
+  -- shortcut: выход кого-то ровно между двумя подсчётами тоже выключит проверку; повторный запуск покажет, как включить.
+  if not can then why := format('%s has no SELECT on auth.sessions', own);
+  elsif n_own = 0 and n_ref > 0 then why := format('%s sees none of %s rows in auth.sessions (RLS), the check cannot work', own, n_ref);
+  elsif n_own < n_ref then why := format('%s sees %s of %s rows in auth.sessions (RLS), live sessions could be refused', own, n_own, n_ref);
+  elsif n_own = 0 and est > 0 then why := format('%s sees no rows in auth.sessions, statistics say about %s', own, est);
   end if;
-  if (select value from public.app_secrets where key = 'session_check') = 'off' then
+  if why is not null then
+    update public.app_secrets set value = 'off' where key = 'session_check';
+    raise notice 'session check turned OFF: %. Closed sessions keep working until the token ends (up to 1 hour).', why;
+  elsif n_own = 0 then
+    raise notice 'session check: auth.sessions looks empty, cannot tell if it is readable; while it looks empty the check lets everyone in.';
+  end if;
+  if why is null and (select lower(btrim(value)) from public.app_secrets where key = 'session_check') = 'off' then
     raise notice 'session check is OFF: old tokens work up to 1 hour after a password change. On: update public.app_secrets set value = ''on'' where key = ''session_check'';';
   end if;
 exception when others then
