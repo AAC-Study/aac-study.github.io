@@ -101,17 +101,39 @@ language sql immutable set search_path = public, pg_temp as $$
   select position('🛟' in coalesce(p, '')) > 0 or exists(select 1 from (select translate(public.name_look(p), '0134578', 'oleastb') s) x
     where position(public.name_key('поддержк') in x.s) > 0 or position('support' in x.s) > 0 or position(public.name_key('תמיכ') in x.s) > 0);
 $$;
+-- буквы — только из письменностей сайта (латиница, кириллица, иврит, арабский, эфиопский), и в одном слове — одна
+-- (круг 28, BC3/BD5): вместо новых «похожих букв» (малые капители, чероки, ϲ, г внутри Support) — белый список.
+-- Цифры, пробел, знаки, символы и эмодзи — как раньше. Диапазоны явно: не зависит от локали базы
+create or replace function public.name_script_ok(p text) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select s ~ ('^[' || l || c || h || a || e || n || ']*$')
+     and s !~ ('[' || l || '][^' || l || n || ']|[' || c || '][^' || c || n || ']|[' || h || '][^' || h || n || ']|['
+               || a || '][^' || a || n || ']|[' || e || '][^' || e || n || ']')
+  from (select normalize(coalesce(p, ''), NFC) s,
+    'A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00FF' l,
+    '\u0401\u0404\u0406\u0407\u040E\u0410-\u044F\u0451\u0454\u0456\u0457\u045E\u0490\u0491' c,
+    '\u0591-\u05C7\u05D0-\u05EA\u05EF-\u05F2' h,
+    '\u0620-\u065F\u066E-\u06D5' a,
+    '\u1200-\u137F' e,
+    ' 0-9!-/:-@\[-`{-~\u00A1-\u00BF\u00D7\u00F7\u05F3\u05F4\u060C\u061B\u061F\u0660-\u066D\u06F0-\u06F9\u200D-\u200F\u2010-\u2027\u2030-\u205E\u20A0-\u20CF\u20E3\u2116\u2122\u2190-\u23FF\u2500-\u27BF\u2900-\u2BFF\uFE0F\U0001F000-\U0001FAFF' n) x;
+$$;
+-- похоже на имя админа сайта (не своё): для ника и для названия группы (круг 28, BC4)
+create or replace function public.name_admin_like(p text, p_self uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
+                and public.name_look(a.name) = public.name_look(p) and public.name_look(a.name) <> '');
+$$;
 create or replace function public.name_ok(p_name text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select char_length(coalesce(p_name, '')) between 1 and 64
      and not public.has_bidi(p_name)
+     and public.name_script_ok(p_name)
      and not public.name_reserved(p_name)
      and regexp_replace(public.name_key(p_name), '[!-/:-@\[-`{-~]+', '', 'g') <> ''
-     and not exists(select 1 from public.profiles a where a.role = 'admin' and a.id is distinct from p_self
-                    and public.name_look(a.name) = public.name_look(p_name) and public.name_look(a.name) <> '');
+     and not public.name_admin_like(p_name, p_self);
 $$;
-revoke execute on function public.name_ok(text, uuid) from public, anon, authenticated;
-revoke execute on function public.name_reserved(text), public.name_look(text) from public, anon, authenticated;
+revoke execute on function public.name_ok(text, uuid), public.name_admin_like(text, uuid) from public, anon, authenticated;
+revoke execute on function public.name_reserved(text), public.name_look(text), public.name_script_ok(text) from public, anon, authenticated;
 
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.profile_name(p_meta jsonb, p_email text, p_id uuid) returns text
@@ -162,6 +184,9 @@ begin
   perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));
   if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
+  if not public.has_bidi(new.raw_user_meta_data->>'name') and not public.name_script_ok(new.raw_user_meta_data->>'name') then
+    raise exception 'bad_name_letters' using errcode = 'PT400';   -- свой текст: какие буквы можно (круг 28, BC3)
+  end if;
   if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 or not public.name_ok(btrim(coalesce(new.raw_user_meta_data->>'name', '')), new.id) then
     raise exception 'bad_name' using errcode = 'PT400';
   end if;
@@ -563,8 +588,8 @@ begin
   if not public.is_admin() then raise exception 'not_admin'; end if;
   if p_user = auth.uid() then raise exception 'ban_self'; end if;
   if exists(select 1 from public.profiles where id = p_user and role = 'admin') then raise exception 'ban_admin'; end if;
+  if not exists(select 1 from public.profiles where id = p_user) then raise exception 'not_found'; end if;   -- повторный бан ничего не пишет (BC2)
   update public.profiles set banned = on_ where id = p_user;
-  if not found then raise exception 'not_found'; end if;
   if on_ then delete from public.push_subs where user_id = p_user; end if;
   begin
     update auth.users set banned_until = case when on_ then '2999-12-31'::timestamptz else null end where id = p_user;
@@ -654,6 +679,8 @@ revoke all on public.drafts from anon;
 create or replace function public.drafts_limit() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  -- чужая строка: молча дальше, откажет RLS — по ответу не узнать ничего о чужих черновиках (круг 28, BC1)
+  if auth.uid() is not null and new.user_id is distinct from auth.uid() then return new; end if;
   perform public.quota_lock(new.user_id, 'drafts');   -- одновременные черновики — по очереди (проверка 28.12, круг 2)
   if exists(select 1 from public.drafts where user_id = new.user_id and key = new.key) then return new; end if;   -- это обновление
   if (select count(*) from public.drafts where user_id = new.user_id) >= 500 then raise exception 'too_many_drafts'; end if;
@@ -665,6 +692,7 @@ create trigger drafts_limit before insert on public.drafts for each row execute 
 create or replace function public.drafts_total() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
+  if auth.uid() is not null and new.user_id is distinct from auth.uid() then return new; end if;   -- чужая: откажет RLS (BC1)
   perform public.quota_lock(new.user_id, 'drafts');
   if (select coalesce(sum(octet_length(d.data::text)), 0) from public.drafts d where d.user_id = new.user_id and d.key <> new.key)
      + octet_length(new.data::text) > 15000000 then raise exception 'too_many_drafts'; end if;
@@ -724,6 +752,8 @@ begin
   -- время, «решено» и src ставит база, не браузер; «гость» — только через report_issue_guest (проверка 28.12)
   new.created_at := now();
   if not (public.is_admin() or public.is_service()) then new.resolved := false; end if;
+  -- чужой user_id: молча дальше, откажет RLS — ни счёта, ни очереди чужих отчётов (круг 28, BC1)
+  if auth.uid() is not null and new.user_id is distinct from auth.uid() then return new; end if;
   if new.user_id is not null then
     new.src := null;
     if coalesce(new.info->>'type', '') = 'guest' then raise exception 'bad_report'; end if;

@@ -2,7 +2,8 @@
    стеке (сайт с локальным config.js, Supabase на 127.0.0.1, почта в Mailpit), никогда не настоящий проект:
    SITE=http://127.0.0.1:8800/index.html PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/confirm.local.e2e.js
    K8: подтвердил в другом браузере — нейтральное «User xxxx» (не из почты); в своём — имя, введённое при регистрации.
-   K9: «Нет», брошенная ссылка, старая ссылка, второй вариант Gmail — сразу «Забыли пароль» со своей причиной, без «отправить ещё раз». */
+   K9: «Нет», брошенная ссылка, старая ссылка, второй вариант Gmail — сразу «Забыли пароль» со своей причиной, без «отправить ещё раз».
+   BD7: ссылку открыл сканер почты — имя с регистрации возвращается после «Забыли пароль» в том же браузере. */
 'use strict';
 const { chromium } = require('playwright');
 const { execFileSync } = require('child_process');
@@ -93,6 +94,16 @@ const follow = async (url) => (await fetch(url, { redirect: 'manual' })).headers
       await A.p.reload(); await A.p.waitForSelector('#f-email');
       await A.p.fill('#f-email', em); await A.p.fill('#f-pass', 'Signup-pass-1'); await A.p.click('form button[type=submit]');
       await onForgot(A.p, 'pw_none_note', em); await A.ctx.close();
+    });
+    await step('BD7 a mail scanner opened the confirm link first: after «Forgot password» in the sign-up browser the typed name comes back', async () => {
+      const A = await browser(), em = 'k9scan' + N + '@test.local';
+      await signup(A.p, 'Имя Сканера', em); await follow(await linkOf(em));   // ссылку «открыл» сканер, не человек
+      assert.ok(/^User [0-9a-f]{4}$/.test(nameOf(em)), 'neutral after the scanner: ' + nameOf(em));
+      await A.p.reload(); await A.p.waitForSelector('#f-email');
+      await A.p.fill('#f-email', em); await A.p.fill('#f-pass', 'Signup-pass-1'); await A.p.click('form button[type=submit]');
+      await onForgot(A.p, 'pw_none_note', em); await A.p.click('form button[type=submit]');
+      await open(A.p, await follow(await linkOf(em, 1))); await setPass(A.p);
+      await A.p.waitForTimeout(800); assert.strictEqual(nameOf(em), 'Имя Сканера'); await A.ctx.close();
     });
     await step('K9 an old (used) link → «Forgot password», not «sign in with your password»', async () => {
       const C = await browser(); await open(C.p, await follow(usedLink)); await onForgot(C.p, 'pw_link_dead'); await C.ctx.close();

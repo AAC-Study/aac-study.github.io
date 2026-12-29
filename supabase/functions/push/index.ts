@@ -429,13 +429,15 @@ Deno.serve(async (req) => {
       if (!rows.length) return json({ sent: 0 });
       const m = rows[0];
       // всё, что не зависит друг от друга, спрашиваем у базы одновременно — так пуш уходит быстрее
-      const [got, chats, members, name, recent] = await Promise.all([
+      const [got, chats, members, name, recent, hereHidden] = await Promise.all([
         claim([`m:${m.id}`]),
         db(`chats?id=eq.${m.chat_id}&select=kind,title`),
         // не шлём тем, кто выключил уведомления чата, и тем, кто прямо сейчас сидит в этом чате (отметка here_at, живёт 25 с)
         db(`chat_members?chat_id=eq.${m.chat_id}&user_id=neq.${uid}&muted=is.false&or=(here_at.is.null,here_at.lt.%22${ago(25e3)}%22)&select=user_id`),
         nameOf(uid),
         db(`issues?user_id=eq.${uid}&created_at=gt.${ago(2 * 60e3)}&select=id&limit=1`),
+        // у кого блок с кем-то в чате, отметка «я в чате» лежит в chat_reads (круг 28, BD4); старой базе без неё — не мешаем
+        db(`chat_reads?chat_id=eq.${m.chat_id}&here_at=gt.%22${ago(25e3)}%22&select=user_id`).catch(() => []),
         appServer(),
       ]);
       const chat = chats[0];
@@ -443,7 +445,8 @@ Deno.serve(async (req) => {
       if (chat.kind === "support" && recent.length) return json({ sent: 0 });   // «Сообщить о проблеме» уже прислало админу свой пуш
       // свой бюджет у отправителя: 6 пушей подряд, дальше 1 в 20 с (сообщения всё равно видны на сайте, проверка 28.12)
       if (!(await budget(uid, "push_msg", 6, 20))) { console.log(`message ${m.id}: бюджет отправителя исчерпан, без пуша`); return json({ sent: 0 }); }
-      const sent = await sendTo(members.map((x: { user_id: string }) => x.user_id), "message", {
+      const here = new Set(hereHidden.map((x: { user_id: string }) => x.user_id));
+      const sent = await sendTo(members.map((x: { user_id: string }) => x.user_id).filter((u: string) => !here.has(u)), "message", {
         name, chat: chat.kind === "group" ? chat.title : null, support: chat.kind === "support",
         text: String(m.body || ""), mkind: m.kind, url: `#/chat/${m.chat_id}`, tag: `chat-${m.chat_id}`,
       });

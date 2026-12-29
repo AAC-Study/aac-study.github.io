@@ -473,7 +473,7 @@ step('P4 banned with a still valid token: no chat list, no profile edit, no push
   const x = newUser('S28 banned'); befriend(P.p, x); ok(P.p, rpc('sc_open_direct', q(x)));
   ok(A, rpc('admin_ban', q(x) + ', true'));
   assert.strictEqual(ok(x, rpc('sc_my_chats', '')), '[]');
-  fails(x, "update public.profiles set prefs = '{}' where id = " + q(x), 'row-level security');
+  fails(x, "update public.profiles set prefs = '{\"p4\":1}' where id = " + q(x), 'row-level security');   // то же самое — не запись вовсе (BC2)
   fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/b28', " + q(x) + ", 'k', 'a')", 'permission denied');
   fails(x, "select public.report_issue_guest('{\"text\":\"x\"}'::jsonb)", 'bad_report');
 });
@@ -534,7 +534,8 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   // невидимые целиком и «справа налево»
   ["E'\\u0410'", "'Ａ'", "'𝐀'", "E'a\\u0301'", "E'A\\U000E0020'", "E'\\u0391'", "E'\\U000E0041\\U000E0042'", "E'\\u3164\\u2800'",
    "E'\\u202Eabc'", "E'abc\\u2066'", "repeat('x', 200000)"].forEach(function (n) {
-    fails(P.p, "update public.profiles set name = " + n + " where id = " + q(P.p), 'sc_err_bad_name');
+    // буквы не из списка письменностей — свой код (круг 28, BC3)
+    assert.ok(/sc_err_bad_name|sc_err_name_letters/.test(fails(P.p, "update public.profiles set name = " + n + " where id = " + q(P.p))), n);
   });
   ok(P.p, "update public.profiles set name = 'Анна' where id = " + q(P.p));
   ok(P.p, "update public.profiles set name = E'\\u05E9\\u05C1\\u05B8\\u05DC\\u05D5\\u05B9\\u05DD' where id = " + q(P.p));   // иврит с огласовками
@@ -1452,7 +1453,7 @@ step('AY1/AZ1 create/add: my own block skips that person silently, the rest are 
   befriend(o, f1); befriend(o, f2); befriend(o, f3);
   ok(f2, rpc('sc_block', q(o) + ', true'));          // f2 заблокировал создателя
   ok(f1, rpc('sc_block', q(f3) + ', true'));         // блок между двумя другими — не мешает
-  admin("delete from public.sc_rate where kind in ('group', 'gadd')");
+  admin("delete from public.sc_rate where kind in ('group', 'gmod')");
   const g = ok(o, rpc('sc_create_group', "'AY class', array[" + q(f1) + "," + q(f2) + "," + q(f3) + "]::uuid[]"));
   assert.strictEqual(admin("select string_agg(user_id::text, ',' order by user_id) from public.chat_members where chat_id = " + q(g)),
     [o, f1, f3].sort().join(','), 'f2 skipped, f1 and f3 added despite their block');
@@ -1464,11 +1465,11 @@ step('AY1/AZ1 create/add: my own block skips that person silently, the rest are 
   admin("delete from public.sc_rate where kind = 'group'");
   for (let i = 0; i < 3; i++) ok(o, rpc('sc_create_group', "'AY probe', array[" + q(f2) + "]::uuid[]"));
   fails(o, rpc('sc_create_group', "'AY probe', array[" + q(f2) + "]::uuid[]"), 'sc_err_rate');
-  // и в группу добавления: 10 подряд
-  admin("delete from public.sc_rate where kind = 'gadd'");
-  for (let i = 0; i < 10; i++) ok(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]"));
+  // и в группу добавления (общий с «выгнать/бан» лимит, BD6): 20 подряд
+  admin("delete from public.sc_rate where kind = 'gmod'");
+  for (let i = 0; i < 20; i++) ok(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]"));
   fails(o, rpc('sc_group_add', q(g) + ", array[" + q(f2) + "]::uuid[]"), 'sc_err_rate');
-  admin("delete from public.sc_rate where kind in ('group', 'gadd')");
+  admin("delete from public.sc_rate where kind in ('group', 'gmod')");
 });
 step('AY2 demote (and restrict/kick) of an admin also demotes the admins they appointed, down the chain; owner unaffected', function () {
   const o = newUser('AY2 own'), a = newUser('AY2 a'), b = newUser('AY2 b'), c = newUser('AY2 c'), x = newUser('AY2 x');
@@ -1503,10 +1504,10 @@ step('K1 «Поддержка/Support/תמיכה» (look-alikes, with digits/sig
   const u = newUser('K1 user'), f = newUser('K1 f'); befriend(u, f);
   const setName = (n) => as(u, "update public.profiles set name = " + q(n) + " where id = auth.uid()");
   for (const n of ['Поддержка', 'SUPPORT', 'S u p p o r t', '\u0405upport', 'תמיכה', '🛟 Поддержка 2', 'support!!', 'Пoддepжкa'])
-    assert.ok(/sc_err_bad_name/.test(setName(n).err || ''), 'reserved: ' + n);
+    assert.ok(/sc_err_bad_name|sc_err_name_letters/.test(setName(n).err || ''), 'reserved: ' + n);   // Ѕ — не из списка письменностей (BC3)
   // круг 27 (BA4): цифры вместо букв, армянская ս, ™, внутри другого слова или фразы
   for (const n of ['П0ддержка', 'Supp0rt', 'S\u057Dpport', 'Support™', 'Тех. поддержка', 'Техподдержка', 'Служба поддержки', 'Support Team', 'Поддержка · Тест', 'Миша 🛟'])
-    assert.ok(/sc_err_bad_name/.test(setName(n).err || ''), 'reserved (round 27): ' + n);
+    assert.ok(/sc_err_bad_name|sc_err_name_letters/.test(setName(n).err || ''), 'reserved (round 27): ' + n);
   for (const n of ['Миша', 'Supper Club', 'Подержанный', 'Анна 2']) assert.ok(setName(n).ok, 'allowed: ' + n);
   admin("delete from public.sc_rate where kind = 'group'");
   fails(u, rpc('sc_create_group', "'Support', array[" + q(f) + "]::uuid[]"), 'sc_err_title_taken');
@@ -1593,7 +1594,8 @@ step('K6 one storage budget per person, daily write budget, sign-up data cap, ad
   ok(u, "insert into public.drafts(key, data) values ('k6', " + big + ")");
   for (let i = 0; i < 3; i++) ok(u, "insert into public.drafts(key, data) values ('k6', " + big + ") on conflict (user_id, key) do update set data = excluded.data");
   admin("delete from public.sc_rate where user_id = " + q(u)); ok(u, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hello')");
-  assert.strictEqual(store(), real(), 'counter follows real size (upsert counted once)');
+  // служебные столбцы (last_msg_at…) не считаем: время бывает на байт короче (нули в конце) — допуск в несколько байт
+  assert.ok(Math.abs(store() - real()) <= 8, 'counter follows real size (upsert counted once): ' + store() + ' vs ' + real());
   // полно: новое не пишется, удалить можно, служба/Dashboard не упирается
   admin("update public.sc_quota set n = 50000000 - 100 where user_id = " + q(u) + " and kind = 'store'");
   fails(u, "insert into public.drafts(key, data) values ('k6b', " + big + ")", 'sc_err_store_full');
@@ -1613,7 +1615,7 @@ step('K6 one storage budget per person, daily write budget, sign-up data cap, ad
   // каждый запуск setup пересчитывает по факту
   admin("update public.sc_quota set n = 123 where user_id = " + q(u) + " and kind = 'store'");
   execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
-  assert.strictEqual(store(), real(), 'setup recounts');
+  assert.strictEqual(+store(), +real(), 'setup recounts');
   // данные регистрации — до 4 КБ
   assert.throws(() => admin("insert into auth.users(email, raw_user_meta_data) values ('k6big@x.y', jsonb_build_object('name', 'Big', 'invite', 'TEST', 'junk', repeat('z', 5000)))"), /bad_signup_data/);
   assert.throws(() => admin("update auth.users set raw_user_meta_data = jsonb_build_object('junk', repeat('z', 5000)) where id = " + q(u)), /bad_signup_data/);
@@ -1675,6 +1677,89 @@ step('round 27: the rewrite budget is paid only by the writer (member pins/sends
   // аккаунт удалён — его счётчики тоже
   admin("delete from auth.users where id = " + q(m));
   assert.strictEqual(admin("select count(*) from public.sc_quota where user_id = " + q(m)), '0');
+});
+step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin name (BC4), same data is not written (BC2), support with full space (BC6), blocked do not see read times (BD4), kick/add loop (BD6)', function () {
+  const lit = (x) => "'" + String(x).replace(/'/g, "''") + "'";
+  const u = newUser('R28 u'), f = newUser('R28 f'), o = newUser('R28 o');
+  befriend(u, f); befriend(o, f); befriend(o, u);
+  const setName = (n) => as(u, "update public.profiles set name = " + lit(n) + " where id = auth.uid()");
+  // похожие буквы из других письменностей, смесь письменностей в слове, форматные знаки — понятный отказ
+  const looks = ['ꜱᴜᴘᴘᴏʀᴛ', 'Supp\u1D0Frt', 'Suppo\u0433t', 'Поддер\u0497ка', 'Поддерж\u049Bа', '\u13DAupport', '\u13A2ест \u13AAдмин', '\uA4E2upport',
+    '\u054Fupport', 'Под\u146Fержка', 'Те\u03F2т Админ', 'Тест Ад\u1D0Dи\u029C', 'Te\u{13430}st'];
+  for (const n of looks) assert.ok(/sc_err_name_letters/.test(setName(n).err || ''), 'look-alike: ' + n);
+  // честные имена на всех языках сайта
+  for (const n of ['Анна Ёлкина', 'Йосиф', 'Олена Ґудзь', 'Їжак Євген', 'Ўладзімір', 'דני כהן', 'שָׁלוֹם', 'محمد علي', 'مُحَمَّد', 'አበበ በቀለ',
+                   'José Zoë', "O'Brien", 'Анна-Мария 2', 'Миша 🎉', 'Sam'])
+    assert.ok(setName(n).ok, 'honest name: ' + n + ' ' + (setName(n).err || ''));
+  // регистрация: тот же список, свой код (сайт говорит, какие буквы можно)
+  let err = '';
+  try { admin("insert into auth.users(email, raw_user_meta_data) values ('r28x@x.y', '{\"name\":\"\u13A2ест\",\"invite\":\"TEST\"}')"); } catch (e) { err = String(e.stderr || e.message); }
+  assert.ok(/bad_name_letters/.test(err), 'sign-up: ' + err);
+  // название группы: те же буквы; и не имя админа сайта (BC4)
+  admin("delete from public.sc_rate where user_id = " + q(u));
+  fails(u, rpc('sc_create_group', lit('\uA4E2upport') + ", array[" + q(f) + "]::uuid[]"), 'sc_err_name_letters');
+  const an = admin("select name from public.profiles where id = " + q(A));
+  fails(u, rpc('sc_create_group', lit(an) + ", array[" + q(f) + "]::uuid[]"), 'sc_err_title_taken');
+  fails(u, rpc('sc_create_group', lit(an + '!') + ", array[" + q(f) + "]::uuid[]"), 'sc_err_title_taken');
+  const g = ok(u, rpc('sc_create_group', lit('Группа 8А 👍 (2026)') + ", array[" + q(f) + "," + q(o) + "]::uuid[]"));
+  fails(u, rpc('sc_group_update', q(g) + ", " + lit(JSON.stringify({ title: 'Те\u03F2т' }))), 'sc_err_name_letters');
+  fails(u, rpc('sc_group_update', q(g) + ", " + lit(JSON.stringify({ title: '-' + an + '-' }))), 'sc_err_title_taken');
+  ok(u, rpc('sc_group_update', q(g) + ", " + lit(JSON.stringify({ title: 'שיעורי בית 2' }))));
+  // старое: название = имя админа — setup делает «Group»; имя с необычными буквами (не «поддержка») не трогает
+  admin("set session_replication_role = replica; update public.chats set title = " + lit(an) + " where id = " + q(g) + "; update public.profiles set name = 'Ꭺнна' where id = " + q(f));
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select title from public.chats where id = " + q(g)), 'Group');
+  assert.strictEqual(admin("select name from public.profiles where id = " + q(f)), 'Ꭺнна');
+  // то же самое ещё раз — строка не пишется вовсе (ни WAL, ни бюджета); сайт получает обычный ответ
+  const big = "jsonb_build_object('t', repeat('x', 300000))";
+  ok(u, "insert into public.drafts(key, data, updated_at) values ('r28', " + big + ", '2026-01-01') on conflict (user_id, key) do update set data = excluded.data, updated_at = excluded.updated_at");
+  const ver = () => admin("select xmin from public.drafts where user_id = " + q(u) + " and key = 'r28'");
+  const wd = () => admin("select coalesce((select n from public.sc_quota where user_id = " + q(u) + " and kind = 'write_day'), 0)");
+  const v0 = ver(), w0 = wd();
+  for (let i = 0; i < 5; i++) ok(u, "insert into public.drafts(key, data, updated_at) values ('r28', " + big + ", '2026-01-01') on conflict (user_id, key) do update set data = excluded.data, updated_at = excluded.updated_at");
+  assert.strictEqual(ver(), v0, 'same draft: no new row version'); assert.strictEqual(wd(), w0, 'same draft: no write');
+  const pv = admin("select xmin from public.profiles where id = " + q(u));
+  ok(u, "update public.profiles set name = 'Sam' where id = auth.uid()"); ok(u, "update public.profiles set name = 'Sam' where id = auth.uid()");
+  assert.strictEqual(admin("select xmin from public.profiles where id = " + q(u)), pv, 'same name: not written');
+  ok(A, rpc('admin_ban', q(o) + ', false'));   // повторный «не забанен» — без ошибки
+  // место 50 МБ кончилось — написать в поддержку всё равно можно (BC6)
+  admin("update public.sc_quota set n = 50000000 where user_id = " + q(u) + " and kind = 'store'");
+  admin("delete from public.sc_rate where user_id = " + q(u));
+  fails(u, "insert into public.drafts(key, data) values ('r28b', '{\"t\":1}')", 'sc_err_store_full');
+  const sup = ok(u, rpc('sc_support_open', ''));
+  ok(u, "insert into public.messages(chat_id, body) values (" + q(sup) + ", 'help, my space is full')");
+  admin("update public.sc_quota set n = 0 where user_id = " + q(u) + " and kind = 'store'");
+  // блок: время «прочитал» и «я в чате» того, с кем блок, не двигается в строке участника (её читают все в чате);
+  // другим участникам sc_read_state отдаёт настоящее (BD4)
+  admin("delete from public.sc_rate");
+  const g2 = ok(o, rpc('sc_create_group', "'R28 read', array[" + q(u) + "," + q(f) + "]::uuid[]"));
+  const t0 = admin("select last_read_at from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o));
+  ok(o, rpc('sc_block', q(u) + ', true'));
+  ok(f, "insert into public.messages(chat_id, body) values (" + q(g2) + ", 'news')");
+  ok(o, rpc('sc_mark_read', q(g2))); ok(o, rpc('sc_here', q(g2) + ', true'));
+  assert.strictEqual(ok(u, "select last_read_at::text || '|' || coalesce(here_at::text, '-') from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o)), t0 + '|-', 'blocked: row unchanged');
+  assert.strictEqual(ok(u, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)), t0, 'blocked: frozen time');
+  assert.ok(ok(f, "select last_read_at from public.sc_read_state(" + q(g2) + ") where user_id = " + q(o)) > t0, 'others: real time');
+  assert.strictEqual(ok(o, "select (x->>'unread') from json_array_elements(public.sc_my_chats()) x where x->>'id' = " + q(g2)), '0', 'own unread uses the real time');
+  ok(o, rpc('sc_block', q(u) + ', false'));
+  ok(o, rpc('sc_mark_read', q(g2)));
+  assert.ok(ok(u, "select last_read_at from public.chat_members where chat_id = " + q(g2) + " and user_id = " + q(o)) > t0, 'unblocked: moves again');
+  // выгнать/добавить по кругу: общий лимит, «добавил» — не чаще раза в час, служебные строки — в суточный предел (BD6)
+  admin("delete from public.sc_rate where user_id = " + q(o));
+  let refused = 0;
+  for (let i = 0; i < 15; i++) {
+    if (!as(o, "select public.sc_member_action(" + q(g2) + ", " + q(f) + ", 'kick')").ok) refused++;
+    if (!as(o, rpc('sc_group_add', q(g2) + ", array[" + q(f) + "]::uuid[]")).ok) refused++;
+  }
+  assert.ok(refused >= 8, 'kick/add loop limited: ' + refused);
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(f) + " and kind = 'added' and chat_id = " + q(g2)), '1');
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(f) + " and kind = 'added' and chat_id = " + q(g2) + " and created_at > now() - interval '5 seconds' and created_at < (select min(created_at) + interval '1 second' from public.sc_notifications where user_id = " + q(f) + " and chat_id = " + q(g2) + ")"), '1');
+  admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, body) select " + q(g2) + ", " + q(o) + ", 'x' from generate_series(1, 1500)");
+  admin("delete from public.sc_rate where user_id = " + q(o));
+  const sys = () => admin("select count(*) from public.messages where chat_id = " + q(g2) + " and kind = 'system'");
+  const s1 = sys();
+  ok(o, "select public.sc_member_action(" + q(g2) + ", " + q(f) + ", 'kick')"); ok(o, rpc('sc_group_add', q(g2) + ", array[" + q(f) + "]::uuid[]"));
+  assert.strictEqual(sys(), s1, 'over the day cap: actions work, no more system lines');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

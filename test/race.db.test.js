@@ -120,9 +120,34 @@ async function step(name, fn) {
     first.concat(more).forEach((x) => friends(u, x));
     const g = psql(['-d', DB], asSql(u, "select public.sc_create_group('big', array[" + first.map(q).join(',') + "]::uuid[])")).trim();
     admin("update public.sc_rate set tokens = 1000 where user_id = " + q(u));
-    admin("insert into public.sc_rate(user_id, kind, tokens, at) values (" + q(u) + ", 'gadd', 1000, now()) on conflict (user_id, kind) do update set tokens = 1000");
+    admin("insert into public.sc_rate(user_id, kind, tokens, at) values (" + q(u) + ", 'gmod', 1000, now()) on conflict (user_id, kind) do update set tokens = 1000");
     await race((i) => [u, "select public.sc_group_add(" + q(g) + ", array[" + q(more[i]) + "]::uuid[])"]);
     assert.strictEqual(admin("select count(*) from public.chat_members where chat_id = " + q(g)), '50');
+  });
+  // счётчик места = то, что правда лежит: гонка «удалить / записать тот же ключ» не уводит его вниз (круг 28, BC5)
+  const store = (u) => Number(admin("select coalesce((select n from public.sc_quota where user_id = " + q(u) + " and kind = 'store'), 0)"));
+  await step('store counter: delete and upsert of the same draft at once (BC5)', async () => {
+    const u = user();
+    const bytes = () => Number(admin("select coalesce(sum(octet_length(to_jsonb(d)::text)), 0) from public.drafts d where user_id = " + q(u)));
+    for (let round = 0; round < 3; round++) {
+      admin("insert into public.drafts(user_id, key, data) values (" + q(u) + ", 'k', '{\"t\":\"start\"}') on conflict do nothing");
+      const n0 = store(u), b0 = bytes();
+      await race((i) => [u, i % 2 ? "delete from public.drafts where user_id = auth.uid() and key = 'k'"
+        : "insert into public.drafts(user_id, key, data) values (auth.uid(), 'k', jsonb_build_object('t', repeat('y', " + (10 + i * 7) + "))) on conflict (user_id, key) do update set data = excluded.data"]);
+      assert.strictEqual(store(u) - n0, bytes() - b0, 'round ' + round);
+    }
+  });
+  await step('store counter: reaction on/off at once (BC5)', async () => {
+    const u = user(), f = user(); friends(u, f);
+    const chat = psql(['-d', DB], asSql(f, "select public.sc_open_direct(" + q(u) + ")")).trim();
+    const msg = psql(['-d', DB], asSql(f, "insert into public.messages(chat_id, body) values (" + q(chat) + ", 'hi') returning id")).trim().split('\n')[0];
+    const bytes = () => Number(admin("select coalesce(sum(octet_length(to_jsonb(r)::text)), 0) from public.reactions r where user_id = " + q(u)));
+    for (let round = 0; round < 3; round++) {
+      admin("delete from public.sc_rate where user_id = " + q(u));
+      const n0 = store(u), b0 = bytes();
+      await race((i) => [u, "select public.sc_react(" + msg + ", '" + (i % 3 ? '👍' : '🔥') + "')"]);
+      assert.strictEqual(store(u) - n0, bytes() - b0, 'round ' + round);
+    }
   });
   await step('one Gmail = one account (AI1): 50 «+tag» sign-ups at once', async () => {
     const r = await race((i) => [null, "reset role; insert into auth.users(email, raw_user_meta_data) values ('race.box+" + i + "@gmail.com', '{\"name\":\"G" + i + "\",\"invite\":\"TEST\"}')"]);

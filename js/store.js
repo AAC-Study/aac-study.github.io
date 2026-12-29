@@ -256,6 +256,7 @@
       var m = (String((e && e.message) || '') + ' ' + String((e && e.data && e.data.error_code) || '')).toLowerCase().replace(/_/g, ' ');
       var code = 'err_login';
       if (m.indexOf('bad email domain') >= 0) code = 'err_email_domain';   // m уже без «_» (круг 7)
+      else if (m.indexOf('bad name letters') >= 0) code = 'err_name_letters';   // буквы не из списка письменностей (круг 28, BC3)
       else if (m.indexOf('bad name') >= 0) code = 'err_name_bad';   // имя при регистрации — по правилам профиля (круги 11–12)
       else if (m.indexOf('database error') >= 0 || m.indexOf('invalid invite') >= 0) code = 'err_invite';
       else if (m.indexOf('banned') >= 0) code = 'err_banned';
@@ -312,6 +313,7 @@
           Store.mustPass = !!(u.app_metadata && u.app_metadata.aac_set_pass);   // и для «Забыл пароль?» до подтверждения (круг 12)
           if (!mine) { Store.pendingLink = linkSess; Store.pendingReset = true; return; }
           if (setPass && asked.su && asked.name) Store.signupName = asked.name;   // имя, введённое здесь при регистрации (W4)
+          else if (asked.sn) Store.signupNameIf = asked.sn;   // ссылку подтверждения открыл сканер почты: имя — после «Забыл пароль» (BD7)
           U.storage.set('rec_req', null);
           saveSess(linkSess);
           Store.pendingReset = true; Policy.start(false);   // ссылка «сменить пароль»: короткий вход
@@ -437,7 +439,8 @@
         if (!email) return err('err_fields');
         var body = { email: email };
         if (p.captcha) body.gotrue_meta_security = { captcha_token: p.captcha };
-        U.storage.set('rec_req', { email: email, at: Date.now() });   // эта ссылка из письма откроется здесь сразу
+        var was = U.storage.get('rec_req', null);   // имя с регистрации здесь же — сохраняем (круг 28, BD7)
+        U.storage.set('rec_req', { email: email, at: Date.now(), sn: was && was.email === email ? (was.su ? was.name : was.sn) || '' : '' });   // эта ссылка из письма откроется здесь сразу
         return http('POST', '/auth/v1/recover?redirect_to=' + encodeURIComponent(location.origin + location.pathname), body, { auth: false })
           .then(function () {}, function (e) {
             if (e && e.status === 429) { var x = mapAuthErr(e); x.code = 'err_too_often'; throw x; }
@@ -476,8 +479,12 @@
         return fresh().then(function () { return http('PUT', '/auth/v1/user', { password: pw }); }).then(function () {
           Store.pendingReset = false; U.storage.set('pw_none', null);
           try { document.dispatchEvent(new Event('passchange')); } catch (x) { /* */ }   // база удалила пуш-устройства: это устройство записывается снова
-          var nm = Store.signupName; Store.signupName = null;
+          var nm = Store.signupName, nmIf = Store.signupNameIf; Store.signupName = Store.signupNameIf = null;
           if (nm) return Store.profile.update({ name: nm }).catch(function () {});   // имя из своей регистрации, а не из чужой (W4)
+          // после «Забыл пароль»: имя с регистрации — только если у профиля всё ещё нейтральное «User xxxx» (BD7)
+          if (nmIf) return (me ? Promise.resolve(me) : loadMe()).then(function (p) {
+            if (p && p.name === 'User ' + String(p.id).slice(0, 4)) return Store.profile.update({ name: nmIf });
+          }).catch(function () {});
         }, function (e) {
           var m = String((e && e.message) || '').toLowerCase() + ' ' + String((e && e.data && e.data.error_code) || '');
           var code = 'err_pass_save';

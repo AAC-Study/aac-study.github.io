@@ -1,0 +1,109 @@
+/* Чужое по отказу не узнать (круг 28, BC1): запись от чужого имени (черновик, отчёт, файл в чужую папку) получает
+   один и тот же отказ RLS, что бы ни было у того человека — полно, бан, лимит, есть ли такой ключ.
+   На каждый предел: ответ «до» и «после того, как у жертвы предел достигнут» должен совпасть. Только ЛОКАЛЬНЫЙ стек:
+   SB_SECRET=<local secret key> SB_ANON=<local publishable key> PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/oracle.api.test.js */
+'use strict';
+const assert = require('assert');
+const { execFileSync } = require('child_process');
+const URL = process.env.SB_URL || 'http://127.0.0.1:54321', SK = process.env.SB_SECRET, PK = process.env.SB_ANON;
+if (!SK || !PK || !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(URL)) { console.log('set SB_SECRET and SB_ANON (local stack only)'); process.exit(2); }
+const sql = (s) => execFileSync('psql', ['-U', process.env.PGUSER || 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-qtAX', '-c', s], { encoding: 'utf8' }).trim();
+async function call(method, path, body, tok, extra) {
+  const h = Object.assign({ apikey: tok === SK ? SK : PK }, tok ? { Authorization: 'Bearer ' + tok } : {}, extra || {});
+  if (body != null && !(body instanceof Uint8Array)) { h['Content-Type'] = 'application/json'; body = JSON.stringify(body); }
+  const r = await fetch(URL + path, { method, headers: h, body: body == null ? undefined : body });
+  const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { j = t; }
+  return { s: r.status, j };
+}
+const JPG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
+let passed = 0, failed = 0;
+async function step(name, fn) {
+  try { await fn(); passed++; console.log('  ok   ' + name); }
+  catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').slice(0, 4).join('\n       ')); }
+}
+// ответ без того, что меняется само (время, id запроса)
+const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' ? { code: r.j.code, message: r.j.message, error: r.j.error, statusCode: r.j.statusCode } : r.j });
+
+(async () => {
+  const N = Date.now() % 1e8, made = [];
+  const mk = async (n) => {
+    const email = 'or' + n + N + '@test.local';
+    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Orc-pass-1', email_confirm: true, user_metadata: { name: 'Or ' + n + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+    assert.strictEqual(u.s, 200, JSON.stringify(u.j)); made.push(u.j.id);
+    const tok = (await call('POST', '/auth/v1/token?grant_type=password', { email, password: 'Orc-pass-1' })).j.access_token;
+    return { id: u.j.id, tok };
+  };
+  const E = await mk('e'), V = await mk('v');
+  const q = (s) => "'" + s + "'";
+  // один и тот же запрос злоумышленника: состояние жертвы «обычное» → «предел» → ответ тот же, и это отказ RLS
+  const same = async (send, set, unset) => {
+    const a = await send();
+    set();
+    let b; try { b = await send(); } finally { unset(); }
+    assert.ok(a.s >= 400 && a.s < 500, 'refused: ' + shape(a));
+    assert.ok(/row-level security|row level security/i.test(JSON.stringify(a.j)), 'RLS refusal: ' + shape(a));
+    assert.strictEqual(shape(b), shape(a));
+  };
+  try {
+    console.log('writes in another person\'s name tell nothing about that person');
+    const draft = (key) => () => call('POST', '/rest/v1/drafts', { user_id: V.id, key, data: { t: 'x' } }, E.tok, { Prefer: 'return=minimal' });
+    const upsert = (key) => () => call('POST', '/rest/v1/drafts?on_conflict=user_id,key', { user_id: V.id, key, data: { t: 'x' } }, E.tok,
+      { Prefer: 'resolution=merge-duplicates,return=minimal' });
+    await step('draft: victim has 500 drafts', () => same(draft('o1'),
+      () => sql("insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'f' || g, '{}' from generate_series(1, 500) g"),
+      () => sql("delete from public.drafts where user_id = " + q(V.id))));
+    await step('draft: victim has ~15 MB of drafts', () => same(draft('o2'),
+      () => sql("set session_replication_role = replica; insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'b' || g, jsonb_build_object('t', repeat('x', 390000)) from generate_series(1, 39) g"),
+      () => sql("delete from public.drafts where user_id = " + q(V.id))));
+    await step('draft: victim has this key (insert and upsert)', async () => {
+      await same(draft('o3'), () => sql("insert into public.drafts(user_id, key, data) values (" + q(V.id) + ", 'o3', '{}')"), () => sql("delete from public.drafts where user_id = " + q(V.id)));
+      await same(upsert('o3'), () => sql("insert into public.drafts(user_id, key, data) values (" + q(V.id) + ", 'o3', '{}')"), () => sql("delete from public.drafts where user_id = " + q(V.id)));
+    });
+    await step('draft: victim\'s 50 MB space is full', () => same(draft('o4'),
+      () => sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(V.id) + ", 'store', 50000000, now()) on conflict (user_id, kind) do update set n = 50000000"),
+      () => sql("update public.sc_quota set n = 0 where user_id = " + q(V.id) + " and kind = 'store'")));
+    const issue = () => call('POST', '/rest/v1/issues', { user_id: V.id, info: { type: 'user', text: 'x' } }, E.tok, { Prefer: 'return=minimal' });
+    await step('issue: victim sent 10 this hour', () => same(issue,
+      () => sql("insert into public.issues(user_id, info) select " + q(V.id) + ", '{\"type\":\"user\",\"text\":\"v\"}' from generate_series(1, 10)"),
+      () => sql("delete from public.issues where user_id = " + q(V.id))));
+    await step('issue: victim sent ~30 MB', () => same(issue,
+      () => sql("set session_replication_role = replica; insert into public.issues(user_id, info) select " + q(V.id) + ", jsonb_build_object('type', 'auto', 't', repeat('x', 4000000)) from generate_series(1, 8)"),
+      () => sql("delete from public.issues where user_id = " + q(V.id))));
+    const avatar = () => call('POST', '/storage/v1/object/avatars/' + V.id + '/o-' + Date.now() + '.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+    const ban = () => sql("update public.profiles set banned = true where id = " + q(V.id)), unban = () => sql("update public.profiles set banned = false where id = " + q(V.id));
+    await step('avatar into victim\'s folder: banned', () => same(avatar, ban, unban));
+    await step('avatar into victim\'s folder: 20 uploads this hour', () => same(avatar,
+      () => sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(V.id) + ", 'avatar_up', 20, now()) on conflict (user_id, kind) do update set n = 20, win = now()"),
+      () => sql("delete from public.sc_quota where user_id = " + q(V.id) + " and kind = 'avatar_up'")));
+    await step('avatar into victim\'s folder: 5 stored', () => same(avatar,
+      () => sql("set session_replication_role = replica; insert into storage.objects(bucket_id, name) select 'avatars', " + q(V.id) + " || '/s' || g || '.jpg' from generate_series(1, 5) g"),
+      () => sql("set session_replication_role = replica; delete from storage.objects where bucket_id = 'avatars' and name like " + q(V.id + '/s%'))));
+    sql("insert into public.friendships(user_a, user_b) values (least(" + q(E.id) + "::uuid, " + q(V.id) + "::uuid), greatest(" + q(E.id) + "::uuid, " + q(V.id) + "::uuid)) on conflict do nothing");
+    const grp = (await call('POST', '/rest/v1/rpc/sc_create_group', { p_title: 'Or ' + N, p_members: [V.id] }, E.tok)).j;
+    assert.ok(typeof grp === 'string', 'group: ' + JSON.stringify(grp));
+    const file = () => call('POST', '/storage/v1/object/chat/' + grp + '/' + V.id + '/o-' + Date.now() + '.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+    await step('chat file in victim\'s folder: banned', () => same(file, ban, unban));
+    await step('chat file in victim\'s folder: 60 uploads this hour', () => same(file,
+      () => sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(V.id) + ", 'chat_up', 60, now()) on conflict (user_id, kind) do update set n = 60, win = now()"),
+      () => sql("delete from public.sc_quota where user_id = " + q(V.id) + " and kind = 'chat_up'")));
+    await step('chat file in victim\'s folder: 300 MB used', () => same(file,
+      () => sql("set session_replication_role = replica; insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(grp + '/' + V.id + '/big') + ", '{\"size\": 300000000}')"),
+      () => sql("set session_replication_role = replica; delete from storage.objects where bucket_id = 'chat' and name = " + q(grp + '/' + V.id + '/big'))));
+    await step('own writes still get their reasons (not hidden)', async () => {
+      sql("insert into public.sc_quota(user_id, kind, n, win) values (" + q(E.id) + ", 'chat_up', 60, now()) on conflict (user_id, kind) do update set n = 60, win = now()");
+      const r = await call('POST', '/storage/v1/object/chat/' + grp + '/' + E.id + '/o.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
+      sql("delete from public.sc_quota where user_id = " + q(E.id) + " and kind = 'chat_up'");
+      assert.ok(JSON.stringify(r.j).indexOf('sc_err_upload_rate') >= 0, JSON.stringify(r.j));
+      sql("insert into public.drafts(user_id, key, data) select " + q(E.id) + ", 'f' || g, '{}' from generate_series(1, 500) g");
+      const d = await call('POST', '/rest/v1/drafts', { key: 'own', data: {} }, E.tok, { Prefer: 'return=minimal' });
+      sql("delete from public.drafts where user_id = " + q(E.id));
+      assert.ok(JSON.stringify(d.j).indexOf('too_many_drafts') >= 0, JSON.stringify(d.j));
+    });
+  } finally {
+    sql("set session_replication_role = replica; delete from storage.objects where (bucket_id = 'chat' and (storage.foldername(name))[2] in ('" + made.join("','") + "')) or (bucket_id = 'avatars' and (storage.foldername(name))[1] in ('" + made.join("','") + "'))");
+    sql("delete from public.issues where user_id in ('" + made.join("','") + "')");
+    for (const id of made) await call('DELETE', '/auth/v1/admin/users/' + id, null, SK);
+  }
+  console.log('\n' + passed + ' passed, ' + failed + ' failed');
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });
