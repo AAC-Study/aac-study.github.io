@@ -1871,24 +1871,34 @@ step('round 31: titles need a visible sign (BI4), banned person not revealed on 
     E + '=true,https://fcm.googleapis.com/fcm/send/r31tok2=false', 'copies removed, own merged, lone variant renamed');
   admin("delete from public.push_subs where endpoint like '%r31tok%'");
 });
-step('round 32: admin list per sender (BM1), expired messages purged (BM4), files only via a live message (BN1), member first (BN3), raw DB errors (K4)', function () {
+step('round 32/33: admin list per sender, manual reports never hidden (BM1, BO1, BO2), expired messages purged (BM4), files only via a live message (BN1), member first (BN3), raw DB errors (K4)', function () {
   const o = newUser('R32 o'), f = newUser('R32 f'), x = newUser('R32 x');
   befriend(o, f);
   admin("delete from public.sc_rate");
-  // BM1: 12 заявок одного, одна другого, 7 гостевых с одного адреса, решённая — после нерешённых
+  // BM1: 12 авто-ошибок одного, одна ручная другого, 7 гостевых с одного адреса, решённая — после нерешённых.
+  // Круг 33: ручная нерешённая заявка не прячется за 5 новыми ошибками того же человека (BO1); гость — адрес + email,
+  // без человека и адреса (удалённый аккаунт) — каждая заявка сама по себе (BO2)
   admin("delete from public.issues");
-  admin("set session_replication_role = replica; insert into public.issues(user_id, info, created_at) select " + q(o) + ", '{\"type\":\"user\",\"text\":\"spam\"}', now() - g * interval '1 minute' from generate_series(1, 12) g");
-  const fid = admin("set session_replication_role = replica; insert into public.issues(user_id, info, created_at) values (" + q(f) + ", '{\"type\":\"user\",\"text\":\"real\"}', now() - interval '1 day') returning id");
-  admin("set session_replication_role = replica; insert into public.issues(user_id, info, src) select null, '{\"type\":\"guest\",\"text\":\"g\"}', 'ipx' from generate_series(1, 7)");
-  const rid = admin("set session_replication_role = replica; insert into public.issues(user_id, info, resolved) values (" + q(x) + ", '{\"type\":\"user\",\"text\":\"done\"}', true) returning id");
+  const R = "set session_replication_role = replica; ";
+  const oman = admin(R + "insert into public.issues(user_id, info, created_at) values (" + q(o) + ", '{\"type\":\"user\",\"text\":\"help\"}', now() - interval '2 days') returning id");
+  admin(R + "insert into public.issues(user_id, info, created_at) select " + q(o) + ", '{\"error\":\"spam\"}', now() - g * interval '1 minute' from generate_series(1, 12) g");
+  const fid = admin(R + "insert into public.issues(user_id, info, created_at) values (" + q(f) + ", '{\"type\":\"user\",\"text\":\"real\"}', now() - interval '1 day') returning id");
+  admin(R + "insert into public.issues(user_id, info, src) select null, '{\"type\":\"guest\",\"text\":\"g\"}', 'ipx' from generate_series(1, 7)");
+  admin(R + "insert into public.issues(user_id, info, src) select null, jsonb_build_object('type', 'guest', 'email', 'g' || g || '@x.y'), 'ipx' from generate_series(1, 3) g");
+  admin(R + "insert into public.issues(user_id, info) select null, '{\"error\":\"gone\"}' from generate_series(1, 6)");
+  const rid = admin(R + "insert into public.issues(user_id, info, resolved) values (" + q(x) + ", '{\"type\":\"user\",\"text\":\"done\"}', true) returning id");
   const list = JSON.parse(ok(A, "select public.admin_issues()"));
-  const mine = list.filter((r) => r.who === 'R32 o');
-  assert.strictEqual(mine.length, 5, 'at most 5 from one sender');
-  assert.strictEqual(mine[0].hidden, 7, 'newest row says how many are hidden: ' + JSON.stringify(mine[0]));
-  assert.ok(mine.slice(1).every((r) => r.hidden == null));
-  assert.ok(list.some((r) => String(r.id) === fid), 'the real report from another person is there');
-  assert.strictEqual(list.filter((r) => r.info.type === 'guest').length, 5, 'guests from one address: 5');
+  assert.deepStrictEqual(list.slice(0, 2).map((r) => String(r.id)), [fid, oman], 'unresolved manual reports first');
+  const mine = list.filter((r) => r.who === 'R32 o' && r.info.error);
+  assert.strictEqual(mine.length, 5, 'at most 5 automatic errors from one sender');
+  assert.strictEqual(mine[0].hidden, 7, 'newest error row says how many are hidden: ' + JSON.stringify(mine[0]));
+  assert.ok(list.filter((r) => r.who === 'R32 o').every((r) => r === mine[0] || r.hidden == null));
+  assert.strictEqual(list.filter((r) => r.info.type === 'guest' && !r.info.email).length, 5, 'guests from one address and no email: 5');
+  assert.strictEqual(list.filter((r) => r.info.type === 'guest' && r.info.email).length, 3, 'same address, other emails: each shown');
+  assert.strictEqual(list.filter((r) => r.info.error === 'gone').length, 6, 'no person, no address: never grouped');
+  assert.ok(list.every((r) => r.hidden == null || r.hidden === 7 || r.hidden === 2), JSON.stringify(list.map((r) => r.hidden)));
   assert.strictEqual(String(list[list.length - 1].id), rid, 'resolved after the unresolved');
+  assert.ok(!('ord' in list[0]), 'no helper fields');
   admin("delete from public.issues");
   // BM4: истёкшие сообщения стираются, вместе с реакцией и закрепом; живые — нет
   const g = ok(o, rpc('sc_create_group', "'R32', array[" + q(f) + "]::uuid[]"));

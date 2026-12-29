@@ -49,12 +49,14 @@ const HW = 'sql-2026-10-29-ptiha';
       assert.ok(t.length === 1 && /Сделано/.test(t[0]), JSON.stringify(t));
       assert.deepStrictEqual(posts, [403], 'the database refused it: ' + JSON.stringify(posts));
       assert.ok(await p.$('.hw-done__btn.is-done'), 'mark kept');
-      const q = await p.evaluate((id) => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => JSON.parse(localStorage.getItem(k))[id]), HW);
+      const q = await p.evaluate((id) => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => (JSON.parse(localStorage.getItem(k))[id] || {}).on), HW);
       assert.deepStrictEqual(q, [true], 'queued for later');
     });
     await step('after a reload the mark is still there', async () => {
       await p.reload(); await open();
       assert.ok(await p.$('.hw-done__btn.is-done'), 'mark lost on reload');
+      await p.evaluate(() => window.dispatchEvent(new Event('online'))); await p.waitForTimeout(2500);
+      assert.deepStrictEqual(posts, [403, 403], 'one retry per visit, not again on «online»: ' + JSON.stringify(posts));
     });
     await step('once setup adds the homework, the next visit sends it and the queue empties', async () => {
       sql("insert into public.hw_items(id, title) values ('" + HW + "', '{\"ru\":\"t\"}')");
@@ -63,6 +65,32 @@ const HW = 'sql-2026-10-29-ptiha';
       const q = await p.evaluate(() => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => Object.keys(JSON.parse(localStorage.getItem(k))).length));
       assert.deepStrictEqual(q, [0], 'queue empty');
       assert.ok(await p.$('.hw-done__btn.is-done'));
+    });
+    const qv = () => p.evaluate((id) => Object.keys(localStorage).filter((k) => /^hw_q:/.test(k)).map((k) => JSON.parse(localStorage.getItem(k))[id] || null), HW);
+    await step('a slow save does not erase a newer undo made offline (round 33)', async () => {
+      await p.click('.hw-done__undo'); await p.waitForTimeout(1500);   // сначала обычная отмена
+      assert.strictEqual(sql("select count(*) from public.hw_done where user_id = '" + u.j.id + "'"), '0');
+      await p.route('**/rest/v1/hw_done?on_conflict*', async (r) => { await new Promise((z) => setTimeout(z, 2500)); return r.continue(); });
+      await p.route('**/rest/v1/hw_done?hw_id=*', (r) => r.request().method() === 'DELETE' ? r.abort() : r.continue());
+      await p.click('.hw-done__btn:not(.is-done)'); await p.waitForTimeout(300);
+      await p.click('.hw-done__undo'); await p.waitForTimeout(3500);
+      assert.strictEqual(sql("select count(*) from public.hw_done where user_id = '" + u.j.id + "'"), '1', 'the slow save landed');
+      const q = await qv(); assert.ok(q.length === 1 && q[0] && q[0].on === false, 'newer undo still queued: ' + JSON.stringify(q));
+      await p.unroute('**/rest/v1/hw_done?on_conflict*'); await p.unroute('**/rest/v1/hw_done?hw_id=*');
+      await p.reload(); await open(); await p.waitForTimeout(1500);
+      assert.strictEqual(sql("select count(*) from public.hw_done where user_id = '" + u.j.id + "'"), '0', 'undo sent on the next visit');
+      assert.ok(!(await p.$('.hw-done__btn.is-done')), 'shown not done');
+      assert.deepStrictEqual(await qv(), [null]);
+    });
+    await step('refused although the homework exists (403): back to not done, one error message, not queued (round 33)', async () => {
+      await p.route('**/rest/v1/hw_done?on_conflict*', (r) => r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ code: '42501', message: 'new row violates row-level security policy' }) }));
+      await p.waitForTimeout(3500);   // старые уведомления ушли
+      await p.click('.hw-done__btn:not(.is-done)'); await p.waitForTimeout(2000);
+      const t = await p.$$eval('.toast', (x) => x.map((e) => e.textContent));
+      assert.ok(t.length === 1 && /Не получилось/.test(t[0]), JSON.stringify(t));
+      assert.ok(!(await p.$('.hw-done__btn.is-done')), 'mark reverted');
+      assert.deepStrictEqual(await qv(), [null], 'not queued');
+      await p.unroute('**/rest/v1/hw_done?on_conflict*');
     });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
     await ctx.close();

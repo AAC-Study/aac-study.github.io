@@ -108,9 +108,8 @@
   function cleanWords(list) {
     var seen = {}, out = [];
     (list || []).forEach(function (w) {
-      w = String(w || '').trim().slice(0, 40);
-      var k = w.toLowerCase();
-      if (w && !seen[k]) { seen[k] = 1; out.push(w); }
+      w = Array.from(String(w || '').replace(/^ +| +$/g, '')).slice(0, 40).join('');   // как в базе (sc_group_update)
+      if (w && !seen['$' + w]) { seen['$' + w] = 1; out.push(w); }
     });
     return out.slice(0, 200);
   }

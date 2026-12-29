@@ -434,8 +434,9 @@ Deno.serve(async (req) => {
       const rows = await db(`issues?id=eq.${id}&user_id=eq.${uid}&created_at=gt.${ago(10 * 60e3)}&select=info,profiles(name)`);
       if (!rows.length) return json({ error: "not found" }, 404);
       return quiet(async () => {
-        if (!(await claim([`i:${id}`])).size) return;
         const info = rows[0].info || {};
+        if (info.type !== "user") return;   // автоматические ошибки админам не шлём (ответ тот же, BP3)
+        if (!(await claim([`i:${id}`])).size) return;
         const who = rows[0].profiles?.name ? rows[0].profiles.name + ": " : "";
         const admins = (await db("profiles?role=eq.admin&banned=is.false&select=id")).map((x: { id: string }) => x.id);
         const pics = info.images?.length ? ` 📷${info.images.length}` : "";

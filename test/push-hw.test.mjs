@@ -44,6 +44,7 @@ globalThis.fetch = async (url, init = {}) => {
     const eps = q.get('endpoint') ? q.get('endpoint').replace(/^in\.\(|^eq\.|\)$/g, '').split(',').map((e) => e.replace(/^"|"$/g, '')) : null;
     return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))), q));
   }
+  if (p === 'profiles' && q.get('role')) return J(W.profiles.filter((x) => x.role === 'admin'));
   if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
   if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => { W.log.add(r.key); W.logAt[r.key] = Date.now(); }); return J(rows); }
@@ -292,6 +293,15 @@ await step('round 32: support-chat push is skipped after a manual report only, n
   W.issues = [{ type: 'user' }]; await send(72);
   assert.strictEqual(W.sent.length, 1, 'manual report just sent its own push: no second one');
   W.issues = W.msgs = W.chats = W.members = null;
+});
+await step('round 33: "issue" pushes admins only for a manual report; an automatic error gets the same {ok:true} and no push (BP3)', async () => {
+  reset(); W.subs = [sub('adm', 'ru')]; W.profiles = [{ id: 'adm', role: 'admin' }];
+  const call = async (id) => { const r = await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'issue', id }) })); return [r.status, await r.json()]; };
+  W.issues = [{ type: 'error', info: { error: 'boom', text: 'attacker text' } }];
+  assert.deepStrictEqual(await call(81), [200, { ok: true }]); assert.strictEqual(W.sent.length, 0, 'automatic: no push');
+  W.issues = [{ type: 'user', info: { type: 'user', text: 'help' } }];
+  assert.deepStrictEqual(await call(82), [200, { ok: true }]); assert.strictEqual(W.sent.length, 1, 'manual: admins get it');
+  W.issues = null;
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

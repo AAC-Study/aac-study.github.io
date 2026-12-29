@@ -1063,8 +1063,9 @@
         wrap.appendChild(el('div', { class: 'card sc-gi__card' }, [
           el('p', { class: 'muted', style: 'margin-top:0' }, t('sc_banned_hint')), words,
           el('div', { class: 'sc-gi__save' }, btn('btn--ok', 'check', t('save'), function () {
+            // то же правило, что у базы: пробелы по краям, первые 40 знаков, повтор — точно такой же (регистр важен)
             var list = words.value.split(/[,\n]/), seen = {};
-            list.forEach(function (w) { w = w.trim().slice(0, 40).toLowerCase(); if (w) seen[w] = 1; });
+            list.forEach(function (w) { w = Array.from(w.replace(/^ +| +$/g, '')).slice(0, 40).join(''); if (w) seen[w] = 1; });
             upd({ banned_words: list }, Object.keys(seen).length > 200 ? t('sc_banned_cut') : null);   // сохраняются первые 200
           }, 'set-words-save'))
         ]));
