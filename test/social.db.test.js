@@ -1404,6 +1404,33 @@ step('AQ1 chat file path is single-use (no swap under a sent message); AQ2 re-re
   ok(x, rpc('sc_friend_request', q(z))); assert.strictEqual(unseen(z, x), '1', 'after 7 days a new bell item again');
   assert.strictEqual(ok(z, "select pinned || '|' || blocked || '|' || removed from public.user_marks where target_id = " + q(x)), 'false|false|false', 'decline mark changes nothing else');
 });
+step('AS1 friendship clears "declined": a later real request rings again (accept, mutual request, restore; both directions)', function () {
+  const unseen = (u, a) => admin("select count(*) from public.sc_notifications where user_id = " + q(u) + " and actor_id = " + q(a) + " and kind = 'request' and not seen");
+  const marks = (a, b) => admin("select count(*) from public.user_marks where declined_at is not null and ((owner_id = " + q(a) + " and target_id = " + q(b) + ") or (owner_id = " + q(b) + " and target_id = " + q(a) + "))");
+  const unfriend = (a, b) => { ok(a, rpc('sc_friend_remove', q(b))); admin("update public.user_marks set removed_at = now() - interval '1 hour' where removed_at is not null"); };
+  for (const mode of ['accept', 'mutual']) {
+    const x = newUser('AS x ' + mode), y = newUser('AS y ' + mode);
+    admin('delete from public.sc_rate');
+    ok(x, rpc('sc_friend_request', q(y))); ok(y, rpc('sc_friend_decline', q(x)));
+    ok(x, rpc('sc_friend_request', q(y))); assert.strictEqual(unseen(y, x), '0', mode + ': quiet inside 7 days');
+    if (mode === 'accept') assert.strictEqual(ok(y, rpc('sc_friend_accept', q(x))), 'friend');
+    else assert.strictEqual(ok(y, rpc('sc_friend_request', q(x))), 'friend', 'mutual request');
+    assert.strictEqual(marks(x, y), '0', mode + ': declined cleared');
+    unfriend(y, x);
+    ok(x, rpc('sc_friend_request', q(y))); assert.strictEqual(unseen(y, x), '1', mode + ': x→y rings again');
+    ok(x, rpc('sc_friend_cancel', q(y)));
+    ok(y, rpc('sc_friend_request', q(x))); assert.strictEqual(unseen(x, y), '1', mode + ': y→x rings too');
+  }
+  // restore within 10 minutes also clears an old mark (rows from round 21)
+  const x = newUser('AS x restore'), y = newUser('AS y restore');
+  befriend(x, y); ok(y, rpc('sc_friend_remove', q(x)));
+  admin("insert into public.user_marks(owner_id, target_id, declined_at) values (" + q(y) + ", " + q(x) + ", now()) on conflict (owner_id, target_id) do update set declined_at = now()");
+  assert.strictEqual(ok(y, rpc('sc_friend_restore', q(x))), 'friend');
+  assert.strictEqual(marks(x, y), '0', 'restore clears');
+  admin("update public.user_marks set declined_at = now() where owner_id = " + q(y) + " and target_id = " + q(x));
+  psql(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]);
+  assert.strictEqual(marks(x, y), '0', 'setup clears marks of current friends');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

@@ -878,11 +878,19 @@
       var row = { chat_id: chatId, kind: kind, body: p.body || null, reply_to: p.reply_to || null };
       if (path) row.media_path = path;
       if (kind === 'file') { row.file_name = String(p.file.name).slice(0, 200); row.file_size = p.file.size || null; }
+      var upOk = false;
       return up.then(function () {
+        upOk = true;
         return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } });
       }).then(function (r) { return sbMsg((r || [])[0] || {}, []); }, function (e) {
-        if (path) api('DELETE', '/storage/v1/object/chat', { prefixes: [path] }).catch(function () {});   // DELETE без тела Storage не принимает (JSON-заголовок)
-        throw e;
+        if (!path || !upOk) throw e;
+        // файл убираем, только если сервер ответил отказом; ответ потерялся — сообщение могло сохраниться (круг 22, AS2)
+        if (e && e.status >= 400 && e.status < 500) {
+          api('DELETE', '/storage/v1/object/chat', { prefixes: [path] }).catch(function () {});   // DELETE без тела Storage не принимает (JSON-заголовок)
+          throw e;
+        }
+        return api('GET', '/rest/v1/messages?select=' + MSG_COLS + '&chat_id=eq.' + enc(chatId) + '&media_path=eq.' + enc(path))
+          .then(function (r) { if (r && r[0]) return sbMsg(r[0], []); throw e; }, function () { throw e; });   // нет — файл уберёт ночная уборка
       });
     },
     edit: function (id, body) {

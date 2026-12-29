@@ -39,7 +39,8 @@ async function step(name, fn) {
       for (var i = 0; i < window.__answers.length; i++) {
         var a = window.__answers[i];
         if ((!a.method || a.method === method) && new RegExp(a.match).test(path)) {
-          if (a.error) { var e = new Error(a.error.message); e.data = a.error; return Promise.reject(e); }
+          if (a.net) return Promise.reject(new TypeError('Failed to fetch'));   // ответ не дошёл
+          if (a.error) { var e = new Error(a.error.message); e.data = a.error; e.status = a.error.status || 400; return Promise.reject(e); }
           return Promise.resolve(JSON.parse(JSON.stringify(a.value)));
         }
       }
@@ -188,6 +189,22 @@ async function step(name, fn) {
     assert.strictEqual(c[2].method, 'DELETE');
     assert.deepStrictEqual(c[2].body, { prefixes: [c[0].path.replace('/storage/v1/object/chat/', '')] });   // с телом (28.12)
     assert.strictEqual(c[0].opts.contentType, 'application/octet-stream', 'file uploaded as octet-stream, not its own type');
+  });
+
+  await step('send(file): lost reply keeps the file and finds the saved message by its path (round 22, AS2)', async () => {
+    await reset([{ match: '^/rest/v1/messages', method: 'POST', net: true },
+                 { match: '^/rest/v1/messages.*media_path=eq', method: 'GET', value: [{ id: 77, chat_id: 'c1', kind: 'file', file_name: 'a.pdf' }] }]);
+    const r = await page.evaluate(() => Social.send('c1', { kind: 'file', file: { name: 'a.pdf', size: 3, data: 'data:application/pdf;base64,JVBERi0=' } })
+      .then(m => m.id, e => 'error ' + e.message));
+    const c = await calls();
+    assert.strictEqual(r, 77);
+    assert.ok(c[2].method === 'GET' && c[2].path.indexOf('media_path=eq.' + encodeURIComponent(c[0].path.replace('/storage/v1/object/chat/', ''))) > 0, c[2].path);
+    assert.ok(!c.some(x => x.method === 'DELETE'), 'file not deleted');
+    await reset([{ match: '^/rest/v1/messages', method: 'POST', net: true }]);
+    const e2 = await page.evaluate(() => Social.send('c1', { kind: 'file', file: { name: 'a.pdf', size: 3, data: 'data:application/pdf;base64,JVBERi0=' } })
+      .then(() => null, e => e.code));
+    assert.strictEqual(e2, 'err_network');
+    assert.ok(!(await calls()).some(x => x.method === 'DELETE'), 'not saved either: file stays for the nightly cleanup');
   });
 
   await step('normErr: slow-mode hint becomes n; RLS -> sc_err_no_rights; network -> err_network', async () => {

@@ -142,6 +142,9 @@ create table if not exists public.user_marks (
 alter table public.user_marks add column if not exists removed_at timestamptz;
 -- когда отклонил заявку этого человека: повторная заявка в течение 7 дней — без нового «непрочитанного» и пуша (круг 21, AQ2)
 alter table public.user_marks add column if not exists declined_at timestamptz;
+-- уже друзья — отметка «отклонил» не нужна (круг 22, AS1: до этого круга дружба её не снимала)
+update public.user_marks m set declined_at = null where m.declined_at is not null and exists(select 1 from public.friendships f
+  where f.user_a = least(m.owner_id, m.target_id) and f.user_b = greatest(m.owner_id, m.target_id));
 
 create table if not exists public.sc_notifications (
   id bigint generated always as identity primary key,
@@ -223,7 +226,8 @@ begin
   delete from public.friend_requests where from_id = me and to_id = p_from;
   if public.sc_blocked_either(me, p_from) then raise exception 'sc_err_blocked'; end if;
   insert into public.friendships(user_a, user_b) values (least(me, p_from), greatest(me, p_from)) on conflict do nothing;
-  update public.user_marks set removed = false where (owner_id = me and target_id = p_from) or (owner_id = p_from and target_id = me);
+  -- дружба снимает и «отклонил»: иначе после будущего удаления из друзей настоящая заявка пришла бы тихо (круг 22, AS1)
+  update public.user_marks set removed = false, declined_at = null where (owner_id = me and target_id = p_from) or (owner_id = p_from and target_id = me);
   update public.sc_notifications set seen = true where user_id = me and actor_id = p_from and kind = 'request';
   insert into public.sc_notifications(user_id, kind, actor_id) values (p_from, 'accepted', me);
   return 'friend';
@@ -295,6 +299,7 @@ begin
   if public.sc_blocked_either(me, p_other) then raise exception 'sc_err_blocked'; end if;
   insert into public.friendships(user_a, user_b) values (least(me, p_other), greatest(me, p_other)) on conflict do nothing;
   perform public.sc_mark(me, p_other, 'removed', false);
+  update public.user_marks set declined_at = null where (owner_id = me and target_id = p_other) or (owner_id = p_other and target_id = me);
   return 'friend';
 end $$;
 

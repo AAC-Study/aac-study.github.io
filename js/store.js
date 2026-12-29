@@ -504,7 +504,10 @@
             var path = me.id + '/avatar-' + Date.now() + '.jpg';
             var oldUrl = me.avatar_url || '', ownPrefix = URL + '/storage/v1/object/public/avatars/' + me.id + '/';
             /* сначала убираем забытые старые файлы (кроме текущей аватарки): в папке можно держать не больше 5 */
-            chain = api('POST', '/storage/v1/object/list/avatars', { prefix: me.id, limit: 100 }).then(function (list) {
+            // какая аватарка сейчас в базе — берём с сервера: после потерянного ответа своя копия старая, а файл под профилем стирать нельзя (круг 22, AS2)
+            chain = meRow().then(function (r) { if (r && r.id) oldUrl = r.avatar_url || ''; }, function () {}).then(function () {
+              return api('POST', '/storage/v1/object/list/avatars', { prefix: me.id, limit: 100 });
+            }).then(function (list) {
               var del = (list || []).filter(function (x) { return ownPrefix + x.name !== oldUrl; }).map(function (x) { return me.id + '/' + x.name; });
               if (del.length) return api('DELETE', '/storage/v1/object/avatars', { prefixes: del });
             }).catch(function () {}).then(function () {
