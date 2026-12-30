@@ -2599,15 +2599,17 @@ step('round 52: floods of each new limit are refused; leaving a chat (here off),
   admin('delete from public.sc_rate');
   assert.ok(as(o, "select set_config('request.path', '/rpc/x', false) \\g /dev/null\n" + 'do $$ begin for i in 1..100 loop update public.profiles set prefs = jsonb_build_object(\'i\', i) where id = auth.uid(); end loop; end $$').ok);
 });
-step('round 53: Auth journal and own-data edits in a loop are refused after 30 (DD1); site admins create more friends/groups (DD3)', function () {
+step('round 53/54: Auth journal rows of one person beyond 60 are not written, the action itself never fails (DD1, DE1, DF1); site admins create more friends/groups (DD3)', function () {
   const z = newUser('DDb z'); admin('delete from public.sc_rate');
-  const audit = (act, n) => { try { admin("do $$ begin for i in 1.." + n + " loop insert into auth.audit_log_entries(payload) values (json_build_object('action', '" + act + "', 'actor_id', '" + z + "')); end loop; end $$"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } };
-  assert.strictEqual(audit('user_modified', 30), 'ok');
-  assert.ok(/too_many_updates/.test(audit('user_modified', 1)), 'journal flood refused');
-  assert.strictEqual(audit('login', 50), 'ok', 'sign-ins are not limited here (Auth has its own limit)');
-  const meta = (n) => { try { admin("do $$ begin for i in 1.." + n + " loop update auth.users set raw_user_meta_data = jsonb_build_object('i', i) where id = '" + z + "'; end loop; end $$"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } };
-  admin('delete from public.sc_rate');
-  assert.strictEqual(meta(30), 'ok'); assert.ok(/too_many_updates/.test(meta(1)), 'own-data flood refused');
+  const rows = (act) => admin("select count(*) from auth.audit_log_entries where payload->>'actor_id' = '" + z + "'" + (act ? " and payload->>'action' = '" + act + "'" : ''));
+  const audit = (act, n) => admin("do $$ begin for i in 1.." + n + " loop insert into auth.audit_log_entries(payload) values (json_build_object('action', '" + act + "', 'actor_id', '" + z + "')); end loop; end $$");
+  audit('user_modified', 40); audit('logout', 40);   // ни одной ошибки
+  assert.strictEqual(rows(), '60', 'journal rows of one person stop at the burst');
+  audit('user_updated_password', 3);
+  assert.strictEqual(rows('user_updated_password'), '3', 'own password changes are always written (the 24 h rule needs them)');
+  admin("insert into auth.audit_log_entries(payload) values ('{\"action\":\"user_modified\"}')");   // служба/админ — без actor_id
+  // свои данные в Auth больше не ограничены триггером: та же строка — не запись, другая — строка таблицы, не рост базы (DE3)
+  admin("do $$ begin for i in 1..100 loop update auth.users set raw_user_meta_data = jsonb_build_object('i', i) where id = '" + z + "'; end loop; end $$");
   // уборка: строки журнала старше суток уходят
   admin("insert into auth.audit_log_entries(payload, created_at) values ('{\"action\":\"login\"}', now() - interval '2 days')");
   admin('select public.sc_expired_purge(10)');

@@ -26,7 +26,6 @@ const OTHER = {
   report_too_big: 'отчёт режется в браузере раньше', not_found: 'нет такого (данные сайта)', bad_invite: 'admin.js → adm_invite_bad',
   ban_admin: 'админка не даёт кнопку бана админу', ban_self: 'админка не даёт кнопку бана себе', not_admin: 'админские RPC сайт зовёт только у админа',
   bad_name_bidi: 'store.js mapAuthErr → err_name_bidi (i18n.js)', busy: 'PT429: store.js http() молча повторяет запрос',
-  too_many_updates: 'PT429 из журнала Auth и правки данных по кругу (DD1): сайт так часто не шлёт; смена пароля → err_pass_save',
 };
 const missing = [];
 for (const c of raised) {

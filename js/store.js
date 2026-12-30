@@ -561,11 +561,18 @@
         }, function (e) {
           var m = String((e && e.message) || '').toLowerCase() + ' ' + String((e && e.data && e.data.error_code) || '');
           var code = 'err_pass_save';
-          if (/pass_cooldown|database error|unexpected/.test(m) || (e && e.status >= 500)) code = 'err_pass_cooldown';
+          if (/pass_cooldown/.test(m)) code = 'err_pass_cooldown';
           else if (/different from the old|same_password/.test(m)) code = 'err_same_pass';
           else if (/weak|at least|6 char/.test(m)) code = 'err_short_pass';
           else if (e && e.status === 0) code = 'err_network';
-          var x = new Error(code); x.code = code; throw x;
+          var x = new Error(code); x.code = code;
+          // сбой сервера (старая база или журнал выключен — правило 24 ч срабатывает в конце транзакции, без своего кода):
+          // «раз в сутки» — только если база правда помнит смену за последние 24 ч, иначе честное «не сохранилось» (DE1)
+          if (code !== 'err_pass_save' || !(e && e.status >= 500)) throw x;
+          return Store.auth.passChangedAt().then(function (at) {
+            if (at && Date.now() - at.getTime() < 24 * 3600 * 1000) { x.code = x.message = 'err_pass_cooldown'; }
+            throw x;
+          });
         });
       },
       signOut: function () {

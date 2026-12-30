@@ -1984,21 +1984,19 @@ begin
 end $$;
 revoke execute on function public.push_budget(uuid, text, real, real) from public, anon, authenticated;
 grant execute on function public.push_budget(uuid, text, real, real) to service_role;
--- журнал Supabase Auth в базе (DD1): «PUT /auth/v1/user» по кругу, даже с пустым телом, писал строку навсегда (~500 в секунду).
--- Только то, что человек может слать без предела самого Supabase Auth: 30 подряд, дальше 1 в 10 с; отказ откатывает и саму правку
+-- журнал Supabase Auth в базе (DD1): «PUT /auth/v1/user», «выйти на других устройствах» по кругу писали строку навсегда
+-- (сотни в секунду). Строки человека — 60 подряд, дальше 1 в 10 с; сверх этого строка просто не пишется, а само действие
+-- проходит: отказ ломал бы владельцу смену пароля, пока вор шлёт пустые правки (круг 54, DE1/DF1). Смена пароля человеком
+-- пишется всегда: её ограничивает правило 24 ч (отказ откатывает и строку), и по этой строке оно отличает человека от админа
 create or replace function public.aac_audit_rate() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid := public.sc_try_uuid(new.payload->>'actor_id');
 begin
-  if new.payload->>'action' in ('user_modified', 'user_updated_password', 'user_reauthenticate_requested') and u is not null then
-    begin
-      if exists(select 1 from auth.users where id = u) and not public.push_budget(u, 'auth_audit', 30, 10) then
-        raise exception 'too_many_updates' using errcode = 'PT429';
-      end if;
-    exception when others then
-      if sqlerrm = 'too_many_updates' then raise; end if;   -- любой другой сбой здесь не должен ломать вход и регистрацию
-    end;
-  end if;
+  if u is null or new.payload->>'action' = 'user_updated_password' then return new; end if;   -- служба, система, смена пароля
+  begin
+    if exists(select 1 from auth.users where id = u) and not public.push_budget(u, 'auth_audit', 60, 10) then return null; end if;
+  exception when others then null;   -- любой сбой здесь не должен ломать вход и регистрацию
+  end;
   return new;
 end $$;
 revoke execute on function public.aac_audit_rate() from public, anon, authenticated;

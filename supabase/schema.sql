@@ -279,12 +279,6 @@ begin
      and octet_length(coalesce(new.raw_user_meta_data::text, '')) > 4096 then
     raise exception 'bad_signup_data' using errcode = 'PT400';
   end if;
-  -- данные человека правят по кругу (PUT /auth/v1/user) — 30 подряд, дальше 1 в 10 с на аккаунт (DD1; push_budget — в social.sql)
-  if tg_op = 'UPDATE' and new.raw_user_meta_data is distinct from old.raw_user_meta_data
-     and to_regprocedure('public.push_budget(uuid,text,real,real)') is not null
-     and not public.push_budget(new.id, 'auth_meta', 30, 10) then
-    raise exception 'too_many_updates' using errcode = 'PT429';
-  end if;
   return new;
 end $$;
 drop trigger if exists meta_cap on auth.users;
@@ -1066,7 +1060,9 @@ create trigger pass_cooldown before update of encrypted_password on auth.users
 -- Supabase Auth меняет пароль одним и тем же UPDATE и для человека, и для админа. Различаются они только журналом
 -- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Админ не ждёт и не считается.
 -- Журнал в базе можно выключить (Authentication → Audit Logs, DD1): тогда признак другой — это Supabase Auth (не SQL Editor),
--- и человек остаётся в своём входе (выходит только на других устройствах), а админа Auth выводит отовсюду
+-- и человек остаётся в своём входе (выходит только на других устройствах), а админа Auth выводит отовсюду.
+-- shortcut: без журнала выход из этого входа в ту же секунду, что и смена, проходит как сброс админом (DE2). Надёжного признака
+-- Supabase Auth не даёт (роль, настройки запроса и столбцы у человека и админа одинаковы, проверено в круге 54) — журнал держать включённым
 create or replace function public.pass_cooldown_end() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare acts text[];
