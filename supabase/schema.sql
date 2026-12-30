@@ -729,7 +729,8 @@ begin
   if auth.uid() is not null and new.user_id is distinct from auth.uid() then return new; end if;
   perform public.quota_lock(new.user_id, 'drafts');   -- одновременные черновики — по очереди (проверка 28.12, круг 2)
   if exists(select 1 from public.drafts where user_id = new.user_id and key = new.key) then return new; end if;   -- это обновление
-  if (select count(*) from public.drafts where user_id = new.user_id) >= 500 then raise exception 'too_many_drafts'; end if;
+  -- у сайта ~970 ключей (задачи и уроки), каждый тронутый — строка; 500 молча останавливали перенос (BX3). 15 МБ ниже — как было
+  if (select count(*) from public.drafts where user_id = new.user_id) >= 3000 then raise exception 'too_many_drafts'; end if;
   return new;
 end $$;
 drop trigger if exists drafts_limit on public.drafts;

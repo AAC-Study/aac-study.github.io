@@ -53,8 +53,8 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
     const draft = (key) => (tok) => call('POST', '/rest/v1/drafts', { user_id: V.id, key, data: { t: 'x' } }, tok, { Prefer: 'return=minimal' });
     const upsert = (key) => (tok) => call('POST', '/rest/v1/drafts?on_conflict=user_id,key', { user_id: V.id, key, data: { t: 'x' } }, tok,
       { Prefer: 'resolution=merge-duplicates,return=minimal' });
-    await step('draft: victim has 500 drafts', () => same(draft('o1'),
-      () => sql("insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'f' || g, '{}' from generate_series(1, 500) g"),
+    await step('draft: victim has 3000 drafts', () => same(draft('o1'),
+      () => sql("insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'f' || g, '{}' from generate_series(1, 3000) g"),
       () => sql("delete from public.drafts where user_id = " + q(V.id))));
     await step('draft: victim has ~15 MB of drafts', () => same(draft('o2'),
       () => sql("set session_replication_role = replica; insert into public.drafts(user_id, key, data) select " + q(V.id) + ", 'b' || g, jsonb_build_object('t', repeat('x', 390000)) from generate_series(1, 39) g"),
@@ -216,7 +216,7 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
       const r = await call('POST', '/storage/v1/object/chat/' + grp + '/' + E.id + '/o.jpg', JPG, E.tok, { 'Content-Type': 'image/jpeg' });
       sql("delete from public.sc_quota where user_id = " + q(E.id) + " and kind = 'chat_up'");
       assert.ok(JSON.stringify(r.j).indexOf('sc_err_upload_rate') >= 0, JSON.stringify(r.j));
-      sql("insert into public.drafts(user_id, key, data) select " + q(E.id) + ", 'f' || g, '{}' from generate_series(1, 500) g");
+      sql("insert into public.drafts(user_id, key, data) select " + q(E.id) + ", 'f' || g, '{}' from generate_series(1, 3000) g");
       const d = await call('POST', '/rest/v1/drafts', { key: 'own', data: {} }, E.tok, { Prefer: 'return=minimal' });
       sql("delete from public.drafts where user_id = " + q(E.id));
       assert.ok(JSON.stringify(d.j).indexOf('too_many_drafts') >= 0, JSON.stringify(d.j));

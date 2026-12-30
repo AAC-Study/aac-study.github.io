@@ -234,8 +234,12 @@ async function sendTo(userIds: string[], kind: string, x: X = {}, onlyEndpoint?:
   const byUser = new Map<string, Sub[]>();
   for (const s of subs) byUser.set(s.user_id, [...(byUser.get(s.user_id) || []), s]);
   const limited = kind !== "test" && kind !== "goal";   // проверочные пуши не ограничиваем
+  // напоминание, урок, заявка — по одному на день/урок/заявку и уже «заняты» (claim): очередь их не задерживает и не
+  // выбрасывает, иначе чужие сообщения около 11:00 съедали напоминание навсегда (BW1). Жетон всё равно тратят
+  const urgent = kind === "hw" || kind === "lesson" || kind === "issue";
   const counts = await Promise.all([...byUser].map(async ([u, list]) => {
-    const wait = limited ? await takeSlot(u) : 0;
+    let wait = limited ? await takeSlot(u) : 0;
+    if (urgent) wait = 0;
     if (wait < 0) { console.log(`push ${kind}: слишком много пушей подряд, этот пропущен`); return 0; }
     if (!wait) return deliver(list, kind, x);
     console.log(`push ${kind}: защита от спама, отправка через ${wait} мс`);

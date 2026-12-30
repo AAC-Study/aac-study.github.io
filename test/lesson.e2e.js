@@ -446,6 +446,33 @@ function watchErrors(page, list) {
     await ctx.close();
   });
 
+  await step('round 37: typed answer is per account; old key goes to who signs in; sign-out clears it (BX4)', async () => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const page = await ctx.newPage(); const errs = []; watchErrors(page, errs);
+    const open = async () => { await page.waitForSelector('.ls-tile'); await page.waitForTimeout(500); if (!(await page.locator('.tk-answer__input').count())) await page.locator('.ls-tile').first().click(); await page.waitForSelector('.tk-answer__input'); };   // после перезагрузки окно задачи открывается само
+    const ans = () => page.evaluate(() => Object.keys(localStorage).filter((k) => k.indexOf('tk_ans:') === 0));
+    await page.goto(URL('en', 'light')); await open();
+    await page.fill('.tk-answer__input', 'secretA'); await page.waitForTimeout(600);
+    const A = await page.evaluate(() => Store.auth.current().id);
+    const mine = await ans();
+    assert.ok(mine.length === 1 && mine[0].indexOf('tk_ans:' + A + ':') === 0, JSON.stringify(mine));
+    const K = mine[0].slice(('tk_ans:' + A + ':').length);
+    await page.evaluate(() => Store.auth.signOut()); await page.waitForTimeout(200);
+    assert.deepStrictEqual(await ans(), [], 'sign-out removed the answer');
+    await page.evaluate((k) => {
+      localStorage.setItem('tk_ans:' + k, JSON.stringify('legacy'));
+      return Store.auth.signUp({ email: 'tester2@example.com', password: 'secret1', name: 'Tester Two', invite: 'AAC2026' })
+        .catch(() => {}).then(() => Store.auth.signIn({ email: 'tester2@example.com', password: 'secret1' }));
+    }, K);
+    await page.reload(); await open();
+    const B = await page.evaluate(() => Store.auth.current().id);
+    assert.ok(B && B !== A);
+    assert.strictEqual(await page.inputValue('.tk-answer__input'), 'legacy', 'old key moved to the signed-in account, not A\'s answer');
+    assert.deepStrictEqual(await ans(), ['tk_ans:' + B + ':' + K]);
+    assert.deepStrictEqual(errs, []);
+    await ctx.close();
+  });
+
   await browser.close();
   console.log(`\n${passed} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);

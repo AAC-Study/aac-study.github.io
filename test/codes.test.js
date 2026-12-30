@@ -22,7 +22,7 @@ const OTHER = {
   email_already_registered: 'store.js «already» → err_exists; K9 → «Забыли пароль»', banned: 'store.js → err_banned', pass_cooldown: 'store.js → err_pass_cooldown',
   bad_signup_data: 'store.js → err_signup (только подделанная регистрация)', mfa_disabled: 'сайт MFA не использует', session_revoked: 'PT401 → выход с текстом auth_revoked',
   no_session: 'store.js', bad_key: 'store.js: очки в очередь', xp_day_limit: 'i18n.js', bad_kind: 'award от сайта всегда с верным видом',
-  too_many_drafts: 'черновик остаётся в браузере (sync.js молчит)', too_many_reports: 'store.js', bad_report: 'гость/вошедший не той дорогой — не сайт',
+  too_many_drafts: 'sync.js → draft_sync_full (один раз), черновик остаётся в браузере', too_many_reports: 'store.js', bad_report: 'гость/вошедший не той дорогой — не сайт',
   report_too_big: 'отчёт режется в браузере раньше', not_found: 'нет такого (данные сайта)', bad_invite: 'admin.js → adm_invite_bad',
   ban_admin: 'админка не даёт кнопку бана админу', ban_self: 'админка не даёт кнопку бана себе', not_admin: 'админские RPC сайт зовёт только у админа',
 };

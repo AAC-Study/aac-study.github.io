@@ -1974,6 +1974,31 @@ step('round 34: guest reports are manual too (BQ1); a kicked member cannot delet
   assert.strictEqual(del(k, lone), lone, 'own file with no message: still deletable');
   assert.strictEqual(del(o, live), live, 'owner (delete right): can');
 });
+step('round 37: slow mode timer survives leave + re-add and kick + re-add (BX2)', function () {
+  const o = newUser('R37 o'), m = newUser('R37 m'); befriend(o, m);
+  admin("delete from public.sc_rate where kind in ('group', 'gadd', 'msg')");
+  const g = ok(o, rpc('sc_create_group', "'R37', array[" + q(m) + "]::uuid[]"));
+  const add = () => { admin("delete from public.sc_rate where kind in ('gadd', 'msg')"); ok(o, rpc('sc_group_add', q(g) + ", array[" + q(m) + "]::uuid[]")); };
+  const send = (t) => as(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", " + q(t) + ")");
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"slow_sec\": 600}'"));
+  assert.ok(send('one').ok);
+  ok(m, rpc('sc_leave', q(g))); add();
+  assert.ok(/sc_err_slow/.test(send('after leave').err || ''), 'leave + re-add: still waits');
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'kick', null, '{}')"); add();
+  assert.ok(/sc_err_slow/.test(send('after kick').err || ''), 'kick + re-add: still waits');
+  admin("update public.chat_sent set at = now() - interval '11 minutes' where chat_id = " + q(g));
+  assert.ok(send('later').ok, 'after the wait: can');
+  fails(m, "select * from public.chat_sent", 'permission denied');
+});
+step('round 37: drafts — 1000 keys (more than the site has) still save, 3000 is the limit (BX3)', function () {
+  const u = newUser('R37 d');
+  admin("insert into public.drafts(user_id, key, data) select " + q(u) + ", 'k' || g, '{}' from generate_series(1, 1000) g");
+  ok(u, "insert into public.drafts(user_id, key, data) values (" + q(u) + ", 'more', '{}')");
+  admin("insert into public.drafts(user_id, key, data) select " + q(u) + ", 'm' || g, '{}' from generate_series(1, 1999) g");
+  fails(u, "insert into public.drafts(user_id, key, data) values (" + q(u) + ", 'over', '{}')", 'too_many_drafts');
+  ok(u, "update public.drafts set data = '{\"t\":1}' where user_id = " + q(u) + " and key = 'more'");
+  admin("delete from public.drafts where user_id = " + q(u));
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

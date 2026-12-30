@@ -73,12 +73,12 @@ async function step(name, fn) {
     assert.strictEqual(oks(r), 5, 'day cap');
     assert.strictEqual(admin("select count(*) from public.messages where sender_id = " + q(u)), '1500');
   });
-  await step('drafts: 500 per user', async () => {
+  await step('drafts: 3000 per user', async () => {
     const u = user();
-    admin("insert into public.drafts(user_id, key, data) select " + q(u) + ", 'k' || g, '{}' from generate_series(1, 495) g");
+    admin("insert into public.drafts(user_id, key, data) select " + q(u) + ", 'k' || g, '{}' from generate_series(1, 2995) g");
     const r = await race((i) => [u, "insert into public.drafts(user_id, key, data) values (auth.uid(), 'n" + i + "', '{}')"]);
     assert.strictEqual(oks(r), 5);
-    assert.strictEqual(admin("select count(*) from public.drafts where user_id = " + q(u)), '500');
+    assert.strictEqual(admin("select count(*) from public.drafts where user_id = " + q(u)), '3000');
   });
   await step('storage budget: 50 MB per person (store counter)', async () => {
     const u = user();

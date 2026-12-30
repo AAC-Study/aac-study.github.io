@@ -4,7 +4,7 @@
 (function () {
   'use strict';
   var MAX = 300000;          // больше ~300 КБ рисунок не отправляем (на сервер уйдут только текст и ответ)
-  var timers = {}, pending = {};
+  var timers = {}, pending = {}, told = false;
   function on() { return window.Store && Store.mode === 'supabase' && Store.sb && Store.auth.current(); }
   function send(key, keep) {
     var data = pending[key]; delete pending[key];
@@ -12,7 +12,10 @@
     var body = { user_id: Store.auth.current().id, key: String(key).slice(0, 200), data: data, updated_at: new Date(data.at || Date.now()).toISOString() };
     try { if (JSON.stringify(body).length > MAX) body.data = { strokes: [], text: data.text, mode: data.mode, answer: data.answer, at: data.at, big: true }; } catch (e) { return Promise.resolve(); }
     return Store.sb.api('POST', '/rest/v1/drafts?on_conflict=user_id,key', body,
-      { headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, keepalive: !!keep && JSON.stringify(body).length < 60000 }).catch(function () { /* нет сети — останется в браузере */ });
+      { headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, keepalive: !!keep && JSON.stringify(body).length < 60000 }).catch(function (e) {
+        // нет сети — останется в браузере; сервер отказал по лимиту — сказать один раз, а не молча перестать переносить (BX3)
+        if (!told && /too_many_drafts/.test(String((e && e.message) || '')) && window.U && window.t) { told = true; U.toast(t('draft_sync_full')); }
+      });
   }
   function flush() { Object.keys(pending).forEach(function (k) { clearTimeout(timers[k]); send(k, true); }); }
   window.DraftSync = {

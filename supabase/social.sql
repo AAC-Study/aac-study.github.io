@@ -427,6 +427,19 @@ insert into public.chat_reads(chat_id, user_id, last_read_at, muted, last_sent_a
   from public.chat_members k where k.last_read_at > k.joined_at or k.muted or k.last_sent_at is not null
 on conflict (chat_id, user_id) do update set last_read_at = greatest(chat_reads.last_read_at, excluded.last_read_at),
   muted = chat_reads.muted or excluded.muted, last_sent_at = greatest(chat_reads.last_sent_at, excluded.last_sent_at);
+-- когда человек последний раз писал в группу — для медленного режима; строка переживает выход/исключение
+-- (chat_reads уходит вместе с участником), иначе «выйти и вернуться» обнуляло таймер (BX2)
+create table if not exists public.chat_sent (
+  chat_id uuid not null references public.chats(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  at timestamptz not null,
+  primary key (chat_id, user_id)
+);
+alter table public.chat_sent enable row level security;
+revoke all on public.chat_sent from anon, authenticated;
+insert into public.chat_sent(chat_id, user_id, at)
+  select r.chat_id, r.user_id, r.last_sent_at from public.chat_reads r where r.last_sent_at is not null
+  on conflict (chat_id, user_id) do update set at = greatest(chat_sent.at, excluded.at);
 -- и старое «я в чате» (here_at) — его тоже видели все (круг 31, BI6)
 update public.chat_members set muted = false, last_sent_at = null, here_at = null where muted or last_sent_at is not null or here_at is not null;
 drop function if exists public.sc_hide_reads(uuid, uuid);
@@ -844,7 +857,7 @@ begin
         if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
         if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
         if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or coalesce(new.file_name ~* '(https?://|www\.)\S', false)) then raise exception 'sc_err_no_links'; end if;   -- в имени файла «Урок 3.ru.pdf» — не ссылка (круг 20, AP3)
-        sent := (select r.last_sent_at from public.chat_reads r where r.chat_id = c.id and r.user_id = me);
+        sent := (select x.at from public.chat_sent x where x.chat_id = c.id and x.user_id = me);
         if c.slow_sec > 0 and sent is not null and sent + make_interval(secs => c.slow_sec) > now() then
           wait := greatest(1, ceil(extract(epoch from (sent + make_interval(secs => c.slow_sec) - now())))::int);
           raise exception 'sc_err_slow' using hint = wait::text;
@@ -856,6 +869,9 @@ begin
     end if;
     insert into public.chat_reads(chat_id, user_id, last_read_at, last_sent_at) values (c.id, me, now(), now())   -- закрыто (BE3, BH1)
       on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at, last_sent_at = excluded.last_sent_at;
+    if c.kind = 'group' then
+      insert into public.chat_sent(chat_id, user_id, at) values (c.id, me, now()) on conflict (chat_id, user_id) do update set at = excluded.at;
+    end if;
   end if;
 
   if c.autodel_sec > 0 and not (c.kind = 'group' and c.autodel_scope = 'except_admins'
@@ -1709,7 +1725,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   burst constant real := 3;      -- сколько пушей подряд приходят сразу
   gap   constant real := 5;      -- секунд между пушами после этого
-  cap   constant real := 120;    -- длиннее очередь не держим
+  cap   constant real := 60;     -- длиннее очередь не держим: отложенный пуш ждёт в фоне, а у функции ~150 с (BW1)
   t real; a timestamptz; n timestamptz := clock_timestamp();
 begin
   insert into public.push_rate (user_id, tokens, at) values (p_user, burst, n) on conflict (user_id) do nothing;

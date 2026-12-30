@@ -774,8 +774,29 @@
   function loadDraft(key) {
     var d = U.storage.get(draftKey(key), null) || {};
     return { strokes: Array.isArray(d.strokes) ? d.strokes : [], text: d.text || '', mode: d.mode === 'type' ? 'type' : 'draw',
-             answer: d.answer != null ? d.answer : U.storage.get('tk_ans:' + key, ''), at: d.at || 0 };
+             answer: d.answer != null ? d.answer : loadAns(key), at: d.at || 0 };
   }
+  /* ответ — тоже под id человека: иначе следующий в этом браузере видел чужой ответ (BX4) */
+  function ansKey(key) { var u = window.Store && Store.auth.current(); return 'tk_ans:' + (u ? u.id : 'guest') + ':' + key; }
+  function loadAns(key) {
+    var v = U.storage.get(ansKey(key), null);
+    if (v != null) return v;
+    v = U.storage.get('tk_ans:' + key, null);   // старый ключ без id — переносим тому, кто вошёл
+    if (v == null) return '';
+    U.storage.set(ansKey(key), v);
+    try { localStorage.removeItem('tk_ans:' + key); } catch (e) { /* */ }
+    return v;
+  }
+  var ansUser = null;
+  try { ansUser = (Store.auth.current() || {}).id || null; } catch (e) { /* ещё не готов — придёт userchange */ }
+  document.addEventListener('userchange', function () {
+    var u = Store.auth.current(), id = u ? u.id : null;
+    if (id === ansUser) return;
+    if (ansUser && !id) {   // вышел — его ответы из этого браузера убираем (черновики и так под его id)
+      try { Object.keys(localStorage).forEach(function (k) { if (k.indexOf('tk_ans:' + ansUser + ':') === 0) localStorage.removeItem(k); }); } catch (e) { /* */ }
+    }
+    ansUser = id; drafts = {};   // и черновики в памяти — чужие
+  });
   var saveTimers = {};
   function saveDraft(key, st) {
     clearTimeout(saveTimers[key]);
@@ -993,7 +1014,7 @@
       ansWrap.appendChild(el('div', { class: 'tk-answer__help' }, task.kind === 'number' ? t('tk_format_number') : (task.kind === 'roots' ? t('tk_format_roots') : '')));
       answerInput.addEventListener('input', function () {
         st.answer = answerInput.value;
-        U.storage.set('tk_ans:' + key, st.answer);
+        U.storage.set(ansKey(key), st.answer);
         saveDraft(key, st);
         updateCheck();
         if (promptPanel.isOpen()) refreshPrompt();
@@ -1171,7 +1192,7 @@
       st.text = r.text || ''; st.answer = r.answer != null ? r.answer : st.answer; st.at = r.at;
       draft.setStrokes(st.strokes);
       textArea.value = st.text;
-      if (answerInput) { answerInput.value = st.answer || ''; U.storage.set('tk_ans:' + key, st.answer || ''); }
+      if (answerInput) { answerInput.value = st.answer || ''; U.storage.set(ansKey(key), st.answer || ''); }
       U.storage.set(draftKey(key), { strokes: st.strokes, text: st.text, mode: r.mode === 'type' ? 'type' : 'draw', answer: st.answer, at: st.at });
       setMode(r.mode === 'type' ? 'type' : 'draw');
       updateCheck();

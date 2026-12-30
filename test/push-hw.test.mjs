@@ -45,6 +45,7 @@ globalThis.fetch = async (url, init = {}) => {
     return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))), q));
   }
   if (p === 'profiles' && q.get('role')) return J(W.profiles.filter((x) => x.role === 'admin'));
+  if (p === 'profiles' && !q.get('id')) return J(page(W.profiles, q));
   if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
   if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => { W.log.add(r.key); W.logAt[r.key] = Date.now(); }); return J(rows); }
@@ -53,7 +54,7 @@ globalThis.fetch = async (url, init = {}) => {
     keys.forEach((k) => { if (W.logAt[k] < before) W.log.delete(k); }); return J([]);
   }
   if (p === 'sc_notifications') return J(W.notes || []);
-  if (p === 'rpc/push_take') return J(0);
+  if (p === 'rpc/push_take') return J(W.take || 0);
   if (p === 'rpc/sc_expired_purge') { W.purged = (W.purged || 0) + 1; return J(2); }
   if (p === 'issues' && W.issues) { const t = q.get('info->>type'); return J(W.issues.filter((i) => !t || 'eq.' + i.type === t || (t.startsWith('in.(') && t.slice(4, -1).split(',').includes(i.type)))); }
   if (p === 'messages' && W.msgs) return J(W.msgs);
@@ -375,6 +376,25 @@ await step('round 36: request cap — refusals everywhere stop at 30 requests pe
   };
   try { reset(); assert.strictEqual((await tick()).status, 200); } finally { globalThis.fetch = realFetch; }
   assert.strictEqual(n, 30);
+});
+await step('round 37: reminder, lesson, report go out at once even when the spam queue is full or long; other pushes still wait (BW1)', async () => {
+  const call = (body) => handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify(body) }));
+  for (const take of [-1, 50000]) {
+    reset(); W.take = take; W.now = new RealDate('2026-11-04T09:05:00Z');
+    const t = performance.now();
+    await tick();
+    assert.deepStrictEqual(who(), ['dflt'], 'reminder, take=' + take);
+    W.sent = []; W.profiles.push({ id: 'u1', role: 'admin', prefs: {} }, { id: 'adm', role: 'admin', prefs: {} }); W.subs.push(sub('adm', 'ru'));
+    assert.strictEqual((await call({ action: 'lesson', id: 'l-37-' + take, subject: 'db' })).status, 200);
+    assert.ok(who().includes('adm') && who().includes('dflt'), 'lesson: ' + JSON.stringify(who()));
+    W.sent = []; W.issues = [{ type: 'user', info: { type: 'user', text: 't' } }];
+    await call({ action: 'issue', id: 37 + (take > 0 ? 1 : 0) });
+    assert.deepStrictEqual(who(), ['adm'], 'report');
+    W.sent = []; W.notes = [{ id: 370 + (take > 0 ? 1 : 0), user_id: 'adm', kind: 'accepted', chat_id: null }];
+    if (take < 0) { await call({ action: 'social' }); assert.deepStrictEqual(W.sent, [], 'a friend push is still dropped when the queue is full'); }
+    assert.ok(performance.now() - t < 3000, 'nothing slept');
+    W.issues = null; W.notes = null; W.take = 0; W.now = null;
+  }
 });
 fs.unlinkSync(tmp);
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
