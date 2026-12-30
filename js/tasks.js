@@ -1189,9 +1189,12 @@
 
     /* черновик с другого устройства новее — подставляем его (рисунок, текст, ответ) */
     if (window.DraftSync) DraftSync.pull(key).then(function (r) {
-      if (!r || closed || !(r.at > (st.at || 0))) return;   // правка здесь (и пока шёл запрос) новее — остаётся своя
+      // правка здесь (и пока шёл запрос) новее — остаётся своя; сравниваем по часам сервера, а не устройства (CN6)
+      if (!r || closed) return;
+      var srv = !!(r.srv && DraftSync.srvTime);
+      if (!((srv ? r.srv : r.at) > (srv ? DraftSync.srvTime(st.at || 0) : (st.at || 0)))) return;
       if (!r.big) st.strokes = Array.isArray(r.strokes) ? r.strokes : [];   // слишком большой рисунок на сервер не уходит — оставляем свой
-      st.text = r.text || ''; st.answer = r.answer != null ? r.answer : st.answer; st.at = r.at;
+      st.text = r.text || ''; st.answer = r.answer != null ? r.answer : st.answer; st.at = srv ? DraftSync.devTime(r.srv) : r.at;
       draft.setStrokes(st.strokes);
       textArea.value = st.text;
       if (answerInput) { answerInput.value = st.answer || ''; U.storage.set(ansKey(key), st.answer || ''); }

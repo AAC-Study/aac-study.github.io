@@ -1,6 +1,7 @@
 /* Проверка после отката базы (круг 44, CL2): войти, «Люди», чат с сообщениями, отправить, страница админа.
    Подходит и старому сайту, и новому: SITE — копия того сайта, что проверяем.
    Порядок целиком: новая база + данные → supabase/rollback-<версия>.sql → старый сайт → этот тест (см. etapy.md «Откат»).
+   После отката запускать с ROLLED_BACK=1: тогда проверка «8 запросов разом без 429» обязательна (CN2).
    Только ЛОКАЛЬНЫЙ стек: SITE=http://127.0.0.1:8800/index.html SB_SECRET=... SB_ANON=... PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/rollback.local.e2e.js */
 'use strict';
 const { chromium } = require('playwright');
@@ -53,6 +54,18 @@ const R = 'set session_replication_role = replica; ';
       assert.strictEqual(sql("select count(*) from public.messages where chat_id = '" + dm + "' and sender_id = '" + A.id + "' and body = 'rollback hi'"), '1');
     });
     await step('admin page opens', async () => { await p.goto(SITE + '#/admin'); await p.waitForSelector('.adm-row, .adm-card', { timeout: 10000 }); });
+    // после отката: нет проверки «не больше 4 сразу» и пределы времени как у Supabase — 8 запросов разом без 429 (круг 45, CN2)
+    const hook = sql("select count(*) from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname = 'authenticator' and array_to_string(s.setconfig, ',') like '%db_pre_request%'");
+    if (hook === '0' || process.env.ROLLED_BACK) await step('rolled back: 8 parallel requests, no 429; role time limits are Supabase defaults', async () => {
+      const codes = await p.evaluate(async ([u, k]) => {
+        const s = JSON.parse(localStorage.getItem('sb_session')), h = { apikey: k, Authorization: 'Bearer ' + s.access_token };
+        return Promise.all(Array.from({ length: 8 }, () => fetch(u + '/rest/v1/rpc/sc_my_chats', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, h), body: '{}' }).then((r) => r.status)));
+      }, [URL, PK]);
+      assert.ok(codes.every((c) => c === 200), JSON.stringify(codes));
+      const to = sql("select string_agg(r.rolname || '=' || array_to_string(s.setconfig, ';'), ',' order by r.rolname) from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname in ('anon', 'authenticated')");
+      assert.ok(/anon=[^,]*statement_timeout=3s/.test(to) && /authenticated=[^,]*statement_timeout=8s/.test(to), to);
+    });
+    else console.log('  (new database: the request guard is on — 429 check skipped)');
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
   } catch (e) { failed++; console.log('  FAIL ' + (e && e.message || e)); }
   finally { await b.close(); }

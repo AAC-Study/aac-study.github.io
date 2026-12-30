@@ -1007,6 +1007,8 @@
     // ссылка не сработала: не вошёл — сразу «Забыли пароль» с причиной; уже внутри — без «войди с паролем» (K9/Z2)
     if (f && !Store.auth.current() && !Store.pendingLink) { renderAuth('forgot', { note: f }); return; }
     if (f) n = 'auth_link_old';
+    // почему вышли — строкой над входом, пока человек не сделает что-то дальше, а не тостом на 3 с
+    if (!Store.auth.current() && /^auth_(out_|revoked$|expired$)/.test(n)) { renderAuth('login', { note: n }); return; }
     U.toast(t(n), n === 'auth_link_bad' || n === 'auth_link_old' ? 'err' : undefined);
   }
   document.addEventListener('authexpired', function () { render(); linkNote(); });

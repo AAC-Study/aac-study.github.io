@@ -90,7 +90,7 @@ async function step(name, fn) {
   });
   await step('push devices: 10 per user (oldest replaced)', async () => {
     const u = user();
-    await race((i) => [null, "reset role; insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/race" + i + "', " + q(u) + ", 'p', 'a')"]);
+    await race((i) => [null, "reset role; insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/race" + i + "', " + q(u) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')"]);
     assert.ok(Number(admin("select count(*) from public.push_subs where user_id = " + q(u))) <= 10);
   });
   await step('issues: 10 an hour per user', async () => {
@@ -199,6 +199,18 @@ async function step(name, fn) {
       b = one(o, "select public.sc_group_add(" + q(g) + ", array[" + q(x) + "]::uuid[])");
     }
     const r = await Promise.all([a, b, h]); no40P01(r.slice(0, 2));
+  });
+  for (const kase of ['delete pinned vs send', 'react vs edit']) await step('lock order: ' + kase + ' of the same person while his store counter is busy — no deadlock (CM2)', async () => {
+    const o = user(), m = user(); friends(o, m);
+    admin("delete from public.sc_rate");
+    const cg = await one(o, "select public.sc_create_group('locks2', array[" + q(m) + "]::uuid[])"), g = cg.out; assert.ok(g, cg.err);
+    const r0 = await one(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'first') returning id"), id = r0.out; assert.ok(r0.ok, r0.err);
+    admin("update public.chats set pinned_msg_id = " + id + " where id = " + q(g));
+    const h = hold("select 1 from public.sc_quota where user_id = " + q(m) + " and kind = 'store'"); await sleep(400);
+    const a = kase === 'delete pinned vs send' ? one(m, "select public.sc_delete_message(" + id + ")") : one(m, "select public.sc_react(" + id + ", '👍')"); await sleep(400);
+    const b = kase === 'delete pinned vs send' ? one(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'second')") : one(m, "update public.messages set body = 'first, edited' where id = " + id);
+    const r = await Promise.all([a, b, h]); no40P01(r.slice(0, 2));
+    assert.ok(r[0].ok && r[1].ok, r[0].err + ' | ' + r[1].err);
   });
   psql(['-d', 'postgres', '-c', 'drop database if exists ' + DB]);
   console.log('\n' + passed + ' passed, ' + failed + ' failed');

@@ -60,6 +60,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     await Promise.all(hs);
     assert.strictEqual(same, '429 busy'); assert.notStrictEqual(other.split(' ')[1], 'busy', other);
   });
+  await step('a guest cannot get more slots by writing his own first X-Forwarded-For entry: the last one counts (CM1)', async () => {
+    const pre = (xff) => { try { sql("begin; select set_config('request.jwt.claims', '{\"role\":\"anon\"}', true), set_config('request.headers', '{\"x-forwarded-for\":\"" + xff + "\"}', true); select public.api_pre_request(); rollback;"); return 'free'; } catch (e) { return /busy/.test(String(e.stderr || e.message)) ? 'busy' : String(e.stderr || e.message); } };
+    const hs = ['1.1.1.1', '2.2.2.2'].map((f) => hold({ role: 'anon' }, { 'x-forwarded-for': f + ', 10.44.0.7' }, 3)); await wait(1200);
+    const same = pre('9.9.9.9, 10.44.0.7'), other = pre('1.1.1.1, 10.44.0.8');
+    await Promise.all(hs);
+    assert.strictEqual(same, 'busy', 'another first entry, same last address');
+    assert.strictEqual(other, 'free', 'same first entry, another last address');
+  });
   await step('service role is never counted', async () => {
     const hs = [1, 2, 3, 4, 5].map(() => hold({ sub: U.id, role: 'service_role' }, {}, 1));
     const r = await Promise.all(hs); assert.ok(r.every((x) => x.code === 0), JSON.stringify(r.map((x) => x.err)));

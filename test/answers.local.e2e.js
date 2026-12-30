@@ -24,8 +24,9 @@ const LESSON = 'math-2026-11-01', K = 'solve:' + LESSON + ':t2-1';
   const uid = (await r.json()).id; assert.ok(uid);
   const srv = () => JSON.parse(sql("select coalesce(data::text, 'null') from public.drafts where user_id = '" + uid + "' and key = '" + K + "'") || 'null');
   const b = await chromium.launch(); const errs = [];
-  const mk = async (delay) => {
+  const mk = async (delay, off) => {
     const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+    if (off) await ctx.addInitScript((o) => { const RD = Date, N = RD.now.bind(RD); class D extends RD { constructor(...a) { if (a.length) super(...a); else super(N() + o); } static now() { return N() + o; } } window.Date = D; }, off);
     await ctx.route(/^(?!http:\/\/127\.0\.0\.1)/, (x) => x.abort());
     await ctx.route('**/js/config.js*', async (x) => { const res = await x.fetch(); return x.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
     if (delay) await ctx.route(/\/rest\/v1\/drafts\?select=/, async (x) => { if (x.request().method() === 'GET') await new Promise((s) => setTimeout(s, delay)); return x.continue(); });
@@ -76,6 +77,23 @@ const LESSON = 'math-2026-11-01', K = 'solve:' + LESSON + ':t2-1';
       await close(p); await p.waitForTimeout(1000);
       assert.strictEqual(srv().answer, '-2, -3');
       await p.context().close();
+    });
+    // часы одного устройства на 10 минут вперёд или назад: новее — то, что правили позже на самом деле (по часам сервера, CN6)
+    for (const off of [600000, -600000]) await step('device clock ' + (off > 0 ? '10 min ahead' : '10 min behind') + ': the later edit on the other device wins', async () => {
+      sql("delete from public.drafts where user_id = '" + uid + "'");
+      const pa = await mk(0, off), pb = await mk(0);
+      await open(pa); await pa.fill('.tk-answer__input', '1'); await pa.waitForTimeout(2500); await close(pa);
+      assert.strictEqual(srv().answer, '1');
+      await open(pb); await pb.waitForTimeout(1500); assert.strictEqual(await pb.inputValue('.tk-answer__input'), '1');
+      await pb.fill('.tk-answer__input', '-1, -5'); await pb.waitForTimeout(2500); await close(pb);
+      assert.strictEqual(srv().answer, '-1, -5');
+      await open(pa); await pa.waitForTimeout(1500);
+      assert.strictEqual(await pa.inputValue('.tk-answer__input'), '-1, -5', 'the newer answer from the other device');
+      await pa.fill('.tk-answer__input', '-1, -5, 0'); await pa.waitForTimeout(2500); await close(pa);
+      await open(pb); await pb.waitForTimeout(1500);
+      assert.strictEqual(await pb.inputValue('.tk-answer__input'), '-1, -5, 0', 'and back');
+      await close(pb);
+      await pa.context().close(); await pb.context().close();
     });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
   } finally {

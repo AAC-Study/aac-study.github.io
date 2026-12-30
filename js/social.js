@@ -110,28 +110,30 @@
   /* чат, открытый сейчас на экране: его новые сообщения не попадают в колокольчик и точки */
   function openChatId() { var m = /^#\/chat\/([^/?#]+)/.exec(location.hash || ''); return m && !document.hidden ? decodeURIComponent(m[1]) : null; }
   /* ban-rule: запрещённые слова — целым словом, «на вид»; тот же код — public.sc_has_banned (круг 44, CM1; тест social.db сверяет) */
-  var BAN_MARKS = '\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0',
+  var BAN_MARKS = '\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0\u0640',
     BAN_LET = '0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af',
     BAN_WS = '\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000', BAN_LEAD = '(\\[«„“‘"\'', BAN_TRAIL = '.,!?;:)\\]»”’"\'',
-    BAN_FROM = 'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ', BAN_TO = 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag';
+    BAN_FROM = 'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ∗﹡＊✱✲✳⁎', BAN_TO = 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag*******';
   var BAN = { marks: new RegExp('[' + BAN_MARKS + ']', 'g'), ws: new RegExp('[' + BAN_WS + ']+', 'g'), nonlet: new RegExp('[^' + BAN_LET + ']+', 'g'),
     nonlet2: new RegExp('[^' + BAN_LET + ' ]+', 'g'), word: new RegExp('^[' + BAN_LET + ' ]+$'), lead: new RegExp('(^| )[' + BAN_LEAD + ']+', 'g'),
     trail: new RegExp('[' + BAN_TRAIL + ']+(?= |$)', 'g') };
   function banFold(s) {
     s = String(s == null ? '' : s); if (s.normalize) s = s.normalize('NFKD');
-    s = s.replace(BAN.marks, '').toLowerCase();
+    s = s.replace(BAN.marks, '').replace(/\uD83C[\uDFFB-\uDFFF]/g, '').toLowerCase();   // и оттенки кожи U+1F3FB–1F3FF (CM5)
     var o = '';
     for (var i = 0; i < s.length; i++) { var j = BAN_FROM.indexOf(s.charAt(i)); o += j >= 0 ? BAN_TO.charAt(j) : s.charAt(i); }
     return o;
   }
   function banTrim(s) { return s.replace(BAN.ws, ' ').replace(/^ +| +$/g, ''); }
+  // запись списка — не длиннее 80 знаков (кодовых точек, как в базе: sc_ban_entries, CM3)
+  function banEntry(w) { var e = banTrim(banFold(w)), cp = e.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S]/g) || []; return cp.length > 80 ? cp.slice(0, 80).join('').replace(/ +$/, '') : e; }
   function hasBanned(words, text) {
     if (text == null || !words || !words.length) return false;
     var t = banTrim(banFold(text));
     var a = ' ' + t.replace(BAN.nonlet, ' ').replace(/^ +| +$/g, '') + ' ', b = ' ' + t.replace(BAN.nonlet2, '').replace(/ +/g, ' ').replace(/^ +| +$/g, '') + ' ',
       c0 = ' ' + t + ' ', c = ' ' + t.replace(BAN.lead, '$1').replace(BAN.trail, '') + ' ';
     for (var i = 0; i < words.length; i++) {
-      var e = banTrim(banFold(words[i]));
+      var e = banEntry(words[i]);
       if (!e) continue;
       var k = ' ' + e + ' ';
       if (BAN.word.test(e) ? a.indexOf(k) >= 0 || b.indexOf(k) >= 0 : c.indexOf(k) >= 0 || c0.indexOf(k) >= 0) return true;

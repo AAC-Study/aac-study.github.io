@@ -119,8 +119,8 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.seen = Date.now() - 29 * 60e3; localStorage.setItem('auth_pol', JSON.stringify(x)); });
     await p.reload(); await p.waitForSelector('.side');
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.seen = Date.now() - 31 * 60e3; localStorage.setItem('auth_pol', JSON.stringify(x)); });
-    await p.reload(); await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/автоматически вышел/.test(await p.locator('.toast').first().innerText()));
+    await p.reload(); await p.waitForSelector('#f-email'); await p.waitForSelector('.form-ok');
+    assert(/автоматически вышел/.test(await p.locator('.form-ok').first().innerText()));
     assert(calls.filter(x => x.path === '/auth/v1/logout?scope=local').length >= 1);
     await ctx.close();
   });
@@ -133,8 +133,8 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.reload(); await p.waitForSelector('.side');
     // открытая вкладка: срок подходит, проверка при возврате на вкладку выкидывает
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.at = Date.now() - (7 * 864e5 - 60e3); localStorage.setItem('auth_pol', JSON.stringify(x)); document.dispatchEvent(new Event('visibilitychange')); });
-    await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/автоматически вышел/.test(await p.locator('.toast').first().innerText()));
+    await p.waitForSelector('#f-email'); await p.waitForSelector('.form-ok');
+    assert(/автоматически вышел/.test(await p.locator('.form-ok').first().innerText()));
     await ctx.close();
   });
   await step('signed in before this version: kept for a week from now', async () => {

@@ -69,6 +69,8 @@ const tick = async (key = W.cron) => { const r = await handler(new Request('http
 
 let passed = 0, failed = 0;
 async function step(name, fn) { try { await fn(); passed++; console.log('  ok   ' + name); } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.stack || e).split('\n').slice(0, 5).join('\n       ')); } }
+// настоящий ключ устройства: функция проверяет байты и кривую (круг 45, CM4)
+const PK1 = Buffer.from(await crypto.subtle.exportKey('raw', (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])).publicKey)).toString('base64url'), AU1 = 'AAAAAAAAAAAAAAAAAAAAAA';
 const sub = (uid, lang) => ({ user_id: uid, endpoint: 'https://fcm.googleapis.com/fcm/send/' + uid, p256dh: 'p' + uid, auth: 'a', lang, origin: 'https://aac-study.github.io' });
 function reset() {
   W.items = [{ id: 'sql-1', due: '2026-11-20T12:00:00+02:00', title: { he: 'SQL', ru: 'Задание SQL', en: 'SQL task' } }, { id: 'old', due: '2026-10-01T12:00:00+02:00', title: { ru: 'Старое' } }];
@@ -160,10 +162,12 @@ await step('round 4: bad input (null body, id not a number) → 400, not 500', a
 await step('round 5: push save — only strings of the right length; a DB check refusal is 400, not 500', async () => {
   const save = async (sub, extra = {}) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' },
     body: JSON.stringify({ action: 'save', sub, lang: 'ru', ua: 'x', ...extra }) }))).status;
-  const ep = 'https://fcm.googleapis.com/fcm/send/abc', keys = { p256dh: 'p', auth: 'a' };
+  const ep = 'https://fcm.googleapis.com/fcm/send/abc', keys = { p256dh: PK1, auth: AU1 };
   assert.strictEqual(await save({ endpoint: ep, keys }), 200);
-  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: ['p'], auth: 'a' } }), 400);
-  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: 'p', auth: { x: 1 } } }), 400);
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: ['p'], auth: AU1 } }), 400);
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: 'p', auth: AU1 } }), 400, 'not a key (CM4)');
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: PK1, auth: 'a' } }), 400, 'auth not 16 bytes (CM4)');
+  assert.strictEqual(await save({ endpoint: ep, keys: { p256dh: PK1, auth: { x: 1 } } }), 400);
   assert.strictEqual(await save({ endpoint: ep, keys }, { ua: { a: 1 } }), 400);
   assert.strictEqual(await save({ endpoint: ep, keys }, { lang: ['ru'] }), 400);
   assert.strictEqual(await save({ endpoint: ep + 'x'.repeat(1000), keys }), 400);
@@ -217,10 +221,10 @@ await step('round 9: friend request push — at most once per hour per sender an
 await step('round 25: banned only in the database (profiles.banned) cannot save a device or call any action', async () => {
   reset(); W.profiles.push({ id: 'u1', banned: true });
   const call = async (body) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify(body) }))).status;
-  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: 'p', auth: 'a' } } }), 401);
+  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: PK1, auth: AU1 } } }), 401);
   assert.strictEqual(await call({ action: 'social' }), 401);
   W.profiles = W.profiles.filter((x) => x.id !== 'u1');
-  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: 'p', auth: 'a' } } }), 200, 'not banned: saves');
+  assert.strictEqual(await call({ action: 'save', sub: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: { p256dh: PK1, auth: AU1 } } }), 200, 'not banned: saves');
 });
 await step('round 26 (AE1): odd hwRemind values are skipped or read as default; the rest still get the reminder', async () => {
   reset(); W.now = new RealDate('2026-11-04T09:05:00Z');
@@ -250,7 +254,7 @@ await step('round 31: message, social, issue answer the same {ok:true} — not w
 });
 await step('round 31: only the address a browser gives is saved; one Google token = one device (BI2)', async () => {
   const save = async (endpoint) => (await handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' },
-    body: JSON.stringify({ action: 'save', sub: { endpoint, keys: { p256dh: 'p', auth: 'a' } }, lang: 'ru' }) }))).status;
+    body: JSON.stringify({ action: 'save', sub: { endpoint, keys: { p256dh: PK1, auth: AU1 } }, lang: 'ru' }) }))).status;
   reset(); W.subs = [sub('victim', 'ru')];
   const E = 'https://fcm.googleapis.com/fcm/send/victim';
   for (const v of [E + '?x=1', E + '?', E + '#', E + '/', 'https://fcm.googleapis.com/fcm//send/victim', 'https://fcm.googleapis.com/fcm/send/%76ictim', E + '%23', 'https://FCM.googleapis.com/fcm/send/victim'])

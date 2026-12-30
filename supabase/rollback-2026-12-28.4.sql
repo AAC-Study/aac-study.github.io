@@ -11,7 +11,7 @@ begin
   -- новые триггеры: регистрация/подтверждение по-новому, пределы места, перехват ошибок — старый сайт их не знает
   for r in select t.tgname, t.tgrelid::regclass tb from pg_trigger t join pg_class c on c.oid = t.tgrelid
            where not t.tgisinternal and (
-             (c.relnamespace = 'public'::regnamespace and t.tgname in ('zz_store_acct', 'zz_store_same', 'zzz_k4_row', 'sc_members_restr', 'sc_profiles_role'))
+             (c.relnamespace = 'public'::regnamespace and t.tgname in ('zz_store_acct', 'zz_store_same', 'zzz_k4_row', 'sc_members_restr', 'sc_profiles_role', 'sc_chats_ban_fold', 'drafts_srv_time'))
              or (t.tgrelid = 'auth.users'::regclass and t.tgname in ('signup_guard', 'meta_cap', 'on_auth_user_confirmed', 'pass_cooldown_end'))
              or (t.tgrelid = 'storage.objects'::regclass and t.tgname = 'aac_storage_quota')) loop
     execute format('drop trigger if exists %I on %s', r.tgname, r.tb);
@@ -19,6 +19,7 @@ begin
   -- одно устройство у двух людей и язык уведомлений: старая функция push пишет без этих правил
   drop index if exists public.push_subs_key_uniq;
   alter table public.push_subs drop constraint if exists push_subs_lang_ok;
+  alter table public.push_subs drop constraint if exists push_subs_key_ok;
 exception when others then raise notice 'rollback: %', sqlerrm;
 end $rb$;
 
@@ -1541,5 +1542,12 @@ grant execute on function public.sc_presence(uuid[]) to authenticated;
 
 -- старый сайт читает свой профиль целиком (select=*): новая версия оставила только часть столбцов
 grant select on public.profiles to authenticated;
+-- проверка перед каждым запросом («не больше 4 сразу», выход сразу) и свои пределы времени — у старого сайта их не было:
+-- без этого он получал «занято» (429), потому что сам не повторяет запрос (круг 45, CN2). Пределы — как у Supabase по умолчанию
+alter role authenticator reset pgrst.db_pre_request;
+alter role authenticated set statement_timeout = '8s';
+alter role anon set statement_timeout = '3s';
+drop function if exists public.api_pre_request();
+notify pgrst, 'reload config';
 notify pgrst, 'reload schema';
 select 'Откат готов: база как в версии 2026-12-28.4' as result;

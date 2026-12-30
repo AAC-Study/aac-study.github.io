@@ -28,7 +28,11 @@ async function step(name, fn) {
     return { id: u.j.id, tok: (await call('POST', '/auth/v1/token?grant_type=password', { email, password: 'Push-pass-1' })).j.access_token };
   };
   const ep = (k) => 'https://fcm.googleapis.com/fcm/send/ps-' + N + '-' + k;
-  const save = (who, k, lang, e, key) => call('POST', '/functions/v1/push', { action: 'save', sub: { endpoint: e || ep(k), keys: { p256dh: key || ('p' + k + N), auth: 'a' + k } }, lang: lang || 'ru', ua: 'test' }, who.tok);
+  // настоящие ключи устройства: точка P-256 (65 байт) и 16 байт auth, base64url без «=», как у браузера (круг 45, CM4)
+  const b64u = (b) => Buffer.from(b).toString('base64url'), KEYS = {};
+  const key = async (k) => KEYS[k] || (KEYS[k] = b64u(await crypto.subtle.exportKey('raw', (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])).publicKey)));
+  const authOf = (k) => b64u(require('crypto').createHash('md5').update('a' + k + N).digest());
+  const save = async (who, k, lang, e, kk, au) => call('POST', '/functions/v1/push', { action: 'save', sub: { endpoint: e || ep(k), keys: { p256dh: kk || await key(k), auth: au || authOf(k) } }, lang: lang || 'ru', ua: 'test' }, who.tok);
   const rows = (who) => sql("select string_agg(endpoint || ':' || lang, ',' order by endpoint) from public.push_subs where user_id = '" + who.id + "'");
   try {
     const A = await mk('a'), B = await mk('b');
@@ -73,20 +77,32 @@ async function step(name, fn) {
       assert.ok(rows(A).indexOf(ep('laptop')) < 0 && rows(A).indexOf(ep('phone')) >= 0, rows(A));
     });
     await step('device key already used by someone else (any address) → 409; own key → 200; re-save and key rotation → 200 (BK3/BK4)', async () => {
-      const kA = 'p' + 'phone' + N, moz = 'https://updates.push.services.mozilla.com/wpush/v2/ps-' + N + '-copy';
+      const kA = await key('phone'), moz = 'https://updates.push.services.mozilla.com/wpush/v2/ps-' + N + '-copy';
       for (const e of aliases('phone').concat([moz, ep('copy')])) { const r = await save(B, 'copy', 'ru', e, kA); assert.strictEqual(r.s, 409, e + ' ' + JSON.stringify(r.j)); }
       for (const k of [kA + '=', kA + '==']) { const r = await save(B, 'copy', 'ru', moz, k); assert.strictEqual(r.s, 409, 'padded ' + JSON.stringify(r.j)); }
-      const std = 'ab+cd/ef' + N, url = 'ab-cd_ef' + N;   // base64 и base64url одного ключа — один ключ
+      const url = await key('tabkey'), std = Buffer.from(url, 'base64url').toString('base64');   // base64 и base64url одного ключа — один ключ
       assert.strictEqual((await save(A, 'tab', 'ru', null, std)).s, 200);
       assert.strictEqual((await save(B, 'copy', 'ru', moz, url)).s, 409);
       assert.strictEqual(rows(B), '', 'nothing stored for B');
       assert.strictEqual((await save(B, 'own')).s, 200, 'own device and key');
       assert.strictEqual((await save(A, 'phone')).s, 200, 'A re-save');
-      assert.strictEqual((await save(A, 'phone', 'ru', null, 'rot' + N)).s, 200, 'A rotates the key');
-      assert.strictEqual(sql("select p256dh from public.push_subs where endpoint = '" + ep('phone') + "'"), 'rot' + N);
+      assert.strictEqual((await save(A, 'phone', 'ru', null, await key('rot'))).s, 200, 'A rotates the key');
+      assert.strictEqual(sql("select p256dh from public.push_subs where endpoint = '" + ep('phone') + "'"), await key('rot'));
       assert.strictEqual((await save(B, 'copy', 'ru', moz, kA)).s, 200, 'the old key is free after rotation');
       assert.strictEqual((await save(A, 'tab2', 'ru', null, std)).s, 200, 'own key under a new address');
       assert.ok(rows(A).indexOf(ep('tab2')) >= 0 && rows(A).indexOf(ep('tab') + ':') < 0, 'one row per own key: ' + rows(A));
+      assert.strictEqual(sql("select p256dh from public.push_subs where endpoint = '" + ep('tab2') + "'"), url, 'stored in one form (base64url)');
+    });
+    await step('keys are bytes: not a P-256 point, wrong length, junk, space → 400; the same bytes written otherwise → the same key (CM4)', async () => {
+      const kA = await key('rot'), AL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      const flip = kA.slice(0, -1) + AL[AL.indexOf(kA.slice(-1)) + 1];   // лишние биты в конце: те же 65 байт
+      const raw = Buffer.from(kA, 'base64url'), off = Buffer.from(raw); off[64] ^= 1;   // не на кривой
+      for (const [k, au, why] of [[kA + ' ', null, 'space'], [kA + '!!!', null, 'junk'], [b64u(raw.subarray(0, 64)), null, '64 bytes'], [b64u(Buffer.concat([Buffer.from([2]), raw.subarray(1, 33)])), null, 'compressed'],
+        [b64u(off), null, 'off the curve'], ['p' + N, null, 'old fake'], [await key('fresh1'), b64u(Buffer.alloc(15, 1)), 'auth 15 bytes'], [await key('fresh2'), 'a!', 'auth junk']]) {
+        const r = await save(B, 'bad', 'ru', null, k, au); assert.strictEqual(r.s, 400, why + ' ' + JSON.stringify(r.j));
+      }
+      for (const k of [flip, kA + '=', Buffer.from(kA, 'base64url').toString('base64')]) { const r = await save(B, 'copy2', 'ru', null, k); assert.strictEqual(r.s, 409, 'same bytes: ' + k.slice(-6) + ' ' + JSON.stringify(r.j)); }
+      assert.ok(rows(B).indexOf(ep('bad')) < 0 && rows(B).indexOf(ep('copy2')) < 0, rows(B));
     });
   } finally {
     for (const id of made) await call('DELETE', '/auth/v1/admin/users/' + id, null, SK);

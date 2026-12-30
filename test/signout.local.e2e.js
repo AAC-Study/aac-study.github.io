@@ -41,7 +41,8 @@ const TXT = { pass: 'Вход завершён: пароль сменили. В�
       await kick(u, p, ctx);
       await p.goto(SITE + '#/people'); await p.reload();
       await p.waitForSelector('#f-email', { timeout: 15000 });
-      const toasts = await p.locator('.toast').allInnerTexts();
+      await p.waitForTimeout(4000);   // не тост на 3 с: строка над входом остаётся
+      const toasts = await p.locator('.form-ok').allInnerTexts();
       assert.ok(toasts.indexOf(TXT[cause]) >= 0, JSON.stringify(toasts));
       Object.keys(TXT).filter((k) => k !== cause).forEach((k) => assert.ok(toasts.indexOf(TXT[k]) < 0, 'other reason shown: ' + k));
       await ctx.close();

@@ -362,10 +362,10 @@ step('drafts: own rows only, upsert works, limit counts only new keys', function
 });
 step('hardening: push endpoint allowlist, issue limits, award catalog', function () {
   // подписки пишет только функция push (service_role, круг 13 AA2): проверки базы те же
-  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('http://127.0.0.1:9/x', " + q(B) + ", md5(random()::text), 'a')"); }, /push_subs_endpoint_ok/);
-  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com.evil.io/x', " + q(B) + ", md5(random()::text), 'a')"); }, /push_subs_endpoint_ok/);
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/abc', " + q(B) + ", md5(random()::text), 'a')");
-  for (let i = 0; i < 12; i++) admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/n" + i + "', " + q(B) + ", md5(random()::text), 'a')");
+  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('http://127.0.0.1:9/x', " + q(B) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')"); }, /push_subs_endpoint_ok/);
+  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com.evil.io/x', " + q(B) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')"); }, /push_subs_endpoint_ok/);
+  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/abc', " + q(B) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')");
+  for (let i = 0; i < 12; i++) admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/n" + i + "', " + q(B) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')");
   assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(B)), '10', 'max 10 devices');
   fails(B, "insert into public.issues(info) values (jsonb_build_object('t', repeat('x', 5000000)))", 'sc_err_generic');
   for (let i = 0; i < 10; i++) ok(D, "insert into public.issues(info) values ('{\"t\":1}')");
@@ -487,7 +487,7 @@ step('P4 banned with a still valid token: no chat list, no profile edit, no push
   ok(A, rpc('admin_ban', q(x) + ', true'));
   assert.strictEqual(ok(x, rpc('sc_my_chats', '')), '[]');
   fails(x, "update public.profiles set prefs = '{\"p4\":1}' where id = " + q(x), 'row-level security');   // то же самое — не запись вовсе (BC2)
-  fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/b28', " + q(x) + ", md5(random()::text), 'a')", 'permission denied');
+  fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/b28', " + q(x) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')", 'permission denied');
   fails(x, "select public.report_issue_guest('{\"text\":\"x\"}'::jsonb)", 'bad_report');
 });
 step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
@@ -552,7 +552,7 @@ step('P7 avatar only own file in our bucket; frame known; name visible and not a
   });
   ok(P.p, "update public.profiles set name = 'Анна' where id = " + q(P.p));
   ok(P.p, "update public.profiles set name = E'\\u05E9\\u05C1\\u05B8\\u05DC\\u05D5\\u05B9\\u05DD' where id = " + q(P.p));   // иврит с огласовками
-  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, ua) values ('https://fcm.googleapis.com/fcm/send/ua28', " + q(P.p) + ", md5(random()::text), 'a', repeat('u', 1000))"); }, /push_subs_lang_ok/);
+  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, ua) values ('https://fcm.googleapis.com/fcm/send/ua28', " + q(P.p) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', repeat('u', 1000))"); }, /push_subs_lang_ok/);
   // регистрация с именем админа или из невидимых символов — отказ bad_name (круг 11, W5; раньше было «имя (2)»)
   for (const nm of ['A', '\\u200b\\u3164'])
     try { newUser(nm, true); assert.fail('allowed: ' + nm); } catch (e) { assert.ok(/bad_name/.test(String(e.stderr || e.message)), String(e.message)); }
@@ -624,8 +624,8 @@ step('P14 own avatar folder is readable (so old files can be deleted), others ar
   assert.strictEqual(ok(P.s, "select count(*) from storage.objects where bucket_id = 'avatars' and name like " + q(P.p + '/%')), '0');
 });
 step('P15 push subscription language must be he/ru/en', function () {
-  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", md5(random()::text), 'a', '__proto__')"); }, /push_subs_lang_ok/);
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", md5(random()::text), 'a', 'ru')");
+  assert.throws(function () { admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', '__proto__')"); }, /push_subs_lang_ok/);
+  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/l28', " + q(P.p) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'ru')");
 });
 step('P16 chat files: author or admin with delete right may delete; orphans listed for the sweep (service only)', function () {
   const g = ok(P.p, rpc('sc_create_group', "'files', array[" + q(P.r) + "," + q(P.s) + "]::uuid[]"));
@@ -1134,7 +1134,7 @@ step('R4 legacy issue over 4.5 MB and legacy push subscriptions: setup trims or 
   const u = newUser('R4 u');
   admin("alter table public.issues drop constraint issues_info_size; alter table public.push_subs drop constraint push_subs_endpoint_ok; alter table public.push_subs drop constraint push_subs_lang_ok");
   const iss = admin("insert into public.issues(user_id, info) values (" + q(u) + ", jsonb_build_object('type', 'user', 'text', 'help', 'images', jsonb_build_array(repeat('i', 4600000)))) returning id");
-  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang, ua) values (" + q(u) + ", 'https://evil.example/x', md5(random()::text), 'a', 'ru', 'x'), (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/r4', md5(random()::text), 'a', 'xx', " + "repeat('u', 400))");
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang, ua) values (" + q(u) + ", 'https://evil.example/x', 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'ru', 'x'), (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/r4', 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'xx', " + "repeat('u', 400))");
   admin("alter table public.profiles drop constraint profiles_prefs_size; update public.profiles set prefs = to_jsonb(repeat('s', 9000)) where id = " + q(u));
   const r = setup(); assert.strictEqual(r.status, 0, (r.stderr || '').split('\n').filter((l) => /ERROR/.test(l)).join(' '));
   assert.strictEqual(admin("select prefs::text from public.profiles where id = " + q(u)), '{}', 'R3: 9 KB prefs that are not an object → {}');
@@ -1182,13 +1182,13 @@ step('W1/W2 on confirmation the password typed before it is always wiped (marker
   const mk = function (em) { return admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, confirmation_sent_at) values ('" + em + "', '{\"name\":\"Wa " + L(em.slice(0, 3)).replace(/[^a-z]/g, '') + "\",\"invite\":\"TEST\"}', 'hashA', null, now()) returning id"); };
   const st = function (id) { return admin("select coalesce(encrypted_password, 'NULL') || '|' || coalesce(raw_app_meta_data ->> 'aac_set_pass', '-') from auth.users where id = " + q(id)); };
   const u = mk('w1one@x.y');
-  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1a', md5(random()::text), 'a', 'ru')");
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1a', 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'ru')");
   admin("update auth.users set email_confirmed_at = now() where id = " + q(u));
   assert.strictEqual(st(u), '|true', 'single sign-up, single mail: wiped anyway');
   assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(u)), '0');
   admin("update auth.users set raw_app_meta_data = '{\"provider\":\"email\"}' where id = " + q(u));
   assert.strictEqual(admin("select raw_app_meta_data ->> 'aac_set_pass' from auth.users where id = " + q(u)), 'true', 'marker survives the app_metadata rewrite');
-  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1b', md5(random()::text), 'a', 'ru')");
+  admin("insert into public.push_subs(user_id, endpoint, p256dh, auth, lang) values (" + q(u) + ", 'https://fcm.googleapis.com/fcm/send/w1b', 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'ru')");
   admin("update auth.users set encrypted_password = 'hashV' where id = " + q(u));   // первый свой пароль: без 24 ч ожидания
   assert.strictEqual(st(u), 'hashV|-');
   assert.strictEqual(admin("select count(*) from public.push_subs where user_id = " + q(u)), '0', 'password set: push devices removed');
@@ -1227,7 +1227,7 @@ step('AA1 no MFA factors; AA3 admin-created confirmed user keeps password; AA2 c
   fails(x, sess(gone) + "insert into public.messages(chat_id, sender_id, body) values (" + q(dm) + ", " + q(x) + ", 'old')", 'row-level security');
   fails(x, sess(gone) + rpc('sc_open_direct', q(y)), 'sc_err_auth');
   assert.strictEqual(ok(x, sess(gone) + "select count(*) from public.chats"), '0');
-  fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/aa2', " + q(x) + ", md5(random()::text), 'a')", 'permission denied');
+  fails(x, "insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/aa2', " + q(x) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')", 'permission denied');
   admin("insert into storage.objects(bucket_id, name) values ('chat', " + q(dm + '/' + x + '/aa4.jpg') + ")");
   admin("insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(dm) + ", " + q(x) + ", 'photo', " + q(dm + '/' + x + '/aa4.jpg') + ")");
   const path = function (pth) { return "select set_config('request.path', '" + pth + "', false) \\g /dev/null\n"; };
@@ -1371,8 +1371,9 @@ step('AM2 banned words seen "as it looks"; AM3 no bidi controls in file name, gr
   assert.ok(file('report.pdf').ok, 'plain file name');
   for (const n of ['Урок 3.ru.pdf', 'ASP.NET заметки.txt', 'notes.me.txt', 'Задание (вариант 2).co.docx'])   // в имени файла — не ссылки (круг 20, AP3)
     assert.ok(file(n).ok, 'file name is not a link: ' + n);
-  const jl = file('join https://x.com now.pdf'); assert.ok(/sc_err_no_links/.test(jl.err || ''), 'link in file name: ' + (jl.err || 'ok'));
-  assert.ok(/sc_err_no_links/.test(file('www.evil.ru.txt').err || ''), 'www link in file name');
+  // имя файла не кликается — ссылкой не считается (решение владельца, круг 45, CM7)
+  assert.ok(file('join https://x.com now.pdf').ok, 'link-looking file name is fine');
+  assert.ok(file('www.evil.ru.txt').ok, 'www file name is fine');
   const bw = file('плохое.pdf');
   assert.ok(bw.ok && bw.out === '', 'banned word in file name: ' + JSON.stringify(bw));
   assert.strictEqual(admin("select count(*) from public.chat_paths where path = " + q(bw.path)), '0', 'refused: the file is free again');
@@ -1905,7 +1906,7 @@ step('round 31: titles need a visible sign (BI4), banned person not revealed on 
   admin("update public.chat_members set here_at = now() where chat_id = " + q(g));
   const E = 'https://fcm.googleapis.com/fcm/send/r31tok';
   admin("delete from public.push_subs where endpoint like '%r31tok%'");
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('" + E + "', " + q(f) + ", md5(random()::text), 'a'), ('" + E + "?x=1', " + q(x) + ", md5(random()::text), 'a'), ('" + E + "/', " + q(x) + ", md5(random()::text), 'a'), ('https://FCM.googleapis.com/fcm/send/r31tok#', " + q(f) + ", md5(random()::text), 'a'), ('https://fcm.googleapis.com/fcm//send/r31tok2', " + q(x) + ", md5(random()::text), 'a')");
+  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('" + E + "', " + q(f) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA'), ('" + E + "?x=1', " + q(x) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA'), ('" + E + "/', " + q(x) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA'), ('https://FCM.googleapis.com/fcm/send/r31tok#', " + q(f) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA'), ('https://fcm.googleapis.com/fcm//send/r31tok2', " + q(x) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA')");
   execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/schema.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
   execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
   assert.strictEqual(admin("select count(*) from public.chat_members where here_at is not null"), '0', 'here_at cleared');
@@ -2119,7 +2120,8 @@ step('round 44: banned words — whole words, «as it looks», starred and emoji
   const W = ['плохое', 'дурак', 'ass', 'spoiler', 'קללה', 'п***р', '🖕', 'f*ck', 'плохое слово', 'idiot'];
   const yes = ['Это плохое!', 'ты ДУРАК', 'kick ass', 'big SPOILER here', 'זו קללה', 'זו קללה!', 'не п***р!', 'п***р', 'ok 🖕 ok', '🖕', 'what the f*ck',
     'плохое, слово', '(дурак)', '«дурак»', 'пло-хое', 'пло·хое', 'пл\u200bохое', 'ПЛОХОЕ', 'плoxoe', 'п\u0301лохое', 'д\u0336у\u0336р\u0336а\u0336к\u0336',
-    'Ｓｐｏｉｌｅｒ', 'ѕрoіlеr', 'ıdıot', 'ass.', 'a-s-s', 'a.s.s', 'idiot!!!', 'קלל\u05b8ה', 'дурак…'];
+    'Ｓｐｏｉｌｅｒ', 'ѕрoіlеr', 'ıdıot', 'ass.', 'a-s-s', 'a.s.s', 'idiot!!!', 'קלל\u05b8ה', 'дурак…',
+    'ok 🖕🏽 ok', '🖕🏿', 'what the f∗ck', 'f✱ck', 'f＊ck', 'f﹡ck', 'f⁎ck', 'не п✳✳✳р', 'a\u0640ss', 'дур\u0640ак'];   // CM5
   const no = ['class', 'passage', 'assassin', 'Привет, как дела?', 'хорошее слово', 'плохоеслово', 'Анна-Мария', 'шлем', 'שלום לכולם', 'הקללות',
     'дураки', 'spoilers', 'пло хое', 'д у р а к', 'п**р', 'п***ра', '🖕🖕', 'f*cking', 'idiotic', 'Awww...', 'Mr. Smith and Dr. Brown', 'console.log(arr.length)',
     'Встреча в 12.30', 'The class is at 9', 'שיעור בכיתה', 'п***', '***'];
@@ -2130,12 +2132,14 @@ step('round 44: banned words — whole words, «as it looks», starred and emoji
   const fold = admin("select prosrc from pg_proc where proname = 'sc_ban_fold'");
   const consts = new Function(rule + '\nreturn [BAN_MARKS, BAN_FROM, BAN_TO];')();
   const unesc = (x) => x.replace(/\\u([0-9a-f]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-  assert.strictEqual(unesc(fold.match(/'\[([^\]]*)\]', '', 'g'/)[1]), consts[0], 'same invisible/mark list');
+  const sk = '\\U0001F3FB-\\U0001F3FF', sqlMarks = fold.match(/'\[([^\]]*)\]', '', 'g'/)[1];
+  assert.ok(sqlMarks.indexOf(sk) >= 0 && rule.indexOf('\\uD83C[\\uDFFB-\\uDFFF]') >= 0, 'skin tones dropped on both sides (CM5)');
+  assert.strictEqual(unesc(sqlMarks.replace(sk, '')), consts[0], 'same invisible/mark list');
   assert.ok(fold.indexOf("'" + consts[1] + "', '" + consts[2] + "'") >= 0, 'same look-alike table');
   // случайные строки из «опасных» кусков: база и сайт отвечают одинаково
   const parts = ['а', 'a', 'о', 'o', 'р', 'p', 'с', 'c', 'е', 'e', 'х', 'x', 'у', 'y', 'п', 'n', 'л', 'д', 'к', 'ש', 'ם', 'מ', 'ן', 'נ', 'α', 'ο', 'ς', 'σ', 'Σ',
     ' ', ' ', '  ', '.', ',', '-', '*', '!', '(', ')', '«', '»', '"', "'", '\u200b', '\u00ad', '\u0301', '\u0336', '\u05b8', 'Ａ', 'ｐ', '\u00a0', '\u3000', '\t', '\n',
-    '🖕', '😀', '\ufe0f', '1', '0', 'İ', 'ß', 'Ё', 'ё', 'й', 'ı', 'ł', '…', '·', '_'];
+    '🖕', '😀', '\ufe0f', '🏽', '∗', '✱', '\u0640', '1', '0', 'İ', 'ß', 'Ё', 'ё', 'й', 'ı', 'ł', '…', '·', '_'];
   let seed = 4412; const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
   const str = (n) => Array.from({ length: 1 + rnd(n) }, () => parts[rnd(parts.length)]).join('');
   const fz = Array.from({ length: 3000 }, () => { const w = Array.from({ length: 1 + rnd(3) }, () => str(4)); return [w, rnd(2) ? str(14) : str(6) + ' ' + w[0] + ' ' + str(6)]; });
@@ -2150,11 +2154,22 @@ step('round 44: banned words — whole words, «as it looks», starred and emoji
     "return extract(epoch from clock_timestamp() - t0) * 1000 / 5; end $$;\nselect pg_temp.tm();").trim());
   assert.ok(ms < 50, 'SQL ' + ms + ' ms');
   has(many, long); const t0 = Date.now(); for (let i = 0; i < 5; i++) has(many, long + i); assert.ok((Date.now() - t0) / 5 < 50, 'site ' + (Date.now() - t0) / 5 + ' ms');
+  // записи, которые NFKD раздувает (ﷺ ×38): список «на вид» хранится, сообщение < 50 мс (CM3)
+  const fat = Array.from({ length: 200 }, (_, i) => '\ufdfa'.repeat(38 - (i % 3)));
+  const ms2 = Number(psql(['-d', DB], "create function pg_temp.tm2() returns numeric language plpgsql as $$ declare t0 timestamptz; r boolean; f text[] := public.sc_ban_entries(" + arr(fat) + "); begin " +
+    "t0 := clock_timestamp(); for i in 1..5 loop r := public.sc_has_banned_f(f, " + lit(long) + " || i); end loop; " +
+    "return extract(epoch from clock_timestamp() - t0) * 1000 / 5; end $$;\nselect pg_temp.tm2();").trim());
+  assert.ok(ms2 < 50, 'SQL, fat entries: ' + ms2 + ' ms');
+  assert.strictEqual(admin("select max(char_length(e)) <= 80 from unnest(public.sc_ban_entries(" + arr(fat) + ")) e"), 't', 'entry capped');
+  const t1 = Date.now(); for (let i = 0; i < 5; i++) has(fat, long + i); assert.ok((Date.now() - t1) / 5 < 50, 'site, fat entries ' + (Date.now() - t1) / 5 + ' ms');
+  const fz2 = fat.slice(0, 3).map((w) => [[w], w]).concat([[['\ufdfa'], '\ufdfa'], [['\ufdfa'], 'x \ufdfa x']]), fs2 = sqlAll(fz2);
+  fz2.forEach((c, i) => assert.strictEqual(fs2[i] === '1', has(c[0], c[1]), 'SQL == site on fat entries: ' + i));
   // в группе: честный разговор проходит; отказ не пишет строку, но попытка — в лимите сообщений
   const o = newUser('R44 bw'), m = newUser('R44 bm'); befriend(o, m);
   admin("delete from public.sc_rate where user_id in (" + q(o) + ", " + q(m) + ")");
   const g = ok(o, rpc('sc_create_group', "'R44 bw', array[" + q(m) + "]::uuid[]"));
   ok(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ banned_words: W }))));
+  assert.strictEqual(admin("select banned_fold = public.sc_ban_entries(banned_words) from public.chats where id = " + q(g)), 't', 'folded list saved with the list (CM3)');
   for (const t of ['Привет всем! Завтра класс в 9:00', 'שלום, מה שלומכם?', 'The assignment is due Friday']) assert.ok(ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", " + lit(t) + ") returning id"), t);
   admin("delete from public.sc_rate where user_id = " + q(m));
   for (let i = 0; i < 10; i++) refused(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'ты дурак " + i + "')");
@@ -2240,16 +2255,41 @@ step('round 44: a new or changed name — only letters, space, hyphen, apostroph
   as(other, "update public.profiles set name = 'Чужой' where id = " + q(u));
   assert.strictEqual(admin("select name from public.profiles where id = " + q(u)), 'Ева', 'another user cannot rename me');
 });
-step('round 44: one device key — one subscription; setup keeps the newest copy and says so (BK3/BK4)', function () {
-  const a = newUser('Kc a'), b = newUser('Kc b');
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/kc-a', " + q(a) + ", 'KeyKc+/x==', 'a')");
-  assert.throws(() => admin("insert into public.push_subs(endpoint, user_id, p256dh, auth) values ('https://fcm.googleapis.com/fcm/send/kc-b', " + q(b) + ", 'KeyKc-_x', 'a')"), /push_subs_key_uniq/);
-  admin("drop index public.push_subs_key_uniq");   // как до этой проверки: копия уже лежит
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, created_at) values ('https://fcm.googleapis.com/fcm/send/kc-b', " + q(b) + ", 'KeyKc-_x', 'a', now() + interval '1 minute')");
+step('round 45: names — at least one letter, at most 2 vowel marks per letter, no cantillation (CM6/CN8); the sign-up name comes back once without the rename limit (CN7)', function () {
+  const u = newUser('Signup Nm');
+  const set = (n) => as(u, "update public.profiles set name = '" + n.replace(/'/g, "''") + "' where id = auth.uid()");
+  admin("delete from public.sc_rate where user_id = " + q(u));
+  for (const n of ['Анна Ковалёва', 'דָּנָה', 'מֹשֶׁה', 'مُحَمَّد', 'Jean-Luc O\'Neil', 'ሰላም', 'Zoë'])
+    { admin("delete from public.sc_rate where user_id = " + q(u)); const r = set(n); assert.ok(r.ok, 'allowed: ' + n + ' ' + (r.err || '')); }
+  for (const n of ['’', '׳', '’ ’', ' - ', 'ד\u05b8\u05b8\u05b8נה', 'ד\u0591נה', 'א\u05a5', 'م\u064f\u064f\u064fحمد'])
+    { const r = set(n); assert.ok(/sc_err_name_letters/.test(r.err || ''), 'refused: ' + JSON.stringify(n) + ' ' + (r.err || 'allowed')); }
+  // имя из регистрации: «вернуть» один раз — без счёта смен; потом — как обычная смена
+  admin("update public.profiles set name = 'User abcd' where id = " + q(u));
+  admin("insert into public.sc_rate(user_id, kind, tokens, at) values (" + q(u) + ", 'name', 0, now()) on conflict (user_id, kind) do update set tokens = 0, at = now()");
+  assert.ok(/sc_err_rate/.test(set('Другое Имя').err || ''), 'limit is on');
+  assert.ok(set('Signup Nm').ok, 'sign-up name restored despite the limit');
+  admin("update public.profiles set name = 'User abcd' where id = " + q(u));
+  assert.ok(/sc_err_rate/.test(set('Signup Nm').err || ''), 'second restore counts');
+});
+step('round 44/45: one device key — one subscription; only real key bytes; setup keeps the first owner, his newest copy (BK3/BK4, CM4, CN3)', function () {
+  const a = newUser('Kc a'), b = newUser('Kc b'), K = 'BA' + 'kc'.repeat(42) + 'A', ins = (ep, u, k, au, at) => admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, created_at) values ('https://fcm.googleapis.com/fcm/send/" + ep + "', " + q(u) + ", " + q(k) + ", " + q(au || 'AAAAAAAAAAAAAAAAAAAAAA') + ", now() + interval '" + (at || 0) + " minutes')");
+  ins('kc-a1', a, K);
+  // не ровно 65 байт с 0x04, «=», пробел, лишние биты, мусор, auth не 16 байт — база не пишет
+  for (const k of [K + '=', K + ' ', K.slice(0, -1) + 'B', 'A' + K.slice(1), 'BQ' + K.slice(2), K.slice(0, -2), 'p!!!']) assert.throws(() => ins('kc-x', b, k), /push_subs_key_ok/, k);
+  assert.throws(() => ins('kc-x', b, 'BA' + 'kc'.repeat(41) + 'yyA', 'AAAAAAAAAAAAAAAAAAAAAB'), /push_subs_key_ok/, 'auth padding bits');
+  assert.throws(() => ins('kc-b1', b, K), /push_subs_key_uniq/);
+  // как до этой проверки: копии в другом написании уже лежат
+  admin("drop index public.push_subs_key_uniq; alter table public.push_subs drop constraint push_subs_key_ok");
+  ins('kc-b1', b, K.slice(0, -1) + 'B', null, 1);   // лишние биты: те же байты
+  ins('kc-a2', a, K + '=', null, 2);                 // свой новее, с «=»
+  ins('kc-c', b, 'p!!!', null, 3);                   // не ключ
   const r = setup(); assert.strictEqual(r.status, 0, r.stderr);
-  assert.ok(/1 copies of one device key removed/.test(r.stderr + r.stdout), 'notice: ' + (r.stderr + r.stdout).slice(0, 300));
-  assert.strictEqual(admin("select string_agg(user_id::text, ',') from public.push_subs where key_norm = 'KeyKc-_x'"), b, 'newest kept');
+  const out = r.stderr + r.stdout;
+  assert.ok(/2 copies of one device key removed \(first owner kept\)/.test(out), 'notice: ' + out.slice(0, 300));
+  assert.ok(/1 subscriptions with a broken device key removed/.test(out), 'notice: ' + out.slice(0, 300));
+  assert.strictEqual(admin("select string_agg(endpoint || ' ' || p256dh, ',') from public.push_subs where endpoint like '%/kc-%'"), 'https://fcm.googleapis.com/fcm/send/kc-a2 ' + K, 'first owner, his newest copy, stored canonical');
   assert.strictEqual(admin("select count(*) from pg_indexes where indexname = 'push_subs_key_uniq'"), '1');
+  assert.strictEqual(admin("select count(*) from pg_constraint where conname = 'push_subs_key_ok' and convalidated"), '1');
 });
 step('round 44: bidi marks — refused with the right reason; setup strips only the marks; empty title → «Группа» in the owner\'s language (CN1)', function () {
   // отказ в базе — только опасные (переворот и изоляция); LRM/RLM/ALM сайт и установка просто убирают
@@ -2261,7 +2301,7 @@ step('round 44: bidi marks — refused with the right reason; setup strips only 
   assert.ok(/bad_name_bidi/.test(err), 'sign-up: ' + err);
   // как было до круга 44: знаки уже лежат в базе
   const o = newUser('CN own'), ru = newUser('CN ru');
-  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/cn-ru', " + q(ru) + ", md5(random()::text), 'a', 'ru')");
+  admin("insert into public.push_subs(endpoint, user_id, p256dh, auth, lang) values ('https://fcm.googleapis.com/fcm/send/cn-ru', " + q(ru) + ", 'BA' || left(md5(random()::text) || md5(random()::text) || md5(random()::text), 84) || 'A', 'AAAAAAAAAAAAAAAAAAAAAA', 'ru')");
   const R = 'set session_replication_role = replica; ';
   const g1 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('Math\u200f 101') + ", " + q(o) + ") returning id").split('\n').pop();
   const g2 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('\u200f\u202e\u061c') + ", " + q(o) + ") returning id").split('\n').pop();

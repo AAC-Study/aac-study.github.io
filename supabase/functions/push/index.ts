@@ -166,6 +166,23 @@ const fcmAliases = (u: string) => {
   const t = x.pathname.split("/").pop();
   return ["fcm", "android"].flatMap((h) => ["fcm/send", "gcm/send", "wp"].map((p) => `https://${h}.googleapis.com/${p}/${t}`));
 };
+// точка на кривой P-256: y² = x³ − 3x + b (mod p); importKey в Edge Runtime этого не проверяет
+const P256 = { p: 2n ** 256n - 2n ** 224n + 2n ** 192n + 2n ** 96n - 1n, b: 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn };
+const onCurve = (b: Uint8Array) => {
+  const num = (u: Uint8Array) => u.reduce((a, x) => (a << 8n) | BigInt(x), 0n), { p } = P256, x = num(b.subarray(1, 33)), y = num(b.subarray(33, 65));
+  return x < p && y < p && (y * y - (x * x * x - 3n * x + P256.b)) % p === 0n;
+};
+// ключ устройства — как байты (круг 45, CM4): p256dh — точка P-256 без сжатия (65 байт, 0x04, на кривой), auth — 16 байт.
+// Возвращает base64url без «=» (один вид для сравнения и хранения) или null
+const keyCanon = async (v: unknown, n: number): Promise<string | null> => {
+  if (typeof v !== "string" || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(v)) return null;
+  let b: Uint8Array;
+  try { const t = v.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/"); b = Uint8Array.from(atob(t + "===".slice((t.length + 3) % 4)), (c) => c.charCodeAt(0)); }
+  catch (_) { return null; }
+  if (b.length !== n || (n === 65 && b[0] !== 4)) return null;
+  if (n === 65 && !onCurve(b)) return null;
+  return btoa(String.fromCharCode(...b)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+};
 const host = (u: string) => { try { return new globalThis.URL(u).host; } catch (_) { return "?"; } };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const runtime = () => (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime;
@@ -407,6 +424,8 @@ Deno.serve(async (req) => {
         return json({ error: "bad subscription" }, 400);
       }
       if (!canonEndpoint(s.endpoint)) return json({ error: "bad subscription" }, 400);
+      const p256dh = await keyCanon(s.keys.p256dh, 65), auth = await keyCanon(s.keys.auth, 16);
+      if (!p256dh || !auth) return json({ error: "bad subscription" }, 400);
       const alias = fcmAliases(s.endpoint);
       if (alias.length) {
         const same = await db(`push_subs?endpoint=in.(${encodeURIComponent(alias.map((a) => `"${a}"`).join(","))})&select=user_id,endpoint`);
@@ -416,12 +435,12 @@ Deno.serve(async (req) => {
       }
       // ключ устройства уже у другого человека — это копия его подписки под другим адресом (круг 44, BK3/BK4).
       // Свой ключ под другим адресом — одна строка. Старая база без key_norm — проверка по адресу, как раньше
-      const kn = s.keys.p256dh.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+      const kn = p256dh;
       let holders: { user_id: string; endpoint: string }[] = [];
       try { holders = await db(`push_subs?key_norm=eq.${encodeURIComponent(kn)}&select=user_id,endpoint`); } catch (_) { /* нет столбца */ }
       if (holders.some((r) => r.user_id !== uid)) return json({ error: "endpoint taken" }, 409);
       for (const r of holders) if (r.endpoint !== s.endpoint) await db(`push_subs?endpoint=eq.${encodeURIComponent(r.endpoint)}&user_id=eq.${uid}`, { method: "DELETE" });
-      const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
+      const row = { endpoint: s.endpoint, user_id: uid, p256dh, auth,
         lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
         origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
       // новый адрес — добавляем; существующий обновляем, только если он уже этого человека (иначе чужой адрес можно было «забрать», проверка 28.12)

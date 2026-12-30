@@ -19,14 +19,17 @@ async function step(name, fn) {
   catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').slice(0, 4).join('\n       ')); }
 }
 // подписка «браузера», чью службу пушей сервер не принимает
-const STUB = (ep) => {
-  const sub = { endpoint: ep, toJSON() { return { endpoint: this.endpoint, keys: { p256dh: 'p', auth: 'a' } }; }, unsubscribe: async () => true };
+// ключ — настоящий: функция проверяет точку P-256 (круг 45, CM4)
+const STUB = ([ep, key]) => {
+  const sub = { endpoint: ep, toJSON() { return { endpoint: this.endpoint, keys: { p256dh: key, auth: 'tBHItJI5svbpez7KI4CCXg' } }; }, unsubscribe: async () => true };
   let has = false;
   Object.defineProperty(Notification, 'permission', { get: () => 'granted' });   // безголовый Chromium сам отказывает
   Notification.requestPermission = async () => 'granted';
   PushManager.prototype.getSubscription = async function () { return has ? sub : null; };
   PushManager.prototype.subscribe = async function () { has = true; return sub; };
 };
+
+const KEY = async () => Buffer.from(await crypto.subtle.exportKey('raw', (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])).publicKey)).toString('base64url');
 
 (async () => {
   const N = Date.now() % 1e8, email = 'psw' + N + '@test.local';
@@ -38,7 +41,7 @@ const STUB = (ep) => {
     const ctx = await b.newContext({ viewport: { width: 1280, height: 800 } });
     await ctx.route(/^(?!http:\/\/127\.0\.0\.1)/, (r) => r.abort());
     await ctx.route('**/js/config.js*', async (r) => { const res = await r.fetch(); return r.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
-    await ctx.addInitScript(STUB, 'https://push.example.org/send/unaccepted-1');
+    await ctx.addInitScript(STUB, ['https://push.example.org/send/unaccepted-1', await KEY()]);
     const p = await ctx.newPage();
     p.on('pageerror', (e) => errs.push(e.message));
     p.on('response', async (r) => { if (/functions\/v1\/push/.test(r.url()) && r.request().method() === 'POST' && /"save"/.test(r.request().postData() || '')) saves.push(r.status()); });
@@ -78,7 +81,7 @@ const STUB = (ep) => {
       const c2 = await b.newContext({ viewport: { width: 1280, height: 800 } });
       await c2.route(/^(?!http:\/\/127\.0\.0\.1)/, (r) => r.abort());
       await c2.route('**/js/config.js*', async (r) => { const res = await r.fetch(); return r.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
-      await c2.addInitScript(STUB, 'https://fcm.googleapis.com/fcm/send/psw-ok-' + N);
+      await c2.addInitScript(STUB, ['https://fcm.googleapis.com/fcm/send/psw-ok-' + N, await KEY()]);
       const q = await c2.newPage(), ok = [];
       q.on('pageerror', (e) => errs.push(e.message));
       q.on('response', (r) => { if (/functions\/v1\/push/.test(r.url()) && /"save"/.test(r.request().postData() || '')) ok.push(r.status()); });

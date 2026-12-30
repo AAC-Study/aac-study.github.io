@@ -670,9 +670,10 @@
       // повтор не проверяем заранее: оно могло уже сохраниться, а медленный режим тогда отсчитан от него (CQ1)
       var pre = !sp.cid && Social.sendCheck(S.chat, S.myId, 'text', txt, null, S.chat.ctx);
       if (pre) { onSendErr(Social.normErr({ code: pre.code, n: pre.n, message: pre.code })); if (pre.code === 'sc_err_slow') startCooldown(pre.n); return; }
-      ta.value = ''; autosize(); syncSend(); clearCtx();
+      // ответ (строка над полем) остаётся до «отправлено»: при неудаче повтор — то же сообщение с тем же ответом (CN1)
+      ta.value = ''; autosize(); syncSend();
       S.again = null;
-      Social.send(S.id, sp).then(afterSent, function (e) {
+      Social.send(S.id, sp).then(function (m) { if ((S.reply ? S.reply.id : null) === reply && !S.edit) clearCtx(); afterSent(m); }, function (e) {
         S.again = sp;
         if (!ta.value) { ta.value = txt; autosize(); syncSend(); }
         onSendErr(e);
@@ -809,7 +810,8 @@
     function gone(e) {
       if (!S.alive) return;
       e = Social.normErr(e);
-      var net = e.code === 'err_network' || (e.code === 'sc_err_generic' && !(e.status >= 400 && e.status < 500));
+      // временное (сеть, «занято» 429, сбой сервера 5xx) — экран «Попробовать снова», а не «чат не открыть» (CN5)
+      var net = e.code === 'err_network' || e.status === 429 || e.status >= 500 || (e.code === 'sc_err_generic' && !(e.status >= 400 && e.status < 500));
       S.chat = null; S.ids = []; S.msgs = {}; S.hasMore = false;
       clearInterval(timer); clearTimeout(readTimer); clearTimeout(cdTimer); here(false);
       if (presW) { presW.stop(); presW = null; }

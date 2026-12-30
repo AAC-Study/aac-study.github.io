@@ -86,7 +86,12 @@ begin
   if new.name is distinct from old.name and public.has_bidi(new.name) then raise exception 'sc_err_bidi'; end if;   -- причина словами (CN1)
   if new.name is distinct from old.name and not public.name_chars_ok(new.name) then raise exception 'sc_err_name_letters'; end if;   -- круги 28 (BC3), 44 (K21)
   if new.name is distinct from old.name and (char_length(new.name) > 64 or not public.name_ok(new.name, new.id)) then raise exception 'sc_err_bad_name'; end if;
-  if new.name is distinct from old.name then perform public.sc_rate_take('name', 5, 17280); end if;   -- 5 смен, дальше одна в 4.8 ч (~5 в сутки, K22)
+  -- 5 смен, дальше одна в 4.8 ч (~5 в сутки, K22). Имя из своей регистрации после выбора пароля (W4) — не смена, но только один раз (CN7)
+  if new.name is distinct from old.name
+     and not (new.name = (select btrim(u.raw_user_meta_data->>'name') from auth.users u where u.id = new.id)
+              and public.quota_take(new.id, 'name_signup', 1, 1, interval '1000 years')) then
+    perform public.sc_rate_take('name', 5, 17280);
+  end if;
   -- аватарка — только свой файл в нашем бакете avatars (иначе чужая ссылка-счётчик или 50 МБ data:)
   if new.avatar_url is distinct from old.avatar_url and new.avatar_url is not null then
     api := (select value from public.app_secrets where key = 'api_url');   -- адрес проекта, его пишет setup.html
@@ -582,11 +587,17 @@ end $$;
 -- строчные, похожие латинские/кириллические/греческие буквы и конечные формы иврита — одни. Тот же код — js/social.js (ban-rule; тест сверяет)
 create or replace function public.sc_ban_fold(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
-  select translate(lower(regexp_replace(normalize(coalesce(p, ''), nfkd), '[\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0]', '', 'g')),
-    'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ', 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag');
+  select translate(lower(regexp_replace(normalize(coalesce(p, ''), nfkd), '[\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0\u0640\U0001F3FB-\U0001F3FF]', '', 'g')),
+    'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ∗﹡＊✱✲✳⁎', 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag*******');
+$$;
+-- запись списка «на вид» — один раз, когда список сохраняют (CM3): не больше 80 знаков, иначе одна запись из ﷺ — сотни мс на сообщение
+create or replace function public.sc_ban_entries(p text[]) returns text[]
+language sql immutable set search_path = public, pg_temp as $$
+  select coalesce(array_agg(e order by o) filter (where e <> ''), '{}') from unnest(coalesce(p, '{}')) with ordinality t(w, o),
+    lateral (select rtrim(left(btrim(regexp_replace(public.sc_ban_fold(w), '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'), ' '), 80), ' ') e) k;
 $$;
 -- materialized: формы текста — один раз, а не на каждую из 200 записей (4000 знаков < 50 мс)
-create or replace function public.sc_has_banned(p_words text[], p_text text) returns boolean
+create or replace function public.sc_has_banned_f(p_fold text[], p_text text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
   with f as materialized (select btrim(regexp_replace(public.sc_ban_fold(p_text), '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'), ' ') t),
   v as materialized (select ' ' || btrim(regexp_replace(t, '[^0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+', ' ', 'g'), ' ') || ' ' a,
@@ -594,11 +605,20 @@ language sql immutable set search_path = public, pg_temp as $$
                ' ' || t || ' ' c0,
                ' ' || regexp_replace(regexp_replace(t, '(^| )[(\[«„“‘"'']+', '\1', 'g'), '[.,!?;:)\]»”’"'']+(?= |$)', '', 'g') || ' ' c from f)
   select p_text is not null and exists(
-    select 1 from v, unnest(coalesce(p_words, '{}')) w,
-      lateral (select btrim(regexp_replace(public.sc_ban_fold(w), '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'), ' ') e) k
+    select 1 from v, unnest(coalesce(p_fold, '{}')) k(e)
     where k.e <> '' and case when k.e ~ '^[0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af ]+$' then position(' ' || k.e || ' ' in v.a) > 0 or position(' ' || k.e || ' ' in v.b) > 0
                              else position(' ' || k.e || ' ' in v.c) > 0 or position(' ' || k.e || ' ' in v.c0) > 0 end);
 $$;
+create or replace function public.sc_has_banned(p_words text[], p_text text) returns boolean
+language sql immutable set search_path = public, pg_temp as $$ select public.sc_has_banned_f(public.sc_ban_entries(p_words), p_text) $$;
+-- готовый список «на вид» — в строке чата: пишет только этот триггер (CM3)
+alter table public.chats add column if not exists banned_fold text[] not null default '{}';
+create or replace function public.sc_chats_ban_fold() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin new.banned_fold := public.sc_ban_entries(new.banned_words); return new; end $$;
+drop trigger if exists sc_chats_ban_fold on public.chats;
+create trigger sc_chats_ban_fold before insert or update of banned_words on public.chats for each row execute function public.sc_chats_ban_fold();
+update public.chats set banned_fold = public.sc_ban_entries(banned_words) where banned_fold is distinct from public.sc_ban_entries(banned_words);
 -- ссылка — ровно то, что чат делает кликабельным (круг 44, CK1): http(s):// где угодно, www. — не после буквы или цифры;
 -- до пробела (как \s в JS) или < > " ', без точки, запятой, скобки… в конце. Текст — как есть, без приведения:
 -- «example.com» без www — просто текст. Тот же шаблон — в js/social.js (LINK_RE; тест social.db сверяет)
@@ -898,7 +918,7 @@ begin
         if new.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
         if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
         if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
-        if new.kind <> 'sticker' and not c.p_links and (public.sc_has_link(new.body) or coalesce(new.file_name ~* '(https?://|www\.)\S', false)) then raise exception 'sc_err_no_links'; end if;   -- в имени файла «Урок 3.ru.pdf» — не ссылка (круг 20, AP3)
+        if new.kind <> 'sticker' and not c.p_links and public.sc_has_link(new.body) then raise exception 'sc_err_no_links'; end if;   -- имя файла не кликается — не проверяем (круг 45, CM7)
         sent := (select x.at from public.chat_sent x where x.chat_id = c.id and x.user_id = me);
         if c.slow_sec > 0 and sent is not null and sent + make_interval(secs => c.slow_sec) > now() then
           wait := greatest(1, ceil(extract(epoch from (sent + make_interval(secs => c.slow_sec) - now())))::int);
@@ -907,7 +927,7 @@ begin
       end if;
       -- отказ без отката: попытка остаётся в лимите сообщений (sc_rate выше), перебором слова не подобрать (CM1).
       -- Строку не пишем, файл снова свободен; сайт по пустому ответу пишет «запрещённое слово»
-      if public.sc_has_banned(c.banned_words, new.body) or public.sc_has_banned(c.banned_words, new.file_name) then
+      if public.sc_has_banned_f(c.banned_fold, new.body) or public.sc_has_banned_f(c.banned_fold, new.file_name) then
         if took then delete from public.chat_paths where h = md5(new.media_path)::uuid; end if;
         return null;
       end if;
@@ -963,7 +983,7 @@ begin
   -- заблокированный не может переписать старые сообщения в личке (проверка 10.12)
   if c.kind = 'direct' and exists(select 1 from public.chat_members k where k.chat_id = c.id and k.user_id <> old.sender_id
                                    and public.sc_blocked_either(old.sender_id, k.user_id)) then raise exception 'sc_err_blocked'; end if;
-  if c.kind = 'group' and public.sc_has_banned(c.banned_words, new.body) then raise exception 'sc_err_banned_word'; end if;
+  if c.kind = 'group' and public.sc_has_banned_f(c.banned_fold, new.body) then raise exception 'sc_err_banned_word'; end if;
   if c.kind = 'group' and not c.p_links and public.sc_has_link(new.body)
      and not exists(select 1 from public.chat_members where chat_id = c.id and user_id = old.sender_id and role in ('owner', 'admin')) then
     raise exception 'sc_err_no_links';
@@ -1493,10 +1513,12 @@ create or replace function public.sc_delete_message(p_msg bigint) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages;
 begin
-  select * into mm from public.messages where id = p_msg;
+  -- порядок как у правки: строка сообщения → строка чата → лимиты (иначе sc_quota раньше чата — deadlock с отправкой, CM2)
+  select * into mm from public.messages where id = p_msg for no key update;
   if mm.id is null or not exists(select 1 from public.chat_members where chat_id = mm.chat_id and user_id = me) then
     raise exception 'sc_err_not_member';
   end if;
+  perform 1 from public.chats where id = mm.chat_id for no key update;
   if mm.kind = 'system' and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
   if mm.sender_id is distinct from me and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
   perform set_config('sc.internal', '1', true);
@@ -1512,8 +1534,9 @@ create or replace function public.sc_react(p_msg bigint, p_emoji text) returns t
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages; c public.chats; m public.chat_members; other uuid; cur text; res text;
 begin
-  -- сначала участие (через чат сообщения), потом состояние: чужой не отличит «нет такого» от «есть, но не твоё» (круг 19, AM5)
-  select * into mm from public.messages where id = p_msg;
+  -- сначала участие (через чат сообщения), потом состояние: чужой не отличит «нет такого» от «есть, но не твоё» (круг 19, AM5).
+  -- Строку сообщения — сразу: потом лимиты и sc_quota, как у правки (CM2)
+  select * into mm from public.messages where id = p_msg for no key update;
   select * into m from public.chat_members where chat_id = mm.chat_id and user_id = me;
   if mm.id is null or m.user_id is null then raise exception 'sc_err_not_member'; end if;
   if mm.deleted or mm.kind = 'system' or (mm.expires_at is not null and mm.expires_at <= now()) then raise exception 'sc_err_generic'; end if;
@@ -1665,11 +1688,15 @@ grant execute on function public.sc_orphan_files(int) to service_role;
 -- Реакции уходят каскадом, закреп с такого сообщения снимаем; файлы потом уберёт sc_orphan_files
 create or replace function public.sc_expired_purge(p_limit int default 500) returns int
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare n int;
+declare n int; ids bigint[];
 begin
-  with d as (delete from public.messages where id in (select m.id from public.messages m
+  -- порядок как везде: строки сообщений → строки чатов → лимиты (CM2); занятые сейчас — в следующий раз
+  select array_agg(id) into ids from (select m.id from public.messages m
       where m.expires_at is not null and m.expires_at < now() - interval '1 minute'
-      order by m.expires_at limit least(greatest(coalesce(p_limit, 500), 1), 2000)) returning id, chat_id),
+      order by m.expires_at limit least(greatest(coalesce(p_limit, 500), 1), 2000) for no key update skip locked) s;
+  if ids is null then return 0; end if;
+  perform 1 from public.chats where id in (select chat_id from public.messages where id = any(ids)) order by id for no key update;
+  with d as (delete from public.messages where id = any(ids) returning id, chat_id),
     u as (update public.chats c set pinned_msg_id = null from d where c.id = d.chat_id and c.pinned_msg_id = d.id returning 1)
   select count(*) into n from d;
   return n;
@@ -1914,7 +1941,7 @@ begin
       who := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'; n := 4;
       if who is null then
         h := nullif(current_setting('request.headers', true), '')::json;
-        who := 'ip:' || coalesce(h->>'cf-connecting-ip', btrim(split_part(h->>'x-forwarded-for', ',', 1)), ''); n := 2;
+        who := 'ip:' || coalesce(nullif(btrim(h->>'cf-connecting-ip'), ''), btrim(substring(coalesce(h->>'x-forwarded-for', '') from '[^,]*$')), ''); n := 2;   -- как report_issue_guest: первое в XFF пишет сам браузер (CM1)
       end if;
       for i in 1..n loop
         got := pg_try_advisory_xact_lock(hashtext('aac_req:' || who), i);   -- до конца запроса

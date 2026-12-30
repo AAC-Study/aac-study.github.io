@@ -66,6 +66,18 @@ async function mk(tag) {
       await p.focus('textarea.sc-input'); await p.keyboard.press('Enter');
       await noBad(); assert.strictEqual(mine("body = 'answer' and reply_to = " + B), '1', 'reply to B saved: ' + sql("select string_agg(body || ':' || coalesce(reply_to::text, '-'), ', ' order by id) from public.messages where chat_id = '" + g + "'"));
     });
+    await step('text replying to A, reply lost; the reply bar stays; plain «send» again: one message, still replying to A (CN1)', async () => {
+      await p.click('.sc-msg[data-id="' + A + '"] .sc-bub'); await p.click('.sc-sheet [data-act=reply]'); await p.waitForSelector('.sc-ctxbar:not([hidden])');
+      await p.fill('textarea.sc-input', 'kept reply'); L.post = true; await p.keyboard.press('Enter');
+      await lostToast();
+      const bar = () => p.evaluate(() => !!document.querySelector('.sc-ctxbar:not([hidden])'));
+      assert.ok(await bar(), 'reply bar still there after the failure');
+      await p.focus('textarea.sc-input'); await p.keyboard.press('Enter');
+      await noBad();
+      assert.strictEqual(mine("body = 'kept reply'"), '1', 'one message');
+      assert.strictEqual(mine("body = 'kept reply' and reply_to = " + A), '1', 'with the reply');
+      assert.strictEqual(await bar(), false, 'bar gone after «sent»');
+    });
     let one, two;
     await step('photo with caption «one», reply lost; caption changed to «two»: «two» is sent, with its own file', async () => {
       await p.setInputFiles('.sc-file-photo', { name: 'a.png', mimeType: 'image/png', buffer: PNG });

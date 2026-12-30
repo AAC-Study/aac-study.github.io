@@ -31,11 +31,17 @@ function expired(tok, secret) {
 }
 // подписка браузера без настоящего сервиса пушей (функция push принимает адрес fcm.googleapis.com)
 const PUSH_MOCK = () => {
-  // ключ у каждой подписки свой (BK3/BK4)
-  const K = '__mocksub', KEYS = { p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM', auth: 'tBHItJI5svbpez7KI4CCXg' };
-  const wrap = (ep) => ({ endpoint: ep, toJSON() { return { endpoint: ep, keys: { p256dh: KEYS.p256dh.slice(0, -10) + ep.slice(-10), auth: KEYS.auth } }; }, unsubscribe() { if (localStorage.getItem(K) === ep) localStorage.removeItem(K); return Promise.resolve(true); } });
-  const pm = { getSubscription() { const ep = localStorage.getItem(K); return Promise.resolve(ep ? wrap(ep) : null); },
-    subscribe() { const ep = 'https://fcm.googleapis.com/fcm/send/lswmock-' + Math.random().toString(36).slice(2, 12); localStorage.setItem(K, ep); return Promise.resolve(wrap(ep)); } };
+  // ключ у каждой подписки свой (BK3/BK4) и настоящий: функция проверяет точку P-256 (CM4)
+  const K = '__mocksub', AUTH = 'tBHItJI5svbpez7KI4CCXg', get = () => { try { return JSON.parse(localStorage.getItem(K)); } catch (e) { return null; } };
+  const wrap = (x) => ({ endpoint: x.ep, toJSON() { return { endpoint: x.ep, keys: { p256dh: x.key, auth: AUTH } }; }, unsubscribe() { const y = get(); if (y && y.ep === x.ep) localStorage.removeItem(K); return Promise.resolve(true); } });
+  const b64u = (b) => btoa(String.fromCharCode.apply(null, new Uint8Array(b))).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  const pm = { getSubscription() { const x = get(); return Promise.resolve(x ? wrap(x) : null); },
+    subscribe() {
+      return crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']).then((kp) => crypto.subtle.exportKey('raw', kp.publicKey)).then((raw) => {
+        const x = { ep: 'https://fcm.googleapis.com/fcm/send/lswmock-' + Math.random().toString(36).slice(2, 12), key: b64u(raw) };
+        localStorage.setItem(K, JSON.stringify(x)); return wrap(x);
+      });
+    } };
   const reg = { pushManager: pm, showNotification() { return Promise.resolve(); }, update() { return Promise.resolve(); }, getNotifications() { return Promise.resolve([]); } };
   try { Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'granted' }); Notification.requestPermission = (cb) => { if (cb) cb('granted'); return Promise.resolve('granted'); }; } catch (e) { /* */ }
   Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { register() { return Promise.resolve(reg); }, ready: Promise.resolve(reg), getRegistration() { return Promise.resolve(reg); }, addEventListener() {}, controller: null } });

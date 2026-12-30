@@ -150,10 +150,10 @@ $$;
 -- эмодзи и невидимые — нет (круг 44, K21). Сохранённые имена не трогаем, названия групп — по name_script_ok
 create or replace function public.name_chars_ok(p text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
-  select public.name_script_ok(p) and normalize(coalesce(p, ''), NFC) ~ ('^[ ''’׳A-Za-zÀ-ÖØ-öø-ÿ'
-    || 'ЁЄІЇЎА-яёєіїўҐґ'
-    || '֑-ׇֽֿׁׂׅׄא-תׯ-ײ'
-    || 'ؠ-ٟٮ-ۓەሀ-፟-]*$');
+  -- буква, после неё не больше 2 огласовок (никуд, харакат); знаки кантилляции (U+0591–05AF) — нет; хотя бы одна буква (круг 45, CM6/CN8)
+  with r as (select '[A-Za-zÀ-ÖØ-öø-ÿЁЄІЇЎА-яёєіїўҐґא-תׯ-ײؠ-يٮٯٱ-ۓەሀ-ፚ]'::text l, '[\u05b0-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u064b-\u065f\u0670\u135d-\u135f]'::text mk,
+                    normalize(coalesce(p, ''), NFC) t)
+  select public.name_script_ok(p) and r.t ~ ('^(' || r.l || r.mk || '{0,2}|[ ''’׳-])*$') and r.t ~ r.l from r;
 $$;
 -- похоже на имя админа сайта (не своё): для ника и для названия группы (круг 28, BC4)
 create or replace function public.name_admin_like(p text, p_self uuid) returns boolean
@@ -778,6 +778,15 @@ begin
 end $$;
 drop trigger if exists drafts_limit on public.drafts;
 create trigger drafts_limit before insert on public.drafts for each row execute function public.drafts_limit();
+-- время черновика — по часам сервера, а не устройства: «чей новее» решают одни часы (круг 45, CN6)
+create or replace function public.drafts_srv_time() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  if tg_op = 'INSERT' or new.data is distinct from old.data then new.updated_at := now(); else new.updated_at := old.updated_at; end if;
+  return new;
+end $$;
+drop trigger if exists drafts_srv_time on public.drafts;
+create trigger drafts_srv_time before insert or update on public.drafts for each row execute function public.drafts_srv_time();
 -- Всего на человека не больше ~15 МБ черновиков (проверка безопасности 03.11: иначе один аккаунт мог забить всю бесплатную базу).
 create or replace function public.drafts_total() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
@@ -827,13 +836,39 @@ delete from public.push_subs where origin is null and created_at < '2026-11-02 1
 -- ключ шифрования устройства — у одной подписки: копия чужого адреса в другом написании несёт тот же ключ (круг 44, BK3/BK4).
 -- Ключ сравниваем в одном виде (base64url без «=»). Копии одного ключа (до этой проверки) — оставляем новейшую, о прочих пишем
 alter table public.push_subs add column if not exists key_norm text generated always as (translate(rtrim(p256dh, '='), '+/', '-_')) stored;
-do $k$ declare n int; begin
-  delete from public.push_subs s using (select endpoint, row_number() over (partition by key_norm order by created_at desc, endpoint) rn from public.push_subs) x
-    where s.endpoint = x.endpoint and x.rn > 1;
+-- ключ — как байты, а не как текст (круг 45, CM4): p256dh — точка P-256 без сжатия (65 байт, первый 0x04), auth — 16 байт;
+-- храним в одном виде (base64url без «=», лишние биты — нули). Вернёт null, если это не такие байты
+create or replace function public.push_key_canon(p text, n int) returns text
+language plpgsql immutable set search_path = public, pg_temp as $$
+declare t text; b bytea;
+begin
+  if p is null or p !~ '^[A-Za-z0-9+/_-]+={0,2}$' then return null; end if;
+  t := translate(rtrim(p, '='), '-_', '+/');
+  b := decode(t || repeat('=', (4 - length(t) % 4) % 4), 'base64');
+  if length(b) <> n or (n = 65 and get_byte(b, 0) <> 4) then return null; end if;
+  return rtrim(translate(replace(encode(b, 'base64'), E'\n', ''), '+/', '-_'), '=');
+exception when others then return null;
+end $$;
+do $k$ declare n int; m int; begin
+  -- не ключ — подписка не работает (пуш на неё не зашифровать): удаляем
+  delete from public.push_subs where public.push_key_canon(p256dh, 65) is null or public.push_key_canon(auth, 16) is null;
+  get diagnostics m = row_count;
+  if m > 0 then raise notice 'push_subs: % subscriptions with a broken device key removed', m; end if;
+  -- копии одного ключа: у разных людей — остаётся самая старая (настоящий хозяин), у одного — его новейшая (CN3)
+  delete from public.push_subs s using (
+      select endpoint, user_id,
+             first_value(user_id) over (partition by public.push_key_canon(p256dh, 65) order by created_at, endpoint) owner,
+             row_number() over (partition by public.push_key_canon(p256dh, 65), user_id order by created_at desc, endpoint) rn
+        from public.push_subs) x
+    where s.endpoint = x.endpoint and (x.user_id <> x.owner or x.rn > 1);
   get diagnostics n = row_count;
-  if n > 0 then raise notice 'push_subs: % copies of one device key removed (newest kept)', n; end if;
+  if n > 0 then raise notice 'push_subs: % copies of one device key removed (first owner kept)', n; end if;
+  update public.push_subs set p256dh = public.push_key_canon(p256dh, 65), auth = public.push_key_canon(auth, 16)
+    where p256dh <> public.push_key_canon(p256dh, 65) or auth <> public.push_key_canon(auth, 16);
 end $k$;
 create unique index if not exists push_subs_key_uniq on public.push_subs (key_norm);
+alter table public.push_subs drop constraint if exists push_subs_key_ok;
+alter table public.push_subs add constraint push_subs_key_ok check (p256dh ~ '^B[A-P][A-Za-z0-9_-]{84}[AEIMQUYcgkosw048]$' and auth ~ '^[A-Za-z0-9_-]{21}[AQgw]$');
 
 -- 2) Сообщения о проблемах: не больше ~4 МБ (4 фото), 10 в час и 300 всего от одного человека.
 alter table public.issues drop constraint if exists issues_info_size;
