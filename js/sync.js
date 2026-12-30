@@ -13,8 +13,9 @@
     try { if (JSON.stringify(body).length > MAX) body.data = { strokes: [], text: data.text, mode: data.mode, answer: data.answer, at: data.at, big: true }; } catch (e) { return Promise.resolve(); }
     return Store.sb.api('POST', '/rest/v1/drafts?on_conflict=user_id,key', body,
       { headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, keepalive: !!keep && JSON.stringify(body).length < 60000 }).catch(function (e) {
-        // нет сети — останется в браузере; сервер отказал по лимиту — сказать один раз, а не молча перестать переносить (BX3)
-        if (!told && /too_many_drafts/.test(String((e && e.message) || '')) && window.U && window.t) { told = true; U.toast(t('draft_sync_full')); }
+        // нет сети — останется в браузере; сервер отказал по лимиту (число, 15 МБ, общее место, запись за день) — сказать
+        // один раз, а не молча перестать переносить (BX3)
+        if (!told && /too_many_drafts|sc_err_store_full|sc_err_write_budget/.test(String((e && e.message) || '')) && window.U && window.t) { told = true; U.toast(t('draft_sync_full')); }
       });
   }
   function flush() { Object.keys(pending).forEach(function (k) { clearTimeout(timers[k]); send(k, true); }); }
@@ -40,6 +41,7 @@
     flush: flush
   };
   /* ушёл со страницы — отправляем то, что ещё ждёт */
+  document.addEventListener('userchange', function () { told = false; });   // другой человек — скажем и ему
   document.addEventListener('visibilitychange', function () { if (document.hidden) flush(); });
   window.addEventListener('pagehide', flush);
 })();

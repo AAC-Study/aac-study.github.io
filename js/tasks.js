@@ -792,10 +792,7 @@
   document.addEventListener('userchange', function () {
     var u = Store.auth.current(), id = u ? u.id : null;
     if (id === ansUser) return;
-    if (ansUser && !id) {   // вышел — его ответы из этого браузера убираем (черновики и так под его id)
-      try { Object.keys(localStorage).forEach(function (k) { if (k.indexOf('tk_ans:' + ansUser + ':') === 0) localStorage.removeItem(k); }); } catch (e) { /* */ }
-    }
-    ansUser = id; drafts = {};   // и черновики в памяти — чужие
+    ansUser = id; drafts = {};   // черновики в памяти — чужие; ответы из localStorage при выходе убирает store.js (forgetAnswers)
   });
   var saveTimers = {};
   function saveDraft(key, st) {
@@ -1187,7 +1184,10 @@
 
     /* черновик с другого устройства новее — подставляем его (рисунок, текст, ответ) */
     if (window.DraftSync) DraftSync.pull(key).then(function (r) {
-      if (!r || closed || !(r.at > (st.at || 0))) return;
+      if (!r || closed) return;
+      // тот же черновик, но ответ здесь убран при выходе (BY1) — берём ответ с сервера
+      if (r.at === st.at && !st.answer && r.answer && answerInput) { st.answer = r.answer; answerInput.value = r.answer; U.storage.set(ansKey(key), r.answer); updateCheck(); return; }
+      if (!(r.at > (st.at || 0))) return;
       if (!r.big) st.strokes = Array.isArray(r.strokes) ? r.strokes : [];   // слишком большой рисунок на сервер не уходит — оставляем свой
       st.text = r.text || ''; st.answer = r.answer != null ? r.answer : st.answer; st.at = r.at;
       draft.setStrokes(st.strokes);

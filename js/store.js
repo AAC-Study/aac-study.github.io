@@ -16,6 +16,17 @@
   }
 
   function emit() { document.dispatchEvent(new CustomEvent('userchange', { detail: Store.auth.current() })); }
+  /* вышел (кнопкой, по сроку входа, отозван) — его ответы к задачам из этого браузера убираем; рисунок и текст
+     остаются под его id, а ответ вернётся с сервера при следующем входе (BX4, BY1) */
+  function forgetAnswers(uid) {
+    if (!uid) return;
+    try {
+      Object.keys(localStorage).forEach(function (k) {
+        if (k.indexOf('tk_ans:' + uid + ':') === 0) localStorage.removeItem(k);
+        else if (k.indexOf('tk_draft:' + uid + ':') === 0) { var d = U.storage.get(k, null); if (d && d.answer != null) { delete d.answer; U.storage.set(k, d); } }
+      });
+    } catch (e) { /* */ }
+  }
 
   /* ---------- пробный режим ---------- */
   var users = U.storage.get('mock_users', {});      // email → {id, email, pass, name, avatar, frame, xp, done:{key:points}, role}
@@ -85,7 +96,7 @@
         sessionEmail = email; U.storage.set('mock_session', email); Policy.start(p.remember); emit();
         return Promise.resolve(pub(u));
       },
-      signOut: function () { sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); emit(); return Promise.resolve(); },
+      signOut: function () { forgetAnswers(users[sessionEmail] && users[sessionEmail].id); sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); emit(); return Promise.resolve(); },
       /* «Забыл пароль?»: в пробном режиме письма нет, просто делаем вид */
       recover: function () { return Promise.resolve(); },
       resend: function () { return Promise.resolve(); },
@@ -163,7 +174,7 @@
     var done = {};            // ключи полученных очков
     var refreshing = null;
 
-    function saveSess(x) { sess = x; U.storage.set('sb_session', x); }
+    function saveSess(x) { if (!x && sess && sess.user) forgetAnswers(sess.user.id); sess = x; U.storage.set('sb_session', x); }
     function sessFrom(r) {
       return { access_token: r.access_token, refresh_token: r.refresh_token,
                expires_at: Math.floor(Date.now() / 1000) + (r.expires_in || 3600), user: { id: r.user.id, email: r.user.email } };

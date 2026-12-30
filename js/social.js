@@ -871,7 +871,9 @@
         api('GET', '/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id)),
         profiles(),
         rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
-        rpc('sc_muted', { p_chat: id }).catch(function () { return null; })   // «без звука» — только своё и только отсюда (BH1)
+        rpc('sc_muted', { p_chat: id }).catch(function () { return null; }),   // «без звука» — только своё и только отсюда (BH1)
+        // когда я писал сюда (медленный режим): строку участника больше не трогают, время — в chat_sent, своё видно себе (BX2)
+        api('GET', '/rest/v1/chat_sent?select=at&chat_id=eq.' + enc(id) + '&user_id=eq.' + enc(me)).catch(function () { return null; })
       ]).then(function (r) {
         if (!r[0] || !r[0][0]) throw scErr('sc_err_not_member');
         // «прочитал» — из sc_read_state: в строке участника время больше не движется (круг 29, BE3); от него — разделитель и галочки.
@@ -880,6 +882,7 @@
         (r[1] || []).forEach(function (m) {
           if (rd[m.user_id]) m.last_read_at = rd[m.user_id].last_read_at;
           if (m.user_id === me && typeof r[5] === 'boolean') m.muted = r[5];
+          if (m.user_id === me && r[6] && r[6][0] && !(tms(m.last_sent_at) >= tms(r[6][0].at))) m.last_sent_at = r[6][0].at;
         });
         var c = sbChat(r[0][0], r[1], r[2], r[3]);
         if (c.kind !== 'direct') { c.ctx = null; return c; }

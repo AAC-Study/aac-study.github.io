@@ -438,8 +438,14 @@ create table if not exists public.chat_sent (
 alter table public.chat_sent enable row level security;
 revoke all on public.chat_sent from anon, authenticated;
 insert into public.chat_sent(chat_id, user_id, at)
-  select r.chat_id, r.user_id, r.last_sent_at from public.chat_reads r where r.last_sent_at is not null
+  select r.chat_id, r.user_id, r.last_sent_at from public.chat_reads r join public.chats c on c.id = r.chat_id and c.kind = 'group'
+  where r.last_sent_at is not null
   on conflict (chat_id, user_id) do update set at = greatest(chat_sent.at, excluded.at);
+delete from public.chat_sent x using public.chats c where c.id = x.chat_id and c.kind <> 'group';   -- только группы, как пишет сайт (BZ1)
+-- своё время видно себе: сайт показывает обратный отсчёт медленного режима и после перезагрузки (чужое — нет)
+drop policy if exists "chat_sent: own read" on public.chat_sent;
+create policy "chat_sent: own read" on public.chat_sent for select to authenticated using (user_id = auth.uid());
+grant select on public.chat_sent to authenticated;
 -- и старое «я в чате» (here_at) — его тоже видели все (круг 31, BI6)
 update public.chat_members set muted = false, last_sent_at = null, here_at = null where muted or last_sent_at is not null or here_at is not null;
 drop function if exists public.sc_hide_reads(uuid, uuid);

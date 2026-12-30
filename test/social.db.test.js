@@ -1988,7 +1988,12 @@ step('round 37: slow mode timer survives leave + re-add and kick + re-add (BX2)'
   assert.ok(/sc_err_slow/.test(send('after kick').err || ''), 'kick + re-add: still waits');
   admin("update public.chat_sent set at = now() - interval '11 minutes' where chat_id = " + q(g));
   assert.ok(send('later').ok, 'after the wait: can');
-  fails(m, "select * from public.chat_sent", 'permission denied');
+  // своё время видно себе (обратный отсчёт на сайте), чужое — нет; только группы (BZ1)
+  assert.strictEqual(ok(m, "select count(*) from public.chat_sent where chat_id = " + q(g)), '1', 'own row visible');
+  assert.strictEqual(ok(o, "select count(*) from public.chat_sent where user_id = " + q(m)), '0', 'not someone else\'s');
+  fails(m, "update public.chat_sent set at = now() - interval '1 day' where chat_id = " + q(g), 'permission denied');
+  fails(m, "delete from public.chat_sent where chat_id = " + q(g), 'permission denied');
+  assert.strictEqual(admin("select count(*) from public.chat_sent x join public.chats c on c.id = x.chat_id where c.kind <> 'group'"), '0', 'groups only');
 });
 step('round 37: drafts — 1000 keys (more than the site has) still save, 3000 is the limit (BX3)', function () {
   const u = newUser('R37 d');
