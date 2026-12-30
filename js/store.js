@@ -284,7 +284,7 @@
       if (!sess) { me = null; return Promise.resolve(null); }
       return Promise.all([
         meRow(),
-        api('GET', '/rest/v1/progress?select=key')
+        apiAll('/rest/v1/progress?select=key&order=key')
       ]).then(function (r) {
         me = r[0] && r[0].id ? r[0] : null;
         done = {}; (r[1] || []).forEach(function (x) { done[x.key] = true; });
@@ -321,7 +321,14 @@
       return er;
     }
 
-    Store.sb = { url: URL, key: KEY, api: api, uid: function () { return sess && sess.user.id; },
+    // список целиком: PostgREST отдаёт не больше 1000 строк за раз — дальше страницами. В path нужен order (страницы стыкуются).
+    // shortcut: страница = 1000 (max-rows Supabase по умолчанию); если его уменьшить — поднять здесь тоже
+    function apiAll(path) {
+      var out = [];
+      function page(off) { return api('GET', path + '&limit=1000&offset=' + off).then(function (rows) { rows = rows || []; out = out.concat(rows); return rows.length < 1000 ? out : page(off + 1000); }); }
+      return page(0);
+    }
+    Store.sb = { url: URL, key: KEY, api: api, all: apiAll, uid: function () { return sess && sess.user.id; },
       token: function () { return fresh().then(function (x) { return x && x.access_token; }); },
       rpc: function (name, args, opts) { return api('POST', '/rest/v1/rpc/' + name, args || {}, opts); }, compat: compat,
       oldDb: function () { return oldDb; } };

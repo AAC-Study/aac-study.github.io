@@ -781,18 +781,18 @@
   function profiles(force) {
     if (!force && profCache && Date.now() - profAt < 30000) return Promise.resolve(profCache);
     // pub_prefs — та часть prefs, что видна всем (титул, стиль ника и сообщений)
-    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}&order=created_at.asc';
-    return sb().compat(function () { return api('GET', q.replace('{p}', 'pub_prefs')); },
-      function () { return api('GET', q.replace('{p}', 'prefs')); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
+    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}&order=created_at.asc,id.asc';   // все, не первые 1000
+    return sb().compat(function () { return sb().all(q.replace('{p}', 'pub_prefs')); },
+      function () { return sb().all(q.replace('{p}', 'prefs')); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
       var m = Object.create(null); (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
       profCache = m; profAt = Date.now(); return m;
     });
   }
   function sbFacts(me) {
     return Promise.all([
-      api('GET', '/rest/v1/friend_requests?select=from_id,to_id,created_at'),
-      api('GET', '/rest/v1/friendships?select=user_a,user_b,created_at'),
-      api('GET', '/rest/v1/user_marks?select=target_id,pinned,blocked,removed')
+      sb().all('/rest/v1/friend_requests?select=from_id,to_id,created_at&order=from_id,to_id'),
+      sb().all('/rest/v1/friendships?select=user_a,user_b,created_at&order=user_a,user_b'),
+      sb().all('/rest/v1/user_marks?select=target_id,pinned,blocked,removed&order=target_id')
     ]).then(function (r) {
       var f = { friends: {}, incoming: {}, outgoing: {}, marks: {} };
       (r[0] || []).forEach(function (x) { if (x.to_id === me) f.incoming[x.from_id] = x.created_at; else if (x.from_id === me) f.outgoing[x.to_id] = x.created_at; });
@@ -826,7 +826,7 @@
     rows = rows || [];
     var ids = rows.filter(function (m) { return !m.deleted && m.kind !== 'system'; }).map(function (m) { return m.id; });
     if (!ids.length) return Promise.resolve(rows.map(function (m) { return sbMsg(m, []); }));
-    return api('GET', '/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')').then(function (rs) {
+    return sb().all('/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')&order=message_id,user_id').then(function (rs) {   // 60 сообщений × 50 человек > 1000
       return rows.map(function (m) { return sbMsg(m, rs); });
     });
   }
@@ -914,7 +914,7 @@
       return Promise.all([
         api('GET', '/rest/v1/chats?select=*&id=eq.' + enc(id)),
         api('GET', '/rest/v1/chat_members?select=*&chat_id=eq.' + enc(id)),
-        api('GET', '/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id)),
+        sb().all('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id) + '&order=user_id'),
         profiles(),
         rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
         rpc('sc_muted', { p_chat: id }).catch(function () { return null; }),   // «без звука» — только своё и только отсюда (BH1)

@@ -249,6 +249,23 @@ async function step(name, fn) {
     const drift = driftOf([a, b, c]);
     assert.strictEqual(drift, '', 'store counter drifted: ' + drift);
   });
+  // удаление группы против правки, реакции и удаления сообщения в ней: сообщения → чат → лимиты, как у них (круг 47).
+  // Третья сессия держит счётчик места одного автора: удаление группы встаёт посреди своих блокировок
+  for (const kase of ['edit', 'react', 'delete message']) await step('lock order: group delete vs ' + kase + ' in it — no deadlock (round 47)', async () => {
+    const a = user(), b = user(); friends(a, b);
+    admin("delete from public.sc_rate");
+    const g = (await one(a, "select public.sc_create_group('gdel', array[" + q(b) + "]::uuid[])")).out; assert.ok(g);
+    const [lo, hi] = [a, b].sort();   // счётчики берутся по user_id: держим старший, младший удаление уже взяло
+    assert.ok((await one(lo, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'lo')")).ok);
+    const mid = (await one(hi, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi') returning id")).out; assert.ok(mid);
+    const h = hold("select 1 from public.sc_quota where user_id = " + q(hi) + " and kind = 'store'"); await sleep(400);
+    const d = one(a, "select public.sc_group_delete(" + q(g) + ")"); await sleep(600);
+    const x = kase === 'edit' ? one(hi, "update public.messages set body = 'hi edited' where id = " + mid)
+      : kase === 'react' ? one(lo, "select public.sc_react(" + mid + ", '👍')") : one(hi, "select public.sc_delete_message(" + mid + ")");
+    const r = await Promise.all([d, x, h]); no40P01(r.slice(0, 2));
+    assert.ok(r[0].ok, r[0].err);
+    assert.strictEqual(admin("select count(*) from public.chats where id = " + q(g)), '0');
+  });
   // две уборки сразу: вторая сразу уходит (0), первая убирает всё (CO1)
   await step('expired purge: two at once — the second returns 0 at once', async () => {
     const a = user(), b = user(); friends(a, b);

@@ -56,6 +56,7 @@ async function step(name, fn) {
         return answer(method, path);
       },
       rpc: function (name, args, opts) { return fake.api('POST', '/rest/v1/rpc/' + name, args || {}, opts); },
+      all: function (path) { return fake.api('GET', path); },   // страницами — проверяет limits.local.e2e
       compat: function (fresh) { return fresh(); }   // база новая; старая проверяется в живом прогоне
     };
     window.__realSb = Store.sb;
@@ -111,10 +112,10 @@ async function step(name, fn) {
     ]);
     const res = await page.evaluate(() => Social.people().then(p => JSON.parse(JSON.stringify(p))));
     const c = await calls(true);
-    assert.ok(c.some(x => x.path === '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,pub_prefs&order=created_at.asc'));
-    assert.ok(c.some(x => x.path === '/rest/v1/friend_requests?select=from_id,to_id,created_at'));
-    assert.ok(c.some(x => x.path === '/rest/v1/friendships?select=user_a,user_b,created_at'));
-    assert.ok(c.some(x => x.path === '/rest/v1/user_marks?select=target_id,pinned,blocked,removed'));
+    assert.ok(c.some(x => x.path === '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,pub_prefs&order=created_at.asc,id.asc'));
+    assert.ok(c.some(x => x.path === '/rest/v1/friend_requests?select=from_id,to_id,created_at&order=from_id,to_id'));
+    assert.ok(c.some(x => x.path === '/rest/v1/friendships?select=user_a,user_b,created_at&order=user_a,user_b'));
+    assert.ok(c.some(x => x.path === '/rest/v1/user_marks?select=target_id,pinned,blocked,removed&order=target_id'));
     const flat = JSON.stringify(res);
     assert.ok(flat.indexOf('"f1"') >= 0 && flat.indexOf('"i1"') >= 0 && flat.indexOf('"b1"') >= 0, 'all users present');
   });
@@ -145,7 +146,7 @@ async function step(name, fn) {
     ]);
     const msgs = await page.evaluate(() => Social.messages('c1').then(m => JSON.parse(JSON.stringify(m))));
     const p = (await calls()).map(x => x.path);
-    assert.strictEqual(p[1], '/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(3)');
+    assert.strictEqual(p[1], '/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(3)&order=message_id,user_id');
     assert.deepStrictEqual(msgs.map(m => m.id), [1, 2, 3]);
     assert.deepStrictEqual(msgs[2].reactions, [{ emoji: '👍', users: ['u1', 'u2'] }]);
   });
@@ -341,7 +342,7 @@ async function step(name, fn) {
     const p = (await calls()).map(x => x.path);
     assert.ok(p.indexOf('/rest/v1/chats?select=*&id=eq.g1') >= 0);
     assert.ok(p.indexOf('/rest/v1/chat_members?select=*&chat_id=eq.g1') >= 0);
-    assert.ok(p.indexOf('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.g1') >= 0);
+    assert.ok(p.indexOf('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.g1&order=user_id') >= 0);
     assert.strictEqual(ch.perms.text, true); assert.strictEqual(ch.perms.links, false);
     assert.strictEqual(ch.only_admins, true);
     assert.strictEqual(ch.members[0].rights.ban, true); assert.strictEqual(ch.members[0].rights.pin, false);

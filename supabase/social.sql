@@ -1407,6 +1407,8 @@ begin
       where m.chat_id = p_chat and m.user_id = me and m.role = 'owner' and c.kind = 'group') then
     raise exception 'sc_err_no_rights';
   end if;
+  -- порядок как у правки, реакции и удаления: строки сообщений (по id) → строка чата → лимиты по user_id (круг 47)
+  perform 1 from public.messages where chat_id = p_chat order by id for update;
   -- место — одним вычитанием на человека (по user_id), а не строкой счётчика на каждое сообщение и реакцию:
   -- 20 тыс. сообщений правили одну строку 20 тыс. раз и не укладывались в 5 с (CO2)
   perform 1 from public.chats where id = p_chat for update;
@@ -1984,6 +1986,7 @@ create or replace function public.api_pre_request() returns void
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare ok boolean := true; who text; n int; got boolean := false; h json;
 begin
+  perform pg_advisory_xact_lock_shared(hashtext('aac_setup'));   -- ворота установки: первым, до любой таблицы (schema.sql, начало)
   begin ok := coalesce(public.sess_ok(), true); exception when others then ok := true; end;
   if not ok then raise exception 'session_revoked' using errcode = 'PT401', hint = public.sess_why(); end if;
   begin

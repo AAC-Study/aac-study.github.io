@@ -15,6 +15,14 @@ begin
      and (ns.nspname = 'public' or (ns.nspname, c.relname) in (('auth', 'users'), ('auth', 'mfa_factors'), ('auth', 'sessions'), ('auth', 'refresh_tokens'),
                                                                ('storage', 'objects'), ('storage', 'buckets')));
   if ts is null then return; end if;   -- новая база: менять ещё нечего
+  -- сначала «ворота»: каждый запрос сайта берёт их на входе (api_pre_request), до любой таблицы. Ждём, пока идущие
+  -- закончатся, новые встают в очередь у ворот — таблицы освобождаются, и LOCK ниже не спорит с запросами сайта (круг 47)
+  begin
+    set local lock_timeout = '10s';
+    perform pg_advisory_xact_lock(hashtext('aac_setup'));
+  exception when lock_not_available then
+    raise exception 'setup: the site is busy, tables stayed locked by requests for 15 s. Nothing was changed: press Run again in a minute';
+  end;
   loop
     k := k + 1;
     begin
