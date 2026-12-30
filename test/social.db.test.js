@@ -2009,25 +2009,48 @@ step('round 37: drafts — 1000 keys (more than the site has) still save, 3000 i
   ok(u, "update public.drafts set data = '{\"t\":1}' where user_id = " + q(u) + " and key = 'more'");
   admin("delete from public.drafts where user_id = " + q(u));
 });
-step('round 42: links — domain shapes refused, honest text passes; SQL and site use the same rule (CG2)', function () {
-  const honest = ['Привет, как дела?', 'т.е. нужно решить задачу 3.14', 'и т.д. и т.п.', 'Ответ: 1.5 литра', 'Встреча в 12.30, ул. Ленина 5',
-    'e.g. this one, i.e. the second', 'Version 2.0 is out', 'Price is 3.99 USD', 'Open index.js and style.css', 'See App.java line 10',
-    'Загрузи отчёт.pdf и фото.jpg', 'שלום, מה שלומך?', 'המבחן ב-29.12.2026 בשעה 10.00', 'ת.ז. שלי לא כאן', 'Mr. Smith and Dr. Brown',
-    'Задача №5... подумай', 'Well...so what', '5.5кг и 2.5kg', 'a.m. or p.m.?', 'Ph.D. student in U.S.A.', 'x = a.b + c.d', 'г. Москва, т.к. рядом',
-    'Open main.py and README.md', 'cargo run main.rs', 'run.sh then lib.so', 'logo file.ai', 'compile a.cc', 'It is done.so what', 'hi.my friend', 'ok.it works', 'so.in the end', 'запусти test.ts и app.go'];
-  const links = ['youtu.be/x', 'vk.cc/abc', 'смотри shop.de/x', 'example.ua', 'сайт.рф', 'site.su', 'best.online', 'cool.top', 'my.site', 'abc.xyz',
-    't.me/channel', 'bit.ly/3ab', 'goo.gl/x', 'amazon.com', 'mail.ru', 'google.co.il', 'http://x', 'www.x', 'visit EXAMPLE.COM now', 'Смотри ТУТ.РФ',
-    'сайт.рус', 'bar.dev/page?x=1', 'site.ישראל', '(aac.io)', 'youtu.be/x', 't.me/x', 'bit.do/x', 'vk.cc/abc', 'cool.ai/tool', 'x.so/a', 'me@mail.ru'];
-  const sqlHas = (t) => admin('select public.sc_has_link(' + q(t) + ')') === 't';
+step('round 43: links — everyday code passes, link shapes and disguised links refused; SQL == site on lists and random strings (CI4–CI6)', function () {
+  const honest = ['this.name = name;', 'В Main.java: this.name = name;', 'select s.id, u.email from users u', 'if (user.id == 5)', 'print(user.name)',
+    'app.run()', 'date.today()', 'Stack.top()', 'Align.center', 'df.gt(0)', 'a.ne(b)', 'x.lt(y)', 'dt.tz', 'self.page', 'BigInteger.ONE',
+    'model.pt', 'kernel.cu', 'top.sv', 'main.tf', 'player.gd', 'project.pro', 'Code.gs', 'import java.io.*;', 'java.net.URL', 'logging.info(x)',
+    'ASP.NET', 'Socket.IO', 'org.junit.Test', 'import com.google.gson.Gson;', 'button.click()', 'this.store.state', 'Open main.py and README.md',
+    'run.sh then lib.so', 'compile a.cc', 'It is done.so what', 'hi.my friend', 'т.е. нужно решить задачу 3.14', 'и т.д. и т.п.', 'Ответ: 1.5 литра',
+    'Встреча в 12.30', 'e.g. this one, i.e. the second', 'Version 2.0.1 is out', 'שלום, מה שלומך?', 'המבחן ב-29.12.2026', 'ת.ז. שלי',
+    'Mr. Smith and Dr. Brown', 'console.log(arr.length)', 'Math.max(a, b)', 'System.out.println(x)', 'np.array([1, 2])', 'list.sort(key=len)',
+    'response.json()', 'obj.toString()', 'Загрузи отчёт.pdf и фото.jpg', 'запусти test.ts и app.go', 'x = a.b + c.d', 'rect.top / 2', 'user.email',
+    'awww so cute', 'www.\u0085x'];
+  const links = ['youtu.be/x', 'vk.cc/abc', 'shop.de', 'смотри shop.de/x', 'сайт.рф', 'site.su', 'best.online', 'cool.site', 'abc.xyz', 't.me/channel',
+    'bit.ly/3ab', 'goo.gl/x', 'amazon.com', 'mail.ru', 'google.co.il', 'http://x', 'https://a.b', 'www.x', 'visit EXAMPLE.COM now', 'Смотри ТУТ.РФ',
+    'сайт.рус', 'bar.dev/page?x=1', 'site.ישראל', 'docs.python.org/3', 'aac.io/x', 'me@mail.ru', 'exa\u200bmple.com', 'soft\u00adhyphen.com',
+    'full\uff0ewidth.com', 'ideo\u3002com', 'half\uff61ru', '\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25\uff0e\uff23\uff2f\uff2d', 'ip 192.168.0.1', 'go to 10.0.0.1/admin',
+    'xn--80ak6aa92e.com', 'пример.xn--p1ai', 'word\u2060joiner.ru', 'tag' + String.fromCodePoint(0xE0041) + 's.com', 'www.x\u0085y', 'bit.do/x'];
   const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'js', 'social.js'), 'utf8');
-  const RE = eval(src.match(/var LINK_RE = (\/.*\/i);/)[1]);
-  honest.forEach((t) => { assert.ok(!sqlHas(t), 'SQL: honest text refused: ' + t); assert.ok(!RE.test(t), 'site: honest text refused: ' + t); });
-  links.forEach((t) => { assert.ok(sqlHas(t), 'SQL: link passed: ' + t); assert.ok(RE.test(t), 'site: link passed: ' + t); });
-  // тот же список зон в двух местах
-  const lists = (x) => (x.match(/\((?:\?:)?((?:[^()|\\]+\|){20,}[^()|\\]+)\)/g) || []).map((y) => y.replace(/^\((\?:)?|\)$/g, ''));
-  const zs = lists(admin("select prosrc from pg_proc where proname = 'sc_has_link'"));
-  assert.ok(zs.length === 2, 'two zone lists (plain, path-only): ' + zs.length);
-  assert.deepStrictEqual(lists(src.match(/var LINK_RE = (\/.*\/i);/)[1]), zs, 'same zone lists');
+  const rule = src.slice(src.indexOf('/* link-rule'), src.indexOf('/* /link-rule */'));
+  const has = new Function(rule + '\nreturn function (t) { return !!t && LINK_RE.test(linkNorm(t)); };')();
+  const lit = (t) => "'" + t.replace(/'/g, "''") + "'";
+  const sqlAll = (list) => {
+    let out = '';
+    for (let i = 0; i < list.length; i += 400) {
+      out += psql(['-d', DB], "select string_agg(case when public.sc_has_link(x) then '1' else '0' end, '' order by i) from unnest(array[" +
+        list.slice(i, i + 400).map(lit).join(',') + "]::text[]) with ordinality t(x, i)").trim();
+    }
+    return out;
+  };
+  const hs = sqlAll(honest), ls = sqlAll(links);
+  honest.forEach((t, i) => { assert.strictEqual(hs[i], '0', 'SQL: honest text refused: ' + JSON.stringify(t)); assert.ok(!has(t), 'site: honest text refused: ' + JSON.stringify(t)); });
+  links.forEach((t, i) => { assert.strictEqual(ls[i], '1', 'SQL: link passed: ' + JSON.stringify(t)); assert.ok(has(t), 'site: link passed: ' + JSON.stringify(t)); });
+  // один и тот же шаблон: в JS только (?: и \/
+  const sqlPat = admin("select prosrc from pg_proc where proname = 'sc_has_link'").match(/~ '(.*)', false\)/)[1];
+  assert.strictEqual(src.match(/var LINK_RE = \/(.*)\/;/)[1].replace(/\(\?:/g, '(').replace(/\\\//g, '/'), sqlPat, 'same pattern');
+  // случайные строки из «опасных» кусков: база и сайт отвечают одинаково
+  const parts = ['a', 'b', 'x', 'm', 'e', 'c', 'o', 'r', 'u', 'i', 'n', 'd', '.', '.', '/', ' ', 'www.', 'http://', 'com', 'ru', 'io', 'me', 'be', 'de',
+    '1', '2', '5', '0', '9', 'т', 'р', 'ф', 'ש', '\u200b', '\uff0e', '\u3002', 'A', 'Z', 'xn--', '-', '_', '@', ':', '\u0085', '\u00a0', '\u2028', '\u00ad'];
+  let seed = 43; const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const fz = Array.from({ length: 3000 }, () => Array.from({ length: 1 + rnd(12) }, () => parts[rnd(parts.length)]).join(''));
+  const fs = sqlAll(fz); let diff = [];
+  fz.forEach((t, i) => { if ((fs[i] === '1') !== has(t)) diff.push(JSON.stringify(t) + ' sql=' + fs[i]); });
+  assert.deepStrictEqual(diff.slice(0, 10), [], 'SQL and site disagree on ' + diff.length + ' of ' + fz.length);
+  assert.ok(fs.indexOf('1') >= 0 && fs.indexOf('0') >= 0, 'fuzz hits both answers');
   // в группе без ссылок: и новое сообщение, и правка
   const o = newUser('R42 l'), m = newUser('R42 lm'); befriend(o, m); admin("delete from public.sc_rate where kind in ('group', 'msg')");
   const g = ok(o, rpc('sc_create_group', "'R42l', array[" + q(m) + "]::uuid[]"));

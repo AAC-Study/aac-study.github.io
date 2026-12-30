@@ -61,8 +61,14 @@
 
   var STICKERS = ['🦊', '🐼', '🐸', '🐙', '🦄', '🐝', '🌵', '🍩', '☕', '📚', '🧠', '💡', '🚀', '🎉', '🔥', '💯', '👏', '😴', '🤯', '🫡'];
   var REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '🙏', '👀'];
-  // как public.sc_has_link в social.sql (тот же список зон): shop.de, сайт.рф, youtu.be/x — ссылки; 1.5, т.е., main.py — нет (CG2)
-  var LINK_RE = /(https?:\/\/|www\.)\S+|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:(?:agency|app|art|biz|blog|center|cloud|club|com|design|dev|digital|edu|email|fun|games|gov|help|icu|info|ink|int|life|link|live|lol|media|mil|mobi|moe|name|net|news|one|online|org|page|plus|pro|run|shop|site|space|store|studio|tech|today|top|vip|website|wiki|win|world|xyz|ac|ad|ae|af|ag|al|ao|aq|ar|au|aw|ax|az|ba|bb|bd|bf|bg|bh|bi|bj|bm|bn|bo|br|bs|bt|bw|bz|ca|cd|cf|cg|ch|ci|ck|cl|cm|cn|co|cr|cu|cv|cw|cx|cy|cz|de|dj|dk|dm|dz|ec|ee|eg|er|es|et|eu|fi|fj|fk|fm|fo|fr|ga|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|io|iq|ir|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|mg|mh|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|mz|na|nc|ne|nf|ng|ni|nl|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pm|pn|pr|pt|pw|qa|re|ro|ru|rw|sa|sb|sd|se|sg|si|sk|sl|sm|sn|sr|ss|st|su|sv|sx|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|tr|tt|tv|tw|tz|ua|ug|uk|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ws|ye|yt|za|zm|zw|рф|рус|укр|бел|қаз|срб|мкд|мон|орг|ком|онлайн|сайт|ישראל)(?:$|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(?:py|md|rs|sh|pl|so|cc|ps|ai|cs|in|it|is|to|at|as|by|no|do|me|us|go|my|am|be|ml|sc|mk|ts)\/)/i;
+  /* link-rule: как public.sc_link_norm и public.sc_has_link в social.sql (тест social.db сверяет), круг 43 */
+  var LINK_RE = /(https?:\/\/|www\.)[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:ac|ad|ae|af|ag|agency|ai|al|am|ao|app|aq|ar|art|as|at|au|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|biz|bj|blog|bm|bn|bo|br|bs|bt|bw|by|bz|ca|cc|cd|center|cf|cg|ch|ci|ck|cl|cloud|club|cm|cn|co|com|cr|cs|cu|cv|cw|cx|cy|cz|de|design|dev|digital|dj|dk|dm|do|dz|ec|edu|ee|eg|email|er|es|et|eu|fi|fj|fk|fm|fo|fr|fun|ga|games|gd|ge|gf|gg|gh|gi|gl|gm|gn|go|gov|gp|gq|gr|gs|gt|gu|gw|gy|help|hk|hm|hn|hr|ht|hu|icu|id|ie|il|im|in|info|ink|int|io|iq|ir|is|it|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|life|link|live|lk|lol|lr|ls|lt|lu|lv|ly|ma|mc|md|me|media|mg|mh|mil|mk|ml|mm|mn|mo|mobi|moe|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|name|nc|ne|net|news|nf|ng|ni|nl|no|np|nr|nu|nz|om|one|online|org|pa|page|pe|pf|pg|ph|pk|pl|plus|pm|pn|pr|pro|ps|pt|pw|py|qa|re|ro|rs|ru|run|rw|sa|sb|sc|sd|se|sg|sh|shop|si|site|sk|sl|sm|sn|so|space|sr|ss|st|store|studio|su|sv|sx|sy|sz|tc|td|tech|tf|tg|th|tj|tk|tl|tm|tn|to|today|top|tr|ts|tt|tv|tw|tz|ua|ug|uk|us|uy|uz|va|vc|ve|vg|vi|vip|vn|vu|website|wf|wiki|win|world|ws|xyz|ye|yt|za|zm|zw|бел|ком|мкд|мон|онлайн|орг|рус|рф|сайт|срб|укр|қаз|ישראל)\/|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:com|ru|рф|рус|su|ua|укр|by|бел|kz|қаз|uz|de|fr|uk|eu|il|ישראל|онлайн|сайт|online|site|xyz|shop|club|live|bet|sbs|bond|xxx)(?:$|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:$|[^0-9.]|\.(?:[^0-9]|$))|xn--[a-z0-9-]*\.[a-z0-9]|\.xn--[a-z0-9]/;
+  function linkNorm(s) {
+    s = String(s == null ? '' : s);
+    if (s.normalize) s = s.normalize('NFKC');
+    return s.replace(/[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8]+/g, '').replace(/[\uDB40-\uDB43][\uDC00-\uDFFF]/g, '').replace(/\u3002/g, '.').toLowerCase();
+  }
+  /* /link-rule */
   var MAX_GROUP = 50;
 
   /* =====================================================================
@@ -105,7 +111,7 @@
     }
     return false;
   }
-  function hasLink(text) { return !!text && LINK_RE.test(String(text)); }
+  function hasLink(text) { return !!text && LINK_RE.test(linkNorm(text)); }
   function cleanWords(list) {
     var seen = {}, out = [];
     (list || []).forEach(function (w) {
