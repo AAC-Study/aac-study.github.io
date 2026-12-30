@@ -181,16 +181,13 @@ drop policy if exists "marks: own" on public.user_marks;
 create policy "marks: own" on public.user_marks for select to authenticated using (owner_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "notif: own read" on public.sc_notifications;
 create policy "notif: own read" on public.sc_notifications for select to authenticated using (user_id = auth.uid() and (select public.me_ok()));
+-- менять и удалять уведомления напрямую нельзя: ни старый, ни новый сайт так не делает, «прочитано» — sc_notif_seen (круг 52, DA2)
 drop policy if exists "notif: own seen" on public.sc_notifications;
-create policy "notif: own seen" on public.sc_notifications for update to authenticated
-  using (user_id = auth.uid()) with check (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "notif: own delete" on public.sc_notifications;
-create policy "notif: own delete" on public.sc_notifications for delete to authenticated using (user_id = auth.uid());
 
 -- писать напрямую нельзя: только функции ниже (security definer)
 revoke insert, update, delete on public.friend_requests, public.friendships, public.user_marks from anon, authenticated;
-revoke insert, update on public.sc_notifications from anon, authenticated;
-grant update (seen) on public.sc_notifications to authenticated;
+revoke insert, update, delete on public.sc_notifications from anon, authenticated;
 revoke all on public.sc_style_levels from anon;
 revoke insert, update, delete on public.sc_style_levels from authenticated;
 
@@ -1126,10 +1123,13 @@ $$;
 
 create or replace function public.sc_mute(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
-  select public.sc_rate_take('mute', 20, 2);   -- CZ4: до записи прочтений
+  -- то же значение ещё раз — ни записи, ни жетона (круг 52)
+  select public.sc_rate_take('mute', 20, 2)
+    where not exists(select 1 from public.chat_reads where chat_id = p_chat and user_id = auth.uid() and muted = coalesce(p_on, true));
   insert into public.chat_reads(chat_id, user_id, muted)   -- в закрытой таблице: другим не видно (BH1)
     select p_chat, auth.uid(), coalesce(p_on, true)
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
+      and not exists(select 1 from public.chat_reads where chat_id = p_chat and user_id = auth.uid() and muted = coalesce(p_on, true))
   on conflict (chat_id, user_id) do update set muted = excluded.muted;
 $$;
 -- свой «без звука» для шапки чата (BH1)
@@ -1150,17 +1150,23 @@ $$;
 
 -- время — только в chat_reads, у всех (BE3)
 create or replace function public.sc_here(p_chat uuid, p_on boolean) returns void
-language sql security definer set search_path = public, pg_temp as $$
-  select public.sc_rate_take('here', 30, 1);   -- CZ4: до записи прочтений
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  -- «ушёл» — без предела (отказ держал бы пуши выключенными до 25 с, DA1); уже снято — ничего не пишем
+  if not coalesce(p_on, true) then
+    update public.chat_reads set here_at = null where chat_id = p_chat and user_id = auth.uid() and here_at is not null;
+    return;
+  end if;
+  perform public.sc_rate_take('here', 120, 0.5);   -- 2 чата в секунду минуту подряд — ещё не предел
   insert into public.chat_reads(chat_id, user_id, here_at)
-    select p_chat, auth.uid(), case when coalesce(p_on, true) then now() end
+    select p_chat, auth.uid(), now()
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
   on conflict (chat_id, user_id) do update set here_at = excluded.here_at;
-$$;
+end $$;
 
 create or replace function public.sc_mark_read(p_chat uuid) returns void
 language sql security definer set search_path = public, pg_temp as $$
-  select public.sc_rate_take('read', 30, 1);   -- CZ4: до записи прочтений
+  select public.sc_rate_take('read', 120, 0.5);   -- CZ4; как у sc_here: быстрый переход по чатам не упирается (DA1)
   insert into public.chat_reads(chat_id, user_id, last_read_at)
     select p_chat, auth.uid(), now()
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
@@ -1351,6 +1357,7 @@ create or replace function public.sc_member_action(p_chat uuid, p_user uuid, p_a
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); a public.chat_members; t public.chat_members; ok boolean; until_at timestamptz;
 begin
+  perform public.sc_rate_take('gact', 30, 2);   -- любое действие с участником; до любых замков — свой вид жетона (круг 52)
   perform public.sc_need_member(p_chat);   -- BN3
   -- срок — текстом и проверяем сами: «not-a-date» в параметре timestamptz давал сырую ошибку базы (круг 8)
   if p_until is not null then
@@ -1450,6 +1457,7 @@ create or replace function public.sc_group_delete(p_chat uuid) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('gdel', 10, 6);   -- до любых замков (круг 52)
   perform public.sc_need_member(p_chat);   -- BN3
   if not exists(select 1 from public.chat_members m join public.chats c on c.id = m.chat_id
       where m.chat_id = p_chat and m.user_id = me and m.role = 'owner' and c.kind = 'group') then
@@ -1586,6 +1594,10 @@ create or replace function public.sc_delete_message(p_msg bigint) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); mm public.messages;
 begin
+  -- уже удалено — ничего не пишем; иначе — жетон до любых замков (круг 52)
+  if exists(select 1 from public.messages m where m.id = p_msg and m.deleted
+            and exists(select 1 from public.chat_members k where k.chat_id = m.chat_id and k.user_id = me)) then return; end if;
+  perform public.sc_rate_take('msgdel', 30, 1);
   -- порядок как у правки: строка сообщения → строка чата → лимиты (иначе sc_quota раньше чата — deadlock с отправкой, CM2)
   select * into mm from public.messages where id = p_msg for no key update;
   if mm.id is null or not exists(select 1 from public.chat_members where chat_id = mm.chat_id and user_id = me) then
@@ -2188,6 +2200,30 @@ begin
     execute format('create trigger zz_store_same before update on public.%I for each row execute function public.zz_store_same()', x[1]);
     execute format('create trigger zz_store_acct after insert or update or delete on public.%I for each row execute function public.zz_store_acct(%L)', x[1], x[2]);
   end loop;
+end $t$;
+-- ---------- предел частоты на прямую запись в таблицы (круг 52, DA2) ----------
+-- Один жетон на запрос (на оператор, до любых замков строк), свой вид на таблицу. Записи изнутри функций сайта
+-- (/rpc/…, у них свои пределы) и из других триггеров не считаем. Upsert черновика — один жетон, а не два
+create or replace function public.sc_write_rate() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  if auth.uid() is null or public.is_service() or pg_trigger_depth() > 1
+     or coalesce(current_setting('request.path', true), '') like '/rpc/%'
+     or (tg_op = 'UPDATE' and coalesce(current_setting('request.method', true), '') = 'POST') then return null; end if;
+  perform public.sc_rate_take('w_' || tg_table_name, tg_argv[0]::real, tg_argv[1]::real);
+  return null;
+end $$;
+do $t$
+declare x text[];
+begin
+  foreach x slice 1 in array array[['drafts', 'insert or update or delete', '120', '0.5'], ['hw_done', 'insert or delete', '60', '1'],
+                                   ['profiles', 'update', '60', '1'], ['issues', 'insert or update or delete', '60', '1']] loop
+    execute format('drop trigger if exists sc_write_rate on public.%I', x[1]);
+    execute format('create trigger sc_write_rate before %s on public.%I for each statement execute function public.sc_write_rate(%L, %L)', x[2], x[1], x[3], x[4]);
+  end loop;
+  -- отметка «решено» ещё раз — без записи (у остальных таблиц это делает zz_store_same выше)
+  drop trigger if exists zz_store_same on public.issues;
+  create trigger zz_store_same before update on public.issues for each row execute function public.zz_store_same();
 end $t$;
 -- счётчик по факту (каждый запуск setup — заново, так он не «уплывает»)
 insert into public.sc_quota(user_id, kind, n, win)

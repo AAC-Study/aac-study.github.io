@@ -698,7 +698,8 @@ declare c text := trim(coalesce(p_code, ''));
 begin
   if not public.is_admin() then raise exception 'not_admin'; end if;
   if char_length(c) < 6 or char_length(c) > 64 then raise exception 'bad_invite'; end if;
-  update public.app_secrets set value = c where key = 'invite_code';
+  perform public.sc_rate_take('admin', 30, 1);   -- запись админа — тоже с пределом (круг 52; функция — в social.sql)
+  update public.app_secrets set value = c where key = 'invite_code' and value is distinct from c;
 end $$;
 
 -- Бан: человек больше не может войти (Supabase Auth: banned_until), его вход на всех устройствах сбрасывается,
@@ -711,6 +712,7 @@ begin
   if p_user = auth.uid() then raise exception 'ban_self'; end if;
   if exists(select 1 from public.profiles where id = p_user and role = 'admin') then raise exception 'ban_admin'; end if;
   if not exists(select 1 from public.profiles where id = p_user) then raise exception 'not_found'; end if;   -- повторный бан ничего не пишет (BC2)
+  perform public.sc_rate_take('admin', 30, 1);   -- круг 52
   update public.profiles set banned = on_ where id = p_user;
   if on_ then delete from public.push_subs where user_id = p_user; end if;
   begin

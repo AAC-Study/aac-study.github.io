@@ -15,6 +15,7 @@ async function call(method, path, body, tok) {
 }
 let passed = 0, failed = 0;
 async function step(name, fn) {
+  sql("delete from public.sc_rate where kind = 'push_sub'");   // у каждой проверки — свой запас записей (предел — в последней)
   try { await fn(); passed++; console.log('  ok   ' + name); }
   catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').slice(0, 4).join('\n       ')); }
 }
@@ -103,6 +104,12 @@ async function step(name, fn) {
       }
       for (const k of [flip, kA + '=', Buffer.from(kA, 'base64url').toString('base64')]) { const r = await save(B, 'copy2', 'ru', null, k); assert.strictEqual(r.s, 409, 'same bytes: ' + k.slice(-6) + ' ' + JSON.stringify(r.j)); }
       assert.ok(rows(B).indexOf(ep('bad')) < 0 && rows(B).indexOf(ep('copy2')) < 0, rows(B));
+    });
+    await step('a flood of saves and removes is refused with 429 before any write; normal use (20 in a row) passes (round 52)', async () => {
+      const codes = [];
+      for (let i = 0; i < 22; i++) codes.push((await (i % 2 ? save(B, 'fl') : call('POST', '/functions/v1/push', { action: 'remove', endpoint: ep('fl') }, B.tok))).s);
+      assert.deepStrictEqual(codes.slice(0, 20).filter((c) => c !== 200), [], JSON.stringify(codes));
+      assert.deepStrictEqual(codes.slice(20), [429, 429], JSON.stringify(codes));
     });
   } finally {
     for (const id of made) await call('DELETE', '/auth/v1/admin/users/' + id, null, SK);

@@ -17,7 +17,7 @@ begin
   -- новые триггеры: регистрация/подтверждение по-новому, пределы места, перехват ошибок — старый сайт их не знает
   for r in select t.tgname, t.tgrelid::regclass tb from pg_trigger t join pg_class c on c.oid = t.tgrelid
            where not t.tgisinternal and (
-             (c.relnamespace = 'public'::regnamespace and t.tgname in ('zz_store_acct', 'zz_store_same', 'zzz_k4_row', 'sc_members_restr', 'sc_profiles_role', 'sc_chats_ban_fold', 'drafts_srv_time'))
+             (c.relnamespace = 'public'::regnamespace and t.tgname in ('zz_store_acct', 'zz_store_same', 'zzz_k4_row', 'sc_members_restr', 'sc_profiles_role', 'sc_chats_ban_fold', 'drafts_srv_time', 'sc_write_rate'))
              or (t.tgrelid = 'auth.users'::regclass and t.tgname in ('signup_guard', 'meta_cap', 'on_auth_user_confirmed', 'pass_cooldown_end'))
              or (t.tgrelid = 'storage.objects'::regclass and t.tgname = 'aac_storage_quota')) loop
     execute format('drop trigger if exists %I on %s', r.tgname, r.tb);

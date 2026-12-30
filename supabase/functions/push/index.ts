@@ -434,6 +434,8 @@ Deno.serve(async (req) => {
       if (!canonEndpoint(s.endpoint)) return json({ error: "bad subscription" }, 400);
       const p256dh = await keyCanon(s.keys.p256dh, 65), auth = await keyCanon(s.keys.auth, 16);
       if (!p256dh || !auth) return json({ error: "bad subscription" }, 400);
+      // запись подписки — с пределом на человека, до чтений и записей базы (круг 52, DA2)
+      if (!(await budget(uid, "push_sub", 20, 6))) return json({ error: "too often" }, 429);
       const alias = fcmAliases(s.endpoint);
       if (alias.length) {
         const same = await db(`push_subs?endpoint=in.(${encodeURIComponent(alias.map((a) => `"${a}"`).join(","))})&select=user_id,endpoint`);
@@ -469,6 +471,7 @@ Deno.serve(async (req) => {
       return json({ ok: true });
     }
     if (action === "remove") {
+      if (!(await budget(uid, "push_sub", 20, 6))) return json({ error: "too often" }, 429);   // круг 52
       await db(`push_subs?endpoint=eq.${encodeURIComponent(normEndpoint(String(body.endpoint || "")))}&user_id=eq.${uid}`, { method: "DELETE" });
       return json({ ok: true });
     }

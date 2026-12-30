@@ -1048,7 +1048,9 @@ step('J1 an old row with a 3.9 KB media_path does not stop setup; new media_path
   fails(R3.x, "insert into public.messages(chat_id, kind, media_path) values (" + q(g) + ", 'file', " + q(g + '/' + R3.x + '/' + 'b'.repeat(1100)) + ")", 'sc_err_generic');
 });
 step('J3 no MAINTAIN for site roles; anon has no sequence rights', function () {
-  assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and has_table_privilege('authenticated', c.oid, 'MAINTAIN')"), '0');
+  // PostgreSQL до 17 права MAINTAIN не знает — там и проверять нечего, как в setup (DB3)
+  if (+admin("select current_setting('server_version_num')") >= 170000)
+    assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r','p') and has_table_privilege('authenticated', c.oid, 'MAINTAIN')"), '0');
   assert.strictEqual(admin("select count(*) from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'S' and (has_sequence_privilege('anon', c.oid, 'USAGE') or has_sequence_privilege('anon', c.oid, 'SELECT') or has_sequence_privilege('anon', c.oid, 'UPDATE'))"), '0');
 });
 step('M1 support chats follow the site role: demoted admin leaves them (keeps his own), new admin joins all; setup fixes old state', function () {
@@ -2471,8 +2473,8 @@ step('round 51: light rate limits on every write RPC (CZ4): normal use passes, a
   const dm = ok(o, rpc('sc_open_direct', q(f)));
   // одним запросом много раз подряд — как поток вызовов
   const many = (call, n) => as(o, 'do $$ begin for i in 1..' + n + ' loop perform ' + call + '; end loop; end $$');
-  for (const [call, n] of [["public.sc_mark_read(" + q(dm) + ")", 30], ["public.sc_here(" + q(dm) + ", true)", 30], ["public.sc_mute(" + q(dm) + ", true)", 20],
-                           ["public.sc_pin_user(" + q(f) + ", true)", 20]]) {
+  // sc_here и sc_mark_read — шире, см. круг 52; «без звука» — то же значение бесплатно, поэтому чередуем
+  for (const [call, n] of [["public.sc_mute(" + q(dm) + ", i % 2 = 0)", 20], ["public.sc_pin_user(" + q(f) + ", true)", 20]]) {
     admin('delete from public.sc_rate');
     assert.ok(many(call, n).ok, 'burst of ' + n + ' passes: ' + call);
     const r = many(call, 5);
@@ -2483,6 +2485,106 @@ step('round 51: light rate limits on every write RPC (CZ4): normal use passes, a
   assert.ok(/sc_err_rate/.test(many("public.sc_block(" + q(f) + ", false)", 5).err || ''), 'block flood');
   admin('delete from public.sc_rate');
   assert.ok(/sc_err_rate/.test(many("public.sc_friend_cancel(" + q(f) + ")", 25).err || ''), 'friend op flood');
+});
+step('round 52: every write path of a signed-in user is listed — limited, or unlimited with a reason (meta, DA2)', function () {
+  // функции сайта, что пишут (volatile), и права на запись в таблицы. Новый путь без строки здесь — тест падает
+  const FN = {
+    'award(text,text,integer)': 'rate', 'admin_invite_set(text)': 'rate', 'admin_ban(uuid,boolean)': 'rate',
+    'report_issue_guest(jsonb)': 'counts: 5 an hour per page, 30 guest reports an hour, 60 open',
+    'sc_friend_accept(uuid)': 'rate', 'sc_friend_request(uuid)': 'rate', 'sc_friend_cancel(uuid)': 'rate', 'sc_friend_decline(uuid)': 'rate',
+    'sc_friend_remove(uuid)': 'rate', 'sc_friend_restore(uuid)': 'rate', 'sc_block(uuid,boolean)': 'rate', 'sc_pin_user(uuid,boolean)': 'rate',
+    'sc_mute(uuid,boolean)': 'rate', 'sc_here(uuid,boolean)': 'rate', 'sc_mark_read(uuid)': 'rate', 'sc_open_direct(uuid)': 'rate',
+    'sc_support_open()': 'rate', 'sc_create_group(text,uuid[])': 'rate', 'sc_group_add(uuid,uuid[])': 'rate', 'sc_leave(uuid)': 'rate',
+    'sc_group_delete(uuid)': 'rate', 'sc_group_update(uuid,jsonb)': 'rate', 'sc_pin_message(uuid,bigint)': 'rate',
+    'sc_delete_message(bigint)': 'rate', 'sc_react(bigint,text)': 'rate', 'sc_presence(uuid[])': 'rate',
+    'sc_member_action(uuid,uuid,text,text,jsonb)': 'rate',
+    'sc_notif_seen()': 'writes only unseen rows: a repeat changes nothing',
+    'sc_seen()': 'writes at most once in 40 s',
+    'api_pre_request()': 'writes no rows (request gate, advisory locks only)'
+  };
+  const fns = admin("select p.oid::regprocedure::text || '|' || (p.prosrc ~ 'sc_rate_take\\(') from pg_proc p where p.pronamespace = 'public'::regnamespace and p.provolatile = 'v'" +
+    " and p.prorettype <> 'trigger'::regtype and has_function_privilege('authenticated', p.oid, 'execute')").split('\n').filter(Boolean);
+  for (const row of fns) {
+    const [f, rate] = row.split('|');
+    assert.ok(FN[f.replace(/^public\./, '')], 'write function without a limit entry: ' + f);
+    if (FN[f.replace(/^public\./, '')] === 'rate') assert.strictEqual(rate, 'true', 'listed as limited but takes no token: ' + f);
+  }
+  assert.strictEqual(fns.length, Object.keys(FN).length, 'listed functions that are gone: ' + Object.keys(FN).filter((f) => !fns.some((r) => r.split('|')[0].replace(/^public\./, '') === f)));
+  // таблицы: table|op — «w» = общий триггер sc_write_rate на эту операцию, «msg» — свой предел в триггерах сообщений
+  const TB = { 'drafts|INSERT': 'w', 'drafts|UPDATE': 'w', 'drafts|DELETE': 'w', 'hw_done|INSERT': 'w', 'hw_done|DELETE': 'w',
+    'issues|INSERT': 'w', 'issues|UPDATE': 'w', 'issues|DELETE': 'w', 'profiles|UPDATE': 'w', 'messages|INSERT': 'msg', 'messages|UPDATE': 'msg' };
+  const tbs = admin("select c.relname || '|' || pr || '|' || exists(select 1 from pg_trigger t where t.tgrelid = c.oid and t.tgname = 'sc_write_rate' and pg_get_triggerdef(t.oid) ~ (' ' || pr || ' '))" +
+    " from pg_class c cross join unnest(array['INSERT','UPDATE','DELETE']) pr where c.relnamespace in ('public'::regnamespace) and c.relkind in ('r','p','v')" +
+    " and (has_table_privilege('authenticated', c.oid, pr) or (pr <> 'DELETE' and has_any_column_privilege('authenticated', c.oid, pr)))").split('\n').filter(Boolean);
+  for (const row of tbs) {
+    const [t, op, trig] = row.split('|'), k = t + '|' + op;
+    assert.ok(TB[k], 'table write without a limit entry: ' + k);
+    if (TB[k] === 'w') assert.strictEqual(trig, 'true', 'no sc_write_rate trigger for ' + k);
+  }
+  assert.strictEqual(tbs.length, Object.keys(TB).length, 'listed table writes that are gone');
+  assert.ok(/sc_rate_take\('msg'/.test(admin("select prosrc from pg_proc where proname = 'sc_msg_before_insert'")) && /sc_rate_take\('edit'/.test(admin("select prosrc from pg_proc where proname = 'sc_msg_before_update'")));
+});
+step('round 52: floods of each new limit are refused; leaving a chat (here off), same values and deleted messages cost nothing (DA1, DA2)', function () {
+  const o = newUser('Fl own'), f = newUser('Fl fr'), ad = newUser('Fl adm'); befriend(o, f);
+  admin("update public.profiles set role = 'admin' where id = " + q(ad));
+  const dm = ok(o, rpc('sc_open_direct', q(f)));
+  const many = (u, body, n) => as(u, 'do $$ begin for i in 1..' + n + ' loop ' + body + '; end loop; end $$');
+  const refusedAfter = (u, body, n, what) => {
+    admin('delete from public.sc_rate');
+    const r1 = many(u, body, n); assert.ok(r1.ok, 'burst of ' + n + ' passes: ' + what + ' ' + (r1.err || ''));
+    const r2 = many(u, body, 3); assert.ok(!r2.ok && /sc_err_rate/.test(r2.err), 'then refused: ' + what + ' ' + (r2.err || 'ok'));
+  };
+  // «ушёл из чата» — никогда не отказ; «я тут» — 120 подряд, и даже после отказа «ушёл» проходит
+  admin('delete from public.sc_rate');
+  assert.ok(many(o, 'perform public.sc_here(' + q(dm) + ', false)', 500).ok, 'here off is never limited');
+  refusedAfter(o, 'perform public.sc_here(' + q(dm) + ', true)', 120, 'here on');
+  assert.ok(as(o, rpc('sc_here', q(dm) + ', false')).ok, 'here off after the limit');
+  assert.strictEqual(admin('select here_at is null from public.chat_reads where chat_id = ' + q(dm) + ' and user_id = ' + q(o)), 't');
+  refusedAfter(o, 'perform public.sc_mark_read(' + q(dm) + ')', 120, 'mark_read');
+  // то же значение «без звука» — ни жетона, ни записи
+  admin('delete from public.sc_rate'); ok(o, rpc('sc_mute', q(dm) + ', true'));
+  assert.ok(many(o, 'perform public.sc_mute(' + q(dm) + ', true)', 200).ok, 'same mute is free');
+  // группа: любое действие с участником
+  const R = 'set session_replication_role = replica; ';
+  const g = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', 'Fl g', " + q(o) + ") returning id").split('\n').pop();
+  admin(R + 'insert into public.chat_members(chat_id, user_id, role) values (' + q(g) + ', ' + q(o) + ", 'owner'), (" + q(g) + ', ' + q(f) + ", 'member')");
+  refusedAfter(o, 'perform public.sc_member_action(' + q(g) + ', ' + q(f) + ", 'unrestrict')", 30, 'member action');
+  // удаление сообщения: уже удалённое — бесплатно; поток настоящих удалений — отказ
+  const ids = admin(R + 'insert into public.messages(chat_id, sender_id, body) select ' + q(g) + ', ' + q(o) + ", 'm' || i from generate_series(1, 40) i returning id").split('\n').filter(Boolean);
+  admin('delete from public.sc_rate'); ok(o, rpc('sc_delete_message', ids[0]));
+  assert.ok(many(o, 'perform public.sc_delete_message(' + ids[0] + ')', 300).ok, 'deleting a deleted message is free');
+  assert.strictEqual(admin("select count(*) from public.sc_rate where kind = 'msgdel'"), '1');
+  admin('delete from public.sc_rate');
+  const del = as(o, 'do $$ begin ' + ids.slice(1).map((i) => 'perform public.sc_delete_message(' + i + ');').join(' ') + ' end $$');
+  assert.ok(!del.ok && /sc_err_rate/.test(del.err), 'message delete flood: ' + (del.err || 'ok'));
+  // удаление групп подряд
+  const gs = []; for (let i = 0; i < 12; i++) {
+    const x = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', 'Fl d', " + q(o) + ') returning id').split('\n').pop();
+    admin(R + 'insert into public.chat_members(chat_id, user_id, role) values (' + q(x) + ', ' + q(o) + ", 'owner')"); gs.push(x);
+  }
+  admin('delete from public.sc_rate');
+  const gd = as(o, 'do $$ begin ' + gs.map((x) => 'perform public.sc_group_delete(' + q(x) + ');').join(' ') + ' end $$');
+  assert.ok(!gd.ok && /sc_err_rate/.test(gd.err), 'group delete flood: ' + (gd.err || 'ok'));
+  // запись админа
+  refusedAfter(ad, "perform public.admin_ban(" + q(f) + ", false)", 30, 'admin_ban');
+  refusedAfter(ad, "perform public.admin_invite_set('TEST-' || i)", 30, 'admin_invite_set');
+  admin("update public.app_secrets set value = 'TEST' where key = 'invite_code'");
+  // прямая запись в таблицы — один жетон на запрос
+  admin("insert into public.hw_items(id) select 'fl-' || i from generate_series(1, 70) i on conflict do nothing");
+  admin('delete from public.sc_rate');
+  assert.ok(many(o, "insert into public.hw_done(hw_id) values ('fl-' || i)", 60).ok, 'ticks pass');
+  assert.ok(/sc_err_rate/.test(many(o, "delete from public.hw_done where hw_id = 'fl-' || i", 3).err || ''), 'hw_done flood');
+  ok(o, "insert into public.drafts(key, data) values ('fl', '{}')");
+  refusedAfter(o, "update public.drafts set data = jsonb_build_object('i', i) where key = 'fl'", 120, 'drafts');
+  refusedAfter(o, "update public.profiles set prefs = jsonb_build_object('i', i) where id = auth.uid()", 60, 'profiles');
+  const iss = admin("insert into public.issues(user_id, info) values (" + q(o) + ", '{\"text\":\"x\"}') returning id");
+  refusedAfter(ad, 'update public.issues set resolved = true where id = ' + iss, 60, 'issues');
+  // уведомления напрямую больше не пишутся — только sc_notif_seen
+  assert.ok(/permission denied/.test(fails(o, 'update public.sc_notifications set seen = true')));
+  assert.ok(/permission denied/.test(fails(o, 'delete from public.sc_notifications')));
+  // запись изнутри функции сайта (/rpc/…) жетон таблицы не берёт: у функции свой
+  admin('delete from public.sc_rate');
+  assert.ok(as(o, "select set_config('request.path', '/rpc/x', false) \\g /dev/null\n" + 'do $$ begin for i in 1..100 loop update public.profiles set prefs = jsonb_build_object(\'i\', i) where id = auth.uid(); end loop; end $$').ok);
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
