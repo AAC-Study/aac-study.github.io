@@ -459,8 +459,6 @@ function watchErrors(page, list) {
     const K = mine[0].slice(('tk_ans:' + A + ':').length);
     await page.evaluate(() => Store.auth.signOut()); await page.waitForTimeout(200);
     assert.deepStrictEqual(await ans(), [], 'sign-out removed the answer');
-    const dr = await page.evaluate(([a, k]) => JSON.parse(localStorage.getItem('tk_draft:' + a + ':' + k) || 'null'), [A, K]);
-    assert.ok(dr && !('answer' in dr), 'and from the draft too (BY1): ' + JSON.stringify(dr));
     await page.evaluate((k) => {
       localStorage.setItem('tk_ans:' + k, JSON.stringify('legacy'));
       return Store.auth.signUp({ email: 'tester2@example.com', password: 'secret1', name: 'Tester Two', invite: 'AAC2026' })

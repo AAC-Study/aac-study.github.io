@@ -23,7 +23,7 @@ const sRefused = (r) => r.s >= 400 || (r.s === 200 && Array.isArray(r.j) && r.j.
 
 (async () => {
   const N = Date.now() % 1e8, email = 'sweep' + N + '@test.local', pw = 'Sweep-pass-1';
-  const u = await call('POST', '/auth/v1/admin/users', { email, password: pw, email_confirm: true, user_metadata: { name: 'Sweep ' + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+  const u = await call('POST', '/auth/v1/admin/users', { email, password: pw, email_confirm: true, user_metadata: { name: ('Sweep ' + N).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
   assert.strictEqual(u.s, 200, JSON.stringify(u.j)); const uid = u.j.id; let vid = null;
   try {
     await call('PATCH', '/rest/v1/profiles?id=eq.' + uid, { role: 'admin' }, SK);   // и права админа должны пропасть
@@ -93,7 +93,7 @@ const sRefused = (r) => r.s >= 400 || (r.s === 200 && Array.isArray(r.j) && r.j.
     check('anon: not blocked by the session check', g.s !== 401 && /bad_report/.test(JSON.stringify(g.j)), g);
     // обычный человек (не админ), живой вход: всё, что делает сайт, по-прежнему можно
     const em2 = 'sweepb' + N + '@test.local';
-    const v = await call('POST', '/auth/v1/admin/users', { email: em2, password: pw, email_confirm: true, user_metadata: { name: 'Sweep B ' + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+    const v = await call('POST', '/auth/v1/admin/users', { email: em2, password: pw, email_confirm: true, user_metadata: { name: ('Sweep B ' + N).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
     vid = v.j.id;
     const y = (await call('POST', '/auth/v1/token?grant_type=password', { email: em2, password: pw })).j.access_token;
     const must = async (name, r, ok) => check('live user: ' + name, ok ? ok(r) : r.s >= 200 && r.s < 300, r);

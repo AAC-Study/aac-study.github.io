@@ -25,6 +25,7 @@ const OTHER = {
   too_many_drafts: 'sync.js → draft_sync_full (один раз), черновик остаётся в браузере', too_many_reports: 'store.js', bad_report: 'гость/вошедший не той дорогой — не сайт',
   report_too_big: 'отчёт режется в браузере раньше', not_found: 'нет такого (данные сайта)', bad_invite: 'admin.js → adm_invite_bad',
   ban_admin: 'админка не даёт кнопку бана админу', ban_self: 'админка не даёт кнопку бана себе', not_admin: 'админские RPC сайт зовёт только у админа',
+  bad_name_bidi: 'store.js mapAuthErr → err_name_bidi (i18n.js)', busy: 'PT429: store.js http() молча повторяет запрос',
 };
 const missing = [];
 for (const c of raised) {

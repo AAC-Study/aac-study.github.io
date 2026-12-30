@@ -23,12 +23,12 @@ async function step(name, fn) {
   const N = Date.now() % 1e8, made = [];
   const mk = async (n) => {
     const email = 'ps' + n + N + '@test.local';
-    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Push-pass-1', email_confirm: true, user_metadata: { name: 'Ps ' + n, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Push-pass-1', email_confirm: true, user_metadata: { name: ('Ps ' + n).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
     assert.strictEqual(u.s, 200, JSON.stringify(u.j)); made.push(u.j.id);
     return { id: u.j.id, tok: (await call('POST', '/auth/v1/token?grant_type=password', { email, password: 'Push-pass-1' })).j.access_token };
   };
   const ep = (k) => 'https://fcm.googleapis.com/fcm/send/ps-' + N + '-' + k;
-  const save = (who, k, lang, e) => call('POST', '/functions/v1/push', { action: 'save', sub: { endpoint: e || ep(k), keys: { p256dh: 'p' + k, auth: 'a' + k } }, lang: lang || 'ru', ua: 'test' }, who.tok);
+  const save = (who, k, lang, e, key) => call('POST', '/functions/v1/push', { action: 'save', sub: { endpoint: e || ep(k), keys: { p256dh: key || ('p' + k + N), auth: 'a' + k } }, lang: lang || 'ru', ua: 'test' }, who.tok);
   const rows = (who) => sql("select string_agg(endpoint || ':' || lang, ',' order by endpoint) from public.push_subs where user_id = '" + who.id + "'");
   try {
     const A = await mk('a'), B = await mk('b');
@@ -71,6 +71,22 @@ async function step(name, fn) {
       assert.strictEqual(rows(A), before);
       assert.strictEqual((await call('POST', '/functions/v1/push', { action: 'remove', endpoint: ep('laptop') + '#' }, A.tok)).s, 200);
       assert.ok(rows(A).indexOf(ep('laptop')) < 0 && rows(A).indexOf(ep('phone')) >= 0, rows(A));
+    });
+    await step('device key already used by someone else (any address) → 409; own key → 200; re-save and key rotation → 200 (BK3/BK4)', async () => {
+      const kA = 'p' + 'phone' + N, moz = 'https://updates.push.services.mozilla.com/wpush/v2/ps-' + N + '-copy';
+      for (const e of aliases('phone').concat([moz, ep('copy')])) { const r = await save(B, 'copy', 'ru', e, kA); assert.strictEqual(r.s, 409, e + ' ' + JSON.stringify(r.j)); }
+      for (const k of [kA + '=', kA + '==']) { const r = await save(B, 'copy', 'ru', moz, k); assert.strictEqual(r.s, 409, 'padded ' + JSON.stringify(r.j)); }
+      const std = 'ab+cd/ef' + N, url = 'ab-cd_ef' + N;   // base64 и base64url одного ключа — один ключ
+      assert.strictEqual((await save(A, 'tab', 'ru', null, std)).s, 200);
+      assert.strictEqual((await save(B, 'copy', 'ru', moz, url)).s, 409);
+      assert.strictEqual(rows(B), '', 'nothing stored for B');
+      assert.strictEqual((await save(B, 'own')).s, 200, 'own device and key');
+      assert.strictEqual((await save(A, 'phone')).s, 200, 'A re-save');
+      assert.strictEqual((await save(A, 'phone', 'ru', null, 'rot' + N)).s, 200, 'A rotates the key');
+      assert.strictEqual(sql("select p256dh from public.push_subs where endpoint = '" + ep('phone') + "'"), 'rot' + N);
+      assert.strictEqual((await save(B, 'copy', 'ru', moz, kA)).s, 200, 'the old key is free after rotation');
+      assert.strictEqual((await save(A, 'tab2', 'ru', null, std)).s, 200, 'own key under a new address');
+      assert.ok(rows(A).indexOf(ep('tab2')) >= 0 && rows(A).indexOf(ep('tab') + ':') < 0, 'one row per own key: ' + rows(A));
     });
   } finally {
     for (const id of made) await call('DELETE', '/auth/v1/admin/users/' + id, null, SK);

@@ -18,7 +18,7 @@ async function step(name, fn) {
 }
 async function mk(tag) {
   const N = Date.now() % 1e8, email = 'lsw' + tag + N + '@test.local';
-  const r = await fetch(URL + '/auth/v1/admin/users', { method: 'POST', headers: H, body: JSON.stringify({ email, password: 'Lsw-pass-12', email_confirm: true, user_metadata: { name: 'Lsw ' + tag, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }) });
+  const r = await fetch(URL + '/auth/v1/admin/users', { method: 'POST', headers: H, body: JSON.stringify({ email, password: 'Lsw-pass-12', email_confirm: true, user_metadata: { name: ('Lsw ' + tag).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }) });
   return { email, id: (await r.json()).id };
 }
 // тот же токен, но истёкший час назад (подпись локальным секретом из env)
@@ -31,8 +31,9 @@ function expired(tok, secret) {
 }
 // подписка браузера без настоящего сервиса пушей (функция push принимает адрес fcm.googleapis.com)
 const PUSH_MOCK = () => {
+  // ключ у каждой подписки свой (BK3/BK4)
   const K = '__mocksub', KEYS = { p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM', auth: 'tBHItJI5svbpez7KI4CCXg' };
-  const wrap = (ep) => ({ endpoint: ep, toJSON() { return { endpoint: ep, keys: KEYS }; }, unsubscribe() { if (localStorage.getItem(K) === ep) localStorage.removeItem(K); return Promise.resolve(true); } });
+  const wrap = (ep) => ({ endpoint: ep, toJSON() { return { endpoint: ep, keys: { p256dh: KEYS.p256dh.slice(0, -10) + ep.slice(-10), auth: KEYS.auth } }; }, unsubscribe() { if (localStorage.getItem(K) === ep) localStorage.removeItem(K); return Promise.resolve(true); } });
   const pm = { getSubscription() { const ep = localStorage.getItem(K); return Promise.resolve(ep ? wrap(ep) : null); },
     subscribe() { const ep = 'https://fcm.googleapis.com/fcm/send/lswmock-' + Math.random().toString(36).slice(2, 12); localStorage.setItem(K, ep); return Promise.resolve(wrap(ep)); } };
   const reg = { pushManager: pm, showNotification() { return Promise.resolve(); }, update() { return Promise.resolve(); }, getNotifications() { return Promise.resolve([]); } };
@@ -117,6 +118,70 @@ const sessions = (id) => Number(sql("select count(*) from auth.sessions where us
         await c2.close();
       });
     }
+    // круг 44 (CE1/CE2/CF1): обновление токена прежнего входа ещё идёт, когда вошли другим или вышли
+    const fresh = async (push) => {
+      const c3 = await b.newContext({ viewport: { width: 1280, height: 800 } });
+      await c3.grantPermissions(['notifications'], { origin: new globalThis.URL(SITE).origin });
+      await c3.route(/^(?!http:\/\/127\.0\.0\.1)/, (x) => x.abort()); if (push) await c3.addInitScript(PUSH_MOCK);
+      await c3.route('**/js/config.js*', async (x) => { const res = await x.fetch(); return x.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
+      const q = await c3.newPage(); q.on('pageerror', (e) => errs.push(e.message));
+      return { c3, q };
+    };
+    const signIn = async (q, u) => {
+      await q.goto(SITE); await q.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); }); await q.reload();
+      await q.fill('#f-email', u.email); await q.fill('#f-pass', 'Lsw-pass-12'); await q.click('form button[type=submit]'); await q.waitForSelector('.side', { timeout: 15000 });
+    };
+    const state = (q) => q.evaluate(() => ({ ls: ((JSON.parse(localStorage.getItem('sb_session')) || {}).user || {}).id || null, mem: Store.sb.uid() || null, cur: (Store.auth.current() || {}).id || null }));
+    const soon = (q) => q.evaluate(() => { const s = JSON.parse(localStorage.getItem('sb_session')); s.expires_at = Math.floor(Date.now() / 1000) + 63; localStorage.setItem('sb_session', JSON.stringify(s)); });
+    await step('link accepted while the old account is refreshing its token: the new account stays, in memory and in storage (CE1)', async () => {
+      const E = await mk('e'), F = await mk('f'); users.push(E, F);
+      const { c3, q } = await fresh(false);
+      await signIn(q, E); await soon(q); await q.reload(); await q.waitForSelector('.side');
+      let inflight = false;
+      await q.route('**/auth/v1/token?grant_type=refresh_token', async (r) => { inflight = true; await new Promise((x) => setTimeout(x, 4000)); r.continue().catch(() => {}); });
+      const gl = await (await fetch(URL + '/auth/v1/admin/generate_link', { method: 'POST', headers: H, body: JSON.stringify({ type: 'recovery', email: F.email, redirect_to: SITE }) })).json();
+      await q.goto(gl.action_link); await q.getByText('Да, это мой аккаунт').waitFor();
+      for (let i = 0; i < 80 && !inflight; i++) await q.waitForTimeout(250);
+      assert.ok(inflight, 'refresh in flight');
+      await q.getByText('Да, это мой аккаунт').click(); await q.waitForTimeout(7000);
+      assert.deepStrictEqual(await state(q), { ls: F.id, mem: F.id, cur: F.id });
+      await c3.close();
+    });
+    await step('sign-out while a token refresh is in flight: stays signed out (CE2)', async () => {
+      const E = await mk('g'); users.push(E);
+      const { c3, q } = await fresh(false);
+      await signIn(q, E); await soon(q); await q.reload(); await q.waitForSelector('.side');
+      let inflight = false;
+      await q.route('**/auth/v1/token?grant_type=refresh_token', async (r) => { inflight = true; await new Promise((x) => setTimeout(x, 3000)); r.continue().catch(() => {}); });
+      for (let i = 0; i < 80 && !inflight; i++) await q.waitForTimeout(250);
+      assert.ok(inflight, 'refresh in flight');
+      await q.evaluate(() => Store.auth.signOut()); await q.waitForTimeout(5000);
+      assert.deepStrictEqual(await state(q), { ls: null, mem: null, cur: null });
+      await q.unroute('**/auth/v1/token?grant_type=refresh_token'); await q.reload(); await q.waitForTimeout(2500);
+      assert.strictEqual(await q.evaluate(() => !!Store.auth.current()), false, 'still signed out after reload');
+      await c3.close();
+    });
+    await step('old sign-in revoked late, its push «remove» fails: the browser subscription the new account saved stays (CF1)', async () => {
+      const G = await mk('h'), K = await mk('k'); users.push(G, K);
+      const { c3, q } = await fresh(true);
+      const rows = (id) => Number(sql("select count(*) from public.push_subs where user_id = '" + id + "'"));
+      await signIn(q, G);
+      for (let i = 0; i < 40 && rows(G.id) !== 1; i++) await q.waitForTimeout(250);
+      assert.strictEqual(rows(G.id), 1, 'G push row');
+      await q.evaluate(() => { const s = JSON.parse(localStorage.getItem('sb_session')); s.expires_at = Math.floor(Date.now() / 1000) - 60; localStorage.setItem('sb_session', JSON.stringify(s)); });
+      let slow = false;
+      await q.route('**/auth/v1/token?grant_type=refresh_token', async (r) => { if (!slow) return r.abort(); await new Promise((x) => setTimeout(x, 8000)); r.abort().catch(() => {}); });
+      const gl = await (await fetch(URL + '/auth/v1/admin/generate_link', { method: 'POST', headers: H, body: JSON.stringify({ type: 'recovery', email: K.email, redirect_to: SITE }) })).json();
+      await q.goto(gl.action_link); await q.getByText('Да, это мой аккаунт').waitFor();
+      sql("delete from push_subs where user_id = '" + G.id + "'");   // старая строка ушла (по сроку); новый аккаунт запишет ту же подписку
+      sql("delete from auth.sessions where user_id = '" + G.id + "'");   // прежний вход закрыт в другом месте: его «remove» не пройдёт
+      slow = true; await q.getByText('Да, это мой аккаунт').click();
+      await q.waitForTimeout(12000);
+      const st = await q.evaluate(() => ({ sub: localStorage.getItem('__mocksub'), saved: localStorage.getItem('push_saved') }));
+      assert.ok(st.sub, 'browser still subscribed: ' + JSON.stringify(st));
+      assert.strictEqual(rows(K.id), 1, 'K push row');
+      await c3.close();
+    });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
   } finally { await b.close(); for (const u of [A, B].concat(users || [])) await fetch(URL + '/auth/v1/admin/users/' + u.id, { method: 'DELETE', headers: H }); }
   console.log('\n' + passed + ' passed, ' + failed + ' failed');

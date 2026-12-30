@@ -16,16 +16,10 @@
   }
 
   function emit() { document.dispatchEvent(new CustomEvent('userchange', { detail: Store.auth.current() })); }
-  /* вышел (кнопкой, по сроку входа, отозван) — его ответы к задачам из этого браузера убираем; рисунок и текст
-     остаются под его id, а ответ вернётся с сервера при следующем входе (BX4, BY1) */
+  /* вход ссылкой под другим аккаунтом — ответы старого (tk_ans) из этого браузера убираем (BX4) */
   function forgetAnswers(uid) {
     if (!uid) return;
-    try {
-      Object.keys(localStorage).forEach(function (k) {
-        if (k.indexOf('tk_ans:' + uid + ':') === 0) localStorage.removeItem(k);
-        else if (k.indexOf('tk_draft:' + uid + ':') === 0) { var d = U.storage.get(k, null); if (d && d.answer != null) { delete d.answer; U.storage.set(k, d); } }
-      });
-    } catch (e) { /* */ }
+    try { Object.keys(localStorage).forEach(function (k) { if (k.indexOf('tk_ans:' + uid + ':') === 0) localStorage.removeItem(k); }); } catch (e) { /* */ }
   }
 
   /* ---------- пробный режим ---------- */
@@ -76,6 +70,7 @@
     auth: {
       current: function () { return pub(users[sessionEmail]); },
       signUp: function (p) {
+        p.name = U.noBidi(p.name);   // скрытые знаки направления — молча убираем (CN1)
         var email = String(p.email || '').trim().toLowerCase();
         if (!email || !p.password || !String(p.name || '').trim() || !p.invite) return err('err_fields');
         if (String(p.password).length < 6) return err('err_short_pass');
@@ -96,7 +91,7 @@
         sessionEmail = email; U.storage.set('mock_session', email); Policy.start(p.remember); emit();
         return Promise.resolve(pub(u));
       },
-      signOut: function () { forgetAnswers(users[sessionEmail] && users[sessionEmail].id); sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); emit(); return Promise.resolve(); },
+      signOut: function () { sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); emit(); return Promise.resolve(); },
       /* «Забыл пароль?»: в пробном режиме письма нет, просто делаем вид */
       recover: function () { return Promise.resolve(); },
       resend: function () { return Promise.resolve(); },
@@ -112,6 +107,7 @@
       /* patch: {name?, avatar? (dataURL), frame?, prefs?} */
       update: function (patch) {
         var u = users[sessionEmail]; if (!u) return err('no_session');
+        if ('name' in patch) patch.name = U.noBidi(patch.name);
         Object.keys(patch).forEach(function (k) { u[k] = patch[k]; });
         saveUsers(); emit(); return Promise.resolve(pub(u));
       }
@@ -184,16 +180,19 @@
     }
     // снять пуши этого браузера и отозвать вход s на сервере. Токен старше часа сначала обновляем (как expireAtStart),
     // иначе push «remove» — 401, logout — 403, и вход со строкой push_subs оставались (CC1). Не обновился — пробуем как есть
-    function revoke(s) {
+    // stale — сервер уже сказал «токен недействителен»: сначала обновляем, каким бы ни был срок (круг 44)
+    function revoke(s, stale) {
       if (!s || !s.access_token) return Promise.resolve();
-      var fresh = s.expires_at * 1000 > Date.now() + 60000 ? Promise.resolve(s.access_token)
+      var sub = pushSub();   // адрес подписки — до любого ожидания: потом браузер может быть уже за новым аккаунтом (CF1)
+      var fresh = !stale && s.expires_at * 1000 > Date.now() + 60000 ? Promise.resolve(s.access_token)
         : http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: s.refresh_token }, { auth: false })
             .then(function (r) { return (r && r.access_token) || s.access_token; }, function () { return s.access_token; });
       return fresh.then(function (tok) {
-        return dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });
+        return dropPush(tok, s.user && s.user.id, sub).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });
       }).catch(function () {});
     }
-    function saveSess(x) { if (!x && sess && sess.user) forgetAnswers(sess.user.id); sess = x; U.storage.set('sb_session', x); }
+    // другой человек — обновление токена прежнего уже не его: новый вход его не ждёт (CE1)
+    function saveSess(x) { if (!x || !sess || !x.user || !sess.user || x.user.id !== sess.user.id) refreshing = null; sess = x; U.storage.set('sb_session', x); }
     function sessFrom(r) {
       return { access_token: r.access_token, refresh_token: r.refresh_token,
                expires_at: Math.floor(Date.now() / 1000) + (r.expires_in || 3600), user: { id: r.user.id, email: r.user.email } };
@@ -204,41 +203,57 @@
       if (opts.auth !== false && sess) h.Authorization = 'Bearer ' + sess.access_token;
       if (opts.headers) Object.keys(opts.headers).forEach(function (k) { h[k] = opts.headers[k]; });
       var b = body == null ? undefined : (opts.raw ? body : JSON.stringify(body));
-      return fetch(URL + path, { method: method, headers: h, body: b, keepalive: !!opts.keepalive }).then(function (res) {
+      var tries = 0;
+      function go() { return fetch(URL + path, { method: method, headers: h, body: b, keepalive: !!opts.keepalive }).then(function (res) {
         return res.text().then(function (txt) {
           var data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = txt; }
+          // база занята моими же запросами (не больше 4 сразу, CP1) — повторяем чуть позже, человек этого не видит
+          if (res.status === 429 && data && data.hint === 'busy' && tries++ < 8) {
+            return new Promise(function (r) { setTimeout(r, 60 * tries + Math.random() * 120); }).then(go);
+          }
           if (!res.ok) {
             // вход закрыт на сервере (пароль сменили или вышли на другом устройстве): выходим сразу, а не через час (круг 14, AD1)
             if (sess && h.Authorization === 'Bearer ' + sess.access_token && data &&
-                ((res.status === 401 && data.code === 'PT401') || (res.status === 403 && data.error_code === 'session_not_found'))) gone(sess.access_token);
+                ((res.status === 401 && data.code === 'PT401') || (res.status === 403 && data.error_code === 'session_not_found'))) gone(sess.access_token, data.hint);
             var e = new Error((data && (data.msg || data.message || data.error_description || data.error)) || ('HTTP ' + res.status)); e.status = res.status; e.data = data; throw e;
           }
           return data;
         });
-      });
+      }); }
+      return go();
     }
-    function gone(tok) {
+    // причина от сервера (CL3): hint у PT401 или error_code входа; не знаем — общий текст
+    var GONE = { password: 'auth_out_pass', signout: 'auth_out_other', banned: 'auth_out_banned', user_banned: 'auth_out_banned', session_expired: 'auth_out_expired', refresh_token_expired: 'auth_out_expired' };
+    function gone(tok, why) {
       // localStorage общий для вкладок: если там уже другой вход (вошли заново в другой вкладке) — берём его, не стираем (AF1)
       var st = U.storage.get('sb_session', null);
       if (st && st.access_token && st.access_token !== tok) { sess = st; me = null; loadMe().then(emit, emit); return; }
       saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear();
-      Store.linkNote = 'auth_revoked'; emit();   // причина словами (AF3)
+      Store.linkNote = Object.prototype.hasOwnProperty.call(GONE, why) ? GONE[why] : 'auth_revoked'; emit();   // причина словами (AF3)
       Store.ready.then(function () { document.dispatchEvent(new CustomEvent('authexpired')); }, function () {});
     }
     /* токен живёт час: обновляем заранее */
     function fresh() {
       if (!sess) return Promise.resolve(null);
       if (sess.expires_at - 60 > Date.now() / 1000) return Promise.resolve(sess);
-      var tok = sess.access_token;
-      if (!refreshing) refreshing = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: sess.refresh_token }, { auth: false })
-        .then(function (r) { saveSess(sessFrom(r)); refreshing = null; return sess; })
-        .catch(function (e) {
-          refreshing = null;
+      if (refreshing) return refreshing;
+      var tok = sess.access_token, used = sess.refresh_token, uid = sess.user.id;
+      var p = refreshing = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: used }, { auth: false })
+        .then(function (r) {
+          if (refreshing === p) refreshing = null;
+          // пока шёл запрос, вошли другим (ссылкой, выходом, в другой вкладке) — ответ про прежний вход не пишем (CE1/CE2)
+          var st = U.storage.get('sb_session', null);
+          if (st && st.user && st.user.id !== uid) { if (!sess || sess.user.id !== st.user.id) { sess = st; me = null; loadMe().then(emit, emit); } return sess; }
+          if (sess && sess.refresh_token === used) saveSess(sessFrom(r));
+          return sess;
+        }, function (e) {
+          if (refreshing === p) refreshing = null;
           // нет интернета — вход не сбрасываем (офлайн-уроки), выходим только если сервер сказал «токен недействителен»
-          if (e && (e.status === 400 || e.status === 401 || e.status === 403)) gone(tok);
+          if (e && (e.status === 400 || e.status === 401 || e.status === 403) && sess && sess.access_token === tok) gone(tok, e.data && e.data.error_code);
+          if (sess && sess.refresh_token !== used) return sess;   // уже другой вход — ждущие идут с ним
           throw e;
         });
-      return refreshing;
+      return p;
     }
     function api(method, path, body, opts) { return fresh().then(function () { return http(method, path, body, opts); }); }
     function toPub(p) {
@@ -275,7 +290,8 @@
         U.storage.set('sb_me_cache', me ? { id: me.id, me: me, done: done } : null);   // для открытия без интернета
         return me;
       }).catch(function (e) {
-        if (e.status === 401) { if (!(e.data && e.data.code === 'PT401')) { saveSess(null); me = null; U.storage.set('sb_me_cache', null); } throw e; }   // PT401 уже разобрал gone()
+        // PT401 уже разобрал gone(); иначе вход истёк на сервере — выходим и отзываем его, как при выходе (круг 44)
+        if (e.status === 401) { if (!(e.data && e.data.code === 'PT401')) { var old = sess; saveSess(null); me = null; U.storage.set('sb_me_cache', null); revoke(old, true); } throw e; }
         // нет интернета: показываем последний сохранённый профиль, чтобы открылись скачанные уроки
         var c = U.storage.get('sb_me_cache', null);
         if (c && sess && c.id === sess.user.id) { me = c.me; done = c.done || {}; return me; }
@@ -286,7 +302,8 @@
       var m = (String((e && e.message) || '') + ' ' + String((e && e.data && e.data.error_code) || '')).toLowerCase().replace(/_/g, ' ');
       var code = 'err_login';
       if (m.indexOf('bad email domain') >= 0) code = 'err_email_domain';   // m уже без «_» (круг 7)
-      else if (m.indexOf('bad name letters') >= 0) code = 'err_name_letters';   // буквы не из списка письменностей (круг 28, BC3)
+      else if (m.indexOf('bad name letters') >= 0) code = 'err_name_letters';
+      else if (m.indexOf('bad name bidi') >= 0) code = 'err_name_bidi';   // скрытые знаки направления (CN1)   // буквы не из списка письменностей (круг 28, BC3)
       else if (m.indexOf('bad name') >= 0) code = 'err_name_bad';   // имя при регистрации — по правилам профиля (круги 11–12)
       else if (m.indexOf('database error') >= 0 || m.indexOf('invalid invite') >= 0) code = 'err_invite';
       else if (m.indexOf('banned') >= 0) code = 'err_banned';
@@ -353,24 +370,34 @@
     }
     /* выход (сам или по сроку): пуши этого аккаунта на этот браузер больше не идут (круг 13, AB3). Пока вход действует,
        функция push удаляет подписку; не вышло — отписываемся в браузере. При следующем входе push.js запишет её снова. */
-    function dropPush(tok) {
-      if (!tok || !navigator.serviceWorker || !navigator.serviceWorker.getRegistration) return Promise.resolve();
-      return navigator.serviceWorker.getRegistration().then(function (r) { return r && r.pushManager ? r.pushManager.getSubscription() : null; })
-        .then(function (s) {
+    function pushSub() {
+      if (!navigator.serviceWorker || !navigator.serviceWorker.getRegistration) return Promise.resolve(null);
+      return navigator.serviceWorker.getRegistration().then(function (r) { return r && r.pushManager ? r.pushManager.getSubscription() : null; }).catch(function () { return null; });
+    }
+    // uid — чей вход снимаем; sub — подписка, прочитанная до ожиданий. Отписываем браузер, только если её уже не записал
+    // вошедший теперь другой аккаунт (push_saved = «id|адрес», CF1)
+    function dropPush(tok, uid, sub) {
+      if (!tok) return Promise.resolve();
+      return (sub || pushSub()).then(function (s) {
           if (!s) return null;
           return http('POST', '/functions/v1/push', { action: 'remove', endpoint: s.endpoint }, { headers: { Authorization: 'Bearer ' + tok } })
-            .catch(function () { return s.unsubscribe(); });
+            .catch(function () {
+              var now = sess && sess.user && sess.user.id;
+              if (now && now !== uid && U.storage.get('push_saved', '') === now + '|' + s.endpoint) return null;
+              return s.unsubscribe();
+            });
         }).catch(function () {});
     }
     function expireAtStart() {
       if (!sess) return Promise.resolve();
       if (!Policy.expired()) { Policy.ensure(); return Promise.resolve(); }
       Store.linkNote = 'auth_expired';
+      var sub = pushSub(), uid = sess.user && sess.user.id;
       // токен за время простоя мог истечь: берём свежий, чтобы функция push успела удалить подписку
       var p = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: sess.refresh_token }, { auth: false })
         .then(function (r) { return r.access_token; }, function () { return sess.access_token; })
         .then(function (tok) {
-          return dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });   // отзываем вход и на сервере
+          return dropPush(tok, uid, sub).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });   // отзываем вход и на сервере
         }).catch(function () {});
       return p.then(function () { saveSess(null); me = null; U.storage.set('sb_me_cache', null); Policy.clear(); });
     }
@@ -422,6 +449,7 @@
     Store.auth = {
       current: function () { return toPub(me); },
       signUp: function (p) {
+        p.name = U.noBidi(p.name);   // скрытые знаки направления — молча убираем (CN1)
         var email = String(p.email || '').trim().toLowerCase();
         if (!email || !p.password || !String(p.name || '').trim() || !p.invite) return err('err_fields');   // имя из одних пробелов — тоже пусто (круг 12)
         if (String(p.name).trim().length > 64) return err('err_name_bad');
@@ -541,7 +569,7 @@
       update: function (patch) {
         if (!me) return err('no_session');
         var row = {}, chain = Promise.resolve(), afterSave = null;
-        if ('name' in patch) row.name = patch.name;
+        if ('name' in patch) row.name = U.noBidi(patch.name);   // скрытые знаки направления — молча убираем (CN1)
         if ('frame' in patch) row.frame = patch.frame;
         if ('prefs' in patch) row.prefs = patch.prefs;
         if ('avatar' in patch) {

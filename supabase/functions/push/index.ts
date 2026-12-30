@@ -414,6 +414,13 @@ Deno.serve(async (req) => {
         // своё устройство под другим адресом — одна строка, не два пуша
         for (const r of same) if (r.endpoint !== s.endpoint) await db(`push_subs?endpoint=eq.${encodeURIComponent(r.endpoint)}&user_id=eq.${uid}`, { method: "DELETE" });
       }
+      // ключ устройства уже у другого человека — это копия его подписки под другим адресом (круг 44, BK3/BK4).
+      // Свой ключ под другим адресом — одна строка. Старая база без key_norm — проверка по адресу, как раньше
+      const kn = s.keys.p256dh.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+      let holders: { user_id: string; endpoint: string }[] = [];
+      try { holders = await db(`push_subs?key_norm=eq.${encodeURIComponent(kn)}&select=user_id,endpoint`); } catch (_) { /* нет столбца */ }
+      if (holders.some((r) => r.user_id !== uid)) return json({ error: "endpoint taken" }, 409);
+      for (const r of holders) if (r.endpoint !== s.endpoint) await db(`push_subs?endpoint=eq.${encodeURIComponent(r.endpoint)}&user_id=eq.${uid}`, { method: "DELETE" });
       const row = { endpoint: s.endpoint, user_id: uid, p256dh: s.keys.p256dh, auth: s.keys.auth,
         lang: ["he", "ru", "en"].includes(body.lang) ? body.lang : "he", ua: String(body.ua || "").slice(0, 300),
         origin: String(req.headers.get("origin") || "").slice(0, 200) || null };
@@ -426,6 +433,7 @@ Deno.serve(async (req) => {
       } catch (e) {
         // проверка базы (check/длина/not null) — это плохая подписка, а не сбой
         if (/"code":"(23514|22001|23502|22P02)"/.test(String(e))) return json({ error: "bad subscription" }, 400);
+        if (/"code":"23505"/.test(String(e))) return json({ error: "endpoint taken" }, 409);   // тот же ключ записали одновременно
         throw e;
       }
       // то же самое ещё раз база не пишет (zz_store_same) и PATCH отдаёт 0 строк — чья подписка, решает чтение (круг 29, BE1)

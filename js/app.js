@@ -699,6 +699,7 @@
         avaSlot,
         el('div', { class: 'profile-top__info' }, [
           el('h1', { class: 'profile-top__name' }, [u.name, window.Social && Social.adminBadge ? Social.adminBadge(u) : null]),
+          el('button', { class: 'btn btn--ghost', type: 'button', 'data-act': 'name-edit', style: 'min-height:0;padding:2px 8px;margin:-4px 0 6px;font-size:14px', onclick: editName }, t('name_edit')),
           titleSlot,
           el('div', { style: 'margin-top:14px;display:flex;gap:8px;flex-wrap:wrap' }, [
             el('button', { class: 'btn btn--primary', type: 'button', html: Icons.get('camera') + '<span>' + U.esc(t('change_avatar')) + '</span>',
@@ -712,6 +713,31 @@
         levelBlock(u.xp, 'card')
       ])
     ]);
+
+    /* своё имя: те же правила, что при регистрации (буквы, пробел, дефис, апостроф); проверяет база (круг 44, K22) */
+    function editName() {
+      var errBox = el('div', { class: 'form-error', role: 'alert', style: 'display:none' });
+      var inp = el('input', { class: 'input', id: 'f-rename', type: 'text', maxlength: '64', dir: 'auto', autocomplete: 'nickname' });
+      inp.value = u.name || '';
+      var btn = el('button', { class: 'btn btn--primary', type: 'submit', style: 'width:100%;margin-top:6px' }, t('save'));
+      var form = el('form', { novalidate: true }, [errBox, el('label', { class: 'field', for: 'f-rename' }, [el('span', { class: 'field__label' }, t('display_name')), inp]), btn]);
+      var m = App.modal({ title: t('display_name'), content: form });
+      function showErr(txt) { errBox.textContent = txt; errBox.style.display = 'block'; btn.disabled = false; }
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var nm = inp.value.trim();
+        if (nm === u.name) { m.close(); return; }
+        if (!nm || nm.length > 64) { showErr(t('err_name_bad')); return; }
+        btn.disabled = true; errBox.style.display = 'none';
+        Store.profile.update({ name: nm }).then(function () { m.close(); U.toast(t('saved')); render(); }, function (er) {
+          var msg = String((er && er.data && er.data.message) || (er && er.message) || '');
+          if (/name_letters/.test(msg)) showErr(t('err_name_letters'));
+          else if (/bad_name/.test(msg)) showErr(t('err_name_bad'));
+          else showErr(window.Social ? Social.errText(er) : t('sc_err_generic'));
+        });
+      });
+      setTimeout(function () { inp.focus(); }, 50);
+    }
 
     /* выбор титула — в публичной части, с кнопкой «Сохранить» */
     var ttlSave = el('button', { class: 'btn btn--ok', type: 'button', disabled: true, html: Icons.get('check') + '<span>' + U.esc(t('save')) + '</span>' });

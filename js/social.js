@@ -61,12 +61,15 @@
 
   var STICKERS = ['🦊', '🐼', '🐸', '🐙', '🦄', '🐝', '🌵', '🍩', '☕', '📚', '🧠', '💡', '🚀', '🎉', '🔥', '💯', '👏', '😴', '🤯', '🫡'];
   var REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '🙏', '👀'];
-  /* link-rule: как public.sc_link_norm и public.sc_has_link в social.sql (тест social.db сверяет), круг 43 */
-  var LINK_RE = /(https?:\/\/|www\.)[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:ac|ad|ae|af|ag|agency|ai|al|am|ao|app|aq|ar|art|as|at|au|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|biz|bj|blog|bm|bn|bo|br|bs|bt|bw|by|bz|ca|cc|cd|center|cf|cg|ch|ci|ck|cl|cloud|club|cm|cn|co|com|cr|cs|cu|cv|cw|cx|cy|cz|de|design|dev|digital|dj|dk|dm|do|dz|ec|edu|ee|eg|email|er|es|et|eu|fi|fj|fk|fm|fo|fr|fun|ga|games|gd|ge|gf|gg|gh|gi|gl|gm|gn|go|gov|gp|gq|gr|gs|gt|gu|gw|gy|help|hk|hm|hn|hr|ht|hu|icu|id|ie|il|im|in|info|ink|int|io|iq|ir|is|it|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|life|link|live|lk|lol|lr|ls|lt|lu|lv|ly|ma|mc|md|me|media|mg|mh|mil|mk|ml|mm|mn|mo|mobi|moe|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|name|nc|ne|net|news|nf|ng|ni|nl|no|np|nr|nu|nz|om|one|online|org|pa|page|pe|pf|pg|ph|pk|pl|plus|pm|pn|pr|pro|ps|pt|pw|py|qa|re|ro|rs|ru|run|rw|sa|sb|sc|sd|se|sg|sh|shop|si|site|sk|sl|sm|sn|so|space|sr|ss|st|store|studio|su|sv|sx|sy|sz|tc|td|tech|tf|tg|th|tj|tk|tl|tm|tn|to|today|top|tr|ts|tt|tv|tw|tz|ua|ug|uk|us|uy|uz|va|vc|ve|vg|vi|vip|vn|vu|website|wf|wiki|win|world|ws|xyz|ye|yt|za|zm|zw|бел|ком|мкд|мон|онлайн|орг|рус|рф|сайт|срб|укр|қаз|ישראל)\/|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:com|ru|рф|рус|su|ua|укр|by|бел|kz|қаз|uz|de|fr|uk|eu|il|ישראל|онлайн|сайт|online|site|xyz|shop|club|live|bet|sbs|bond|xxx)(?:$|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:$|[^0-9.]|\.(?:[^0-9]|$))|xn--[a-z0-9-]*\.[a-z0-9]|\.xn--[a-z0-9]/;
-  function linkNorm(s) {
+  /* link-rule: ссылка — ровно то, что чат делает кликабельным (links ниже, chat.js richText); тот же шаблон — public.sc_has_link
+     в social.sql, тест social.db сверяет (круг 44). http(s):// где угодно, www. — не после буквы или цифры («Awww...» — не ссылка);
+     конец — до пробела (как \s в JS) или < > " ', без точки, запятой, скобки… в самом конце */
+  var LINK_RE = /(^|[^A-Za-z0-9_])[wW][wW][wW]\.[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'.,!?;:)\]]|[hH][tT][tT][pP][sS]?:\/\/[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'.,!?;:)\]]/;
+  function links(s) {
+    var out = [], re = new RegExp(LINK_RE.source, 'g'), m;
     s = String(s == null ? '' : s);
-    if (s.normalize) s = s.normalize('NFKC');
-    return s.replace(/[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8]+/g, '').replace(/[\uDB40-\uDB43][\uDC00-\uDFFF]/g, '').replace(/\u3002/g, '.').toLowerCase();
+    while ((m = re.exec(s))) { var k = (m[1] || '').length; out.push({ i: m.index + k, url: m[0].slice(k) }); }
+    return out;
   }
   /* /link-rule */
   var MAX_GROUP = 50;
@@ -83,7 +86,9 @@
     var code = m ? m[0] : (/row-level security|permission denied/i.test(msg) ? 'sc_err_no_rights'
       : (/failed to fetch|networkerror|load failed/i.test(msg) ? 'err_network' : 'sc_err_generic'));
     var hint = data.hint != null ? parseInt(data.hint, 10) : null;
-    return scErr(code, isNaN(hint) ? null : hint);
+    var x = scErr(code, isNaN(hint) ? null : hint);
+    if (e && e.status != null) x.status = e.status;   // экрану чата: 4xx — ссылка плохая, 5xx — можно повторить
+    return x;
   }
   function errText(e) {
     e = normErr(e);
@@ -94,6 +99,8 @@
   }
   function nowIso() { return new Date().toISOString(); }
   function tms(iso) { if (!iso) return 0; if (iso === 'infinity') return Infinity; var x = Date.parse(iso); return isNaN(x) ? 0 : x; }
+  /* ждать sec секунд с этого момента — по часам устройства, но счёт от сервера (CD3) */
+  function slowFrom(chat, sec) { chat.slowUntil = Date.now() + Math.max(0, sec) * 1000; }
   function isRestricted(m) { return !!(m && m.restricted_until && tms(m.restricted_until) > Date.now()); }
   function levelOf(u) { return Store.levelInfo((u && u.xp) || 0).level; }
   function emitChange(what) {
@@ -102,16 +109,37 @@
   function myId() { var u = Store.auth.current(); return u ? u.id : null; }
   /* чат, открытый сейчас на экране: его новые сообщения не попадают в колокольчик и точки */
   function openChatId() { var m = /^#\/chat\/([^/?#]+)/.exec(location.hash || ''); return m && !document.hidden ? decodeURIComponent(m[1]) : null; }
+  /* ban-rule: запрещённые слова — целым словом, «на вид»; тот же код — public.sc_has_banned (круг 44, CM1; тест social.db сверяет) */
+  var BAN_MARKS = '\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0',
+    BAN_LET = '0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af',
+    BAN_WS = '\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000', BAN_LEAD = '(\\[«„“‘"\'', BAN_TRAIL = '.,!?;:)\\]»”’"\'',
+    BAN_FROM = 'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ', BAN_TO = 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag';
+  var BAN = { marks: new RegExp('[' + BAN_MARKS + ']', 'g'), ws: new RegExp('[' + BAN_WS + ']+', 'g'), nonlet: new RegExp('[^' + BAN_LET + ']+', 'g'),
+    nonlet2: new RegExp('[^' + BAN_LET + ' ]+', 'g'), word: new RegExp('^[' + BAN_LET + ' ]+$'), lead: new RegExp('(^| )[' + BAN_LEAD + ']+', 'g'),
+    trail: new RegExp('[' + BAN_TRAIL + ']+(?= |$)', 'g') };
+  function banFold(s) {
+    s = String(s == null ? '' : s); if (s.normalize) s = s.normalize('NFKD');
+    s = s.replace(BAN.marks, '').toLowerCase();
+    var o = '';
+    for (var i = 0; i < s.length; i++) { var j = BAN_FROM.indexOf(s.charAt(i)); o += j >= 0 ? BAN_TO.charAt(j) : s.charAt(i); }
+    return o;
+  }
+  function banTrim(s) { return s.replace(BAN.ws, ' ').replace(/^ +| +$/g, ''); }
   function hasBanned(words, text) {
-    if (!text || !words || !words.length) return false;
-    var low = String(text).toLowerCase();
+    if (text == null || !words || !words.length) return false;
+    var t = banTrim(banFold(text));
+    var a = ' ' + t.replace(BAN.nonlet, ' ').replace(/^ +| +$/g, '') + ' ', b = ' ' + t.replace(BAN.nonlet2, '').replace(/ +/g, ' ').replace(/^ +| +$/g, '') + ' ',
+      c0 = ' ' + t + ' ', c = ' ' + t.replace(BAN.lead, '$1').replace(BAN.trail, '') + ' ';
     for (var i = 0; i < words.length; i++) {
-      var w = String(words[i] || '').trim().toLowerCase();
-      if (w && low.indexOf(w) >= 0) return true;
+      var e = banTrim(banFold(words[i]));
+      if (!e) continue;
+      var k = ' ' + e + ' ';
+      if (BAN.word.test(e) ? a.indexOf(k) >= 0 || b.indexOf(k) >= 0 : c.indexOf(k) >= 0 || c0.indexOf(k) >= 0) return true;
     }
     return false;
   }
-  function hasLink(text) { return !!text && LINK_RE.test(linkNorm(text)); }
+  /* /ban-rule */
+  function hasLink(text) { return !!text && LINK_RE.test(String(text)); }
   function cleanWords(list) {
     var seen = {}, out = [];
     (list || []).forEach(function (w) {
@@ -172,8 +200,9 @@
       if (kind === 'file' && !p.files) return { code: 'sc_err_no_files' };
       if (kind === 'sticker' && !p.stickers) return { code: 'sc_err_no_stickers' };
       if (kind !== 'sticker' && !p.links && hasLink(body)) return { code: 'sc_err_no_links' };
-      if (chat.slow_sec > 0 && m.last_sent_at) {
-        var left = tms(m.last_sent_at) + chat.slow_sec * 1000 - Date.now();
+      if (chat.slow_sec > 0 && (chat.slowUntil != null || m.last_sent_at)) {
+        // срок от сервера — на часах этого устройства (CD3); без него (старая база, пробный режим) — от времени сообщения
+        var left = (chat.slowUntil != null ? chat.slowUntil : tms(m.last_sent_at) + chat.slow_sec * 1000) - Date.now();
         if (left > 0) return { code: 'sc_err_slow', n: Math.max(1, Math.ceil(left / 1000)) };
       }
     }
@@ -368,6 +397,7 @@
     decline: function (from) {
       return act(function () {
         var me = needMe(), d = D();
+        if (d.requests[from + '>' + me]) { setMark(d, me, from, 'removed', mark(d, me, from).removed); d.marks[me][from].declinedAt = nowIso(); }
         delete d.requests[from + '>' + me];
         d.notifs.forEach(function (n) { if (n.user === me && n.actor === from && n.kind === 'request') n.seen = true; });
         W(d); return 'none';
@@ -376,7 +406,7 @@
     unfriend: function (other) {
       return act(function () {
         var me = needMe(), d = D();
-        if (d.friends[fk(me, other)]) { delete d.friends[fk(me, other)]; setMark(d, me, other, 'removed', true); }
+        if (d.friends[fk(me, other)]) { delete d.friends[fk(me, other)]; setMark(d, me, other, 'removed', true); d.marks[me][other].removedAt = nowIso(); }
         W(d); return 'removed';
       });
     },
@@ -385,8 +415,12 @@
         var me = needMe(), d = D();
         if (!mark(d, me, other).removed) throw scErr('sc_err_generic');
         if (blockedEither(d, me, other)) throw scErr('sc_err_blocked');
+        var dec = mark(d, other, me).declinedAt;
+        if (dec && tms(dec) >= tms(mark(d, me, other).removedAt)) throw scErr('sc_err_restore_late');   // отклонил после удаления — как в базе (CP2)
         d.friends[fk(me, other)] = { at: nowIso() };
         setMark(d, me, other, 'removed', false);
+        delete d.requests[me + '>' + other]; delete d.requests[other + '>' + me];
+        d.notifs.forEach(function (n) { if (n.kind === 'request' && ((n.user === me && n.actor === other) || (n.user === other && n.actor === me))) n.seen = true; });
         W(d); return 'friend';
       });
     },
@@ -519,7 +553,7 @@
         var replyOk = p.reply_to && d.msgs.some(function (m) { return m.id === p.reply_to && m.chat_id === chatId; });
         var msg = { id: d.seq++, chat_id: chatId, sender_id: me, kind: kind, body: body,
           media: kind === 'photo' ? p.photo : (kind === 'file' ? p.file.data : null),
-          file_name: kind === 'file' ? String(p.file.name).slice(0, 200) : null, file_size: kind === 'file' ? (p.file.size || 0) : null,
+          file_name: kind === 'file' ? U.noBidi(String(p.file.name)).slice(0, 200) : null, file_size: kind === 'file' ? (p.file.size || 0) : null,
           reply_to: replyOk ? p.reply_to : null, deleted: false, edited_at: null, expires_at: exp, created_at: now, updated_at: now };
         d.msgs.push(msg);
         my.last_sent_at = now; my.last_read_at = now; c.last_msg_at = now;
@@ -881,7 +915,8 @@
         rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
         rpc('sc_muted', { p_chat: id }).catch(function () { return null; }),   // «без звука» — только своё и только отсюда (BH1)
         // когда я писал сюда (медленный режим): строку участника больше не трогают, время — в chat_sent, своё видно себе (BX2)
-        api('GET', '/rest/v1/chat_sent?select=at&chat_id=eq.' + enc(id) + '&user_id=eq.' + enc(me)).catch(function () { return null; })
+        api('GET', '/rest/v1/chat_sent?select=at&chat_id=eq.' + enc(id) + '&user_id=eq.' + enc(me)).catch(function () { return null; }),
+        rpc('sc_slow_left', { p_chat: id }).catch(function () { return null; })   // ждать — по часам сервера (CD3); старая база — null
       ]).then(function (r) {
         if (!r[0] || !r[0][0]) throw scErr('sc_err_not_member');
         // «прочитал» — из sc_read_state: в строке участника время больше не движется (круг 29, BE3); от него — разделитель и галочки.
@@ -893,6 +928,7 @@
           if (m.user_id === me && r[6] && r[6][0] && !(tms(m.last_sent_at) >= tms(r[6][0].at))) m.last_sent_at = r[6][0].at;
         });
         var c = sbChat(r[0][0], r[1], r[2], r[3]);
+        if (typeof r[7] === 'number') slowFrom(c, r[7]);
         if (c.kind !== 'direct') { c.ctx = null; return c; }
         var other = (c.members.filter(function (m) { return m.user_id !== me; })[0] || {}).user_id;
         return sbFacts(me).then(function (f) {
@@ -930,11 +966,14 @@
       }
       var row = { chat_id: chatId, kind: kind, body: p.body || null, reply_to: p.reply_to || null };
       if (path) row.media_path = path;
-      if (kind === 'file') { row.file_name = String(p.file.name).slice(0, 200); row.file_size = p.file.size || null; }
+      if (kind === 'file') { row.file_name = U.noBidi(String(p.file.name)).slice(0, 200); row.file_size = p.file.size || null; }
       if (p.cid && !noCid) row.client_id = p.cid;
       var upOk = false;
       function post() {
-        return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } }).catch(function (e) {
+        return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } }).then(function (r) {
+          if (r && r[0]) return r;
+          var e = scErr('sc_err_banned_word'); e.status = 400; throw e;   // база молча не записала: запрещённое слово (попытка в лимите, CM1)
+        }, function (e) {
           // старая база (день перехода): столбца client_id ещё нет — шлём без него
           if (row.client_id && /^(PGRST204|42703)$/.test(String((e && e.data && e.data.code) || '')) && /client_id/.test(String((e.data && e.data.message) || ''))) {
             noCid = true; delete row.client_id; return post();
@@ -1048,14 +1087,20 @@
     STYLES: STYLES, STICKERS: STICKERS, REACTIONS: REACTIONS, MAX_GROUP: MAX_GROUP,
     styleOf: styleOf,
     isUnlocked: function (kind, id, level) { var s = STYLE_BY[kind][id]; return !!s && (level || 0) >= s.lvl; },
-    can: can, abilities: abilities, sendCheck: sendCheck, isRestricted: isRestricted, memberOf: memberOf, hasLink: hasLink,
-    errText: errText, normErr: normErr, levelOf: levelOf,
+    can: can, abilities: abilities, sendCheck: sendCheck, isRestricted: isRestricted, memberOf: memberOf, hasLink: hasLink, links: links,
+    errText: errText, normErr: normErr, levelOf: levelOf, slowFrom: slowFrom,
     _mock: MOCK, _sb: SB, _setBackend: function (b) { B = b === 'supabase' ? SB : MOCK; Social.mode = b; profCache = null; },
     invalidate: function () { profCache = null; }
   };
   ['users', 'people', 'user', 'request', 'cancel', 'accept', 'decline', 'restore', 'block', 'pinUser',
    'chats', 'openDirect', 'openSupport', 'createGroup', 'chat', 'messages', 'send', 'edit', 'react', 'markRead', 'here', 'readState', 'mute', 'pinMessage',
    'groupUpdate', 'groupAdd', 'memberAction', 'leave', 'groupDelete', 'notifSeen', 'mediaUrl'].forEach(function (n) { Social[n] = wrap(n); });
+  var cg = Social.createGroup, gu = Social.groupUpdate;   // названия — без скрытых знаков направления (CN1)
+  Social.createGroup = function (title, ids) { return cg(U.noBidi(title), ids); };
+  Social.groupUpdate = function (chatId, patch) {
+    var p = {}; Object.keys(patch || {}).forEach(function (k) { p[k] = k === 'title' || k === 'about' ? U.noBidi(patch[k]) : patch[k]; });
+    return gu(chatId, p);
+  };
   Social.removeFriend = wrap('unfriend');
   Social.removeMessage = wrap('removeMsg');
 

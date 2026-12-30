@@ -84,13 +84,13 @@ const follow = async (url) => (await fetch(url, { redirect: 'manual' })).headers
     let usedLink, emNo;
     await step('K9 «No» on the confirm question → «Forgot password» with why, email filled', async () => {
       const A = await browser(), B = await browser(); emNo = 'k9no' + N + '@test.local';
-      await signup(A.p, 'K9 No', emNo); usedLink = await linkOf(emNo); await open(B.p, await follow(usedLink));
+      await signup(A.p, 'Kn No', emNo); usedLink = await linkOf(emNo); await open(B.p, await follow(usedLink));
       await B.p.click('.auth-link-btns .btn:not(.btn--primary)');
       await onForgot(B.p, 'pw_link_no_note', emNo); await A.ctx.close(); await B.ctx.close();
     });
     await step('K9 link left unanswered; sign-up browser logs in with the sign-up password → «Forgot password»', async () => {
       const A = await browser(), B = await browser(), em = 'k9left' + N + '@test.local';
-      await signup(A.p, 'K9 Left', em); await open(B.p, await follow(await linkOf(em))); await B.ctx.close();   // закрыл, не ответив
+      await signup(A.p, 'Kn Left', em); await open(B.p, await follow(await linkOf(em))); await B.ctx.close();   // закрыл, не ответив
       await A.p.reload(); await A.p.waitForSelector('#f-email');
       await A.p.fill('#f-email', em); await A.p.fill('#f-pass', 'Signup-pass-1'); await A.p.click('form button[type=submit]');
       await onForgot(A.p, 'pw_none_note', em); await A.ctx.close();
@@ -110,7 +110,7 @@ const follow = async (url) => (await fetch(url, { redirect: 'manual' })).headers
     });
     await step('K9 an old link while signed in → short note, stays inside, no «sign in» advice', async () => {
       const A = await browser(), em = 'k9in' + N + '@test.local';
-      await signup(A.p, 'K9 In', em); await open(A.p, await follow(await linkOf(em))); await setPass(A.p);
+      await signup(A.p, 'Kn In', em); await open(A.p, await follow(await linkOf(em))); await setPass(A.p);
       await A.p.evaluate(() => { window.__toasts = []; }); await open(A.p, await follow(usedLink));
       assert.ok(await A.p.$('.side'), 'still inside');
       const ts = await A.p.evaluate(() => window.__toasts);
@@ -118,7 +118,7 @@ const follow = async (url) => (await fetch(url, { redirect: 'manual' })).headers
     });
     await step('K9/AH3 second variant of a taken Gmail: its link and «send again» → «Forgot password», «inbox already has an account»', async () => {
       const A = await browser(), v1 = 'k9g' + N + '.x@gmail.com', v2 = 'k9g' + N + 'x+two@gmail.com';
-      await signup(A.p, 'K9 G1', v1); await A.p.reload(); await A.p.waitForSelector('#f-email'); await signup(A.p, 'K9 G2', v2);
+      await signup(A.p, 'Kn Gone', v1); await A.p.reload(); await A.p.waitForSelector('#f-email'); await signup(A.p, 'Kn Gtwo', v2);
       const l2 = await linkOf(v2);
       await open(A.p, await follow(await linkOf(v1)));
       if (await A.p.$('.auth-link-btns')) await A.p.click('.auth-link-btns .btn--primary');   // в этом браузере последней была регистрация v2

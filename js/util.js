@@ -10,6 +10,8 @@
     });
   };
   /* el('div', {class:'x', onclick: fn}, [children or text]) */
+  /* скрытые знаки направления письма (LRM, RLM, ALM, LRE…PDI) приходят с копированием: в именах и названиях — молча убираем (круг 44, CN1) */
+  U.noBidi = function (s) { return s == null ? s : String(s).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ''); };
   U.el = function (tag, attrs, children) {
     var n = document.createElement(tag);
     if (attrs) Object.keys(attrs).forEach(function (k) {

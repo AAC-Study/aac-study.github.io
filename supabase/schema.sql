@@ -3,6 +3,35 @@
 -- Профили, очки, журнал проблем, аватарки. Права проверяет сама база (RLS).
 -- =====================================================================
 
+-- Установка, когда люди на сайте (круг 44, CO1): SQL Editor выполняет всё одной транзакцией. Сразу берём все таблицы,
+-- которые установка меняет, одним LOCK в одном порядке (по имени). Попытка ждёт не больше 0.2 с и при неудаче отпускает всё —
+-- так ни установка, ни запросы сайта не ловят deadlock; дальше ждём до 15 с. Не вышло — понятная ошибка, ничего не изменено.
+do $lk$
+declare ts text; nt int; t0 timestamptz := clock_timestamp(); k int := 0;
+begin
+  select string_agg(format('%I.%I', ns.nspname, c.relname), ', ' order by ns.nspname, c.relname), count(*) into ts, nt
+    from pg_class c join pg_namespace ns on ns.oid = c.relnamespace
+   where c.relkind in ('r', 'p') and has_table_privilege(c.oid, 'UPDATE')
+     and (ns.nspname = 'public' or (ns.nspname, c.relname) in (('auth', 'users'), ('auth', 'mfa_factors'), ('auth', 'sessions'), ('auth', 'refresh_tokens'),
+                                                               ('storage', 'objects'), ('storage', 'buckets')));
+  if ts is null then return; end if;   -- новая база: менять ещё нечего
+  loop
+    k := k + 1;
+    begin
+      set local lock_timeout = '200ms';
+      execute 'lock table ' || ts || ' in access exclusive mode';
+      set local lock_timeout = '15s';
+      if k > 1 then raise notice 'setup: % tables locked after % tries (people are on the site)', nt, k; end if;
+      return;
+    exception when lock_not_available then
+      if clock_timestamp() - t0 > interval '15 seconds' then
+        raise exception 'setup: the site is busy, tables stayed locked by requests for 15 s. Nothing was changed: press Run again in a minute';
+      end if;
+      perform pg_sleep(0.05);
+    end;
+  end loop;
+end $lk$;
+
 -- Код приглашения хранится только в базе (его не видно в коде сайта).
 create table if not exists public.app_secrets (key text primary key, value text not null);
 alter table public.app_secrets enable row level security;  -- нет политик = никто снаружи не читает
@@ -87,7 +116,7 @@ $$;
 -- письмо справа налево «переворачивает» имя на экране («отчёт<RLO>fdp.exe» выглядит как «отчётexe.pdf»): одна проверка для всего,
 -- что показывается как имя или название — ник, название и описание группы, имя файла (круг 19, AM3)
 create or replace function public.has_bidi(p text) returns boolean
-language sql immutable as $$ select coalesce(p ~ '[\u202A-\u202E\u2066-\u2069]', false) $$;
+language sql immutable as $$ select coalesce(p ~ '[\u202A-\u202E\u2066-\u2069]', false) $$;   -- LRM/RLM/ALM не опасны: их сайт просто убирает (CN1)
 -- имя «на вид» без знаков и символов («Тест Админ!» = «Тест-Админ» = «Тест Админ»); цифры остаются (круг 27, BA4).
 -- Диапазоны перечислены явно: не зависит от того, знает ли база буквы (локаль)
 create or replace function public.name_look(p text) returns text
@@ -117,6 +146,15 @@ language sql immutable set search_path = public, pg_temp as $$
     '\u1200-\u137F' e,
     ' 0-9!-/:-@\[-`{-~\u00A1-\u00BF\u00D7\u00F7\u05F3\u05F4\u060C\u061B\u061F\u0660-\u066D\u06F0-\u06F9\u200D-\u200F\u2010-\u2027\u2030-\u205E\u20A0-\u20CF\u20E3\u2116\u2122\u2190-\u23FF\u2500-\u27BF\u2900-\u2BFF\uFE0F\U0001F000-\U0001FAFF' n) x;
 $$;
+-- новое имя человека — только буквы этих письменностей, пробел, дефис и апостроф (' ’ и иврит ׳): цифры, точки, знаки,
+-- эмодзи и невидимые — нет (круг 44, K21). Сохранённые имена не трогаем, названия групп — по name_script_ok
+create or replace function public.name_chars_ok(p text) returns boolean
+language sql immutable set search_path = public, pg_temp as $$
+  select public.name_script_ok(p) and normalize(coalesce(p, ''), NFC) ~ ('^[ ''’׳A-Za-zÀ-ÖØ-öø-ÿ'
+    || 'ЁЄІЇЎА-яёєіїўҐґ'
+    || '֑-ׇֽֿׁׂׅׄא-תׯ-ײ'
+    || 'ؠ-ٟٮ-ۓەሀ-፟-]*$');
+$$;
 -- похоже на имя админа сайта (не своё): для ника и для названия группы (круг 28, BC4)
 create or replace function public.name_admin_like(p text, p_self uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
@@ -133,7 +171,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
      and not public.name_admin_like(p_name, p_self);
 $$;
 revoke execute on function public.name_ok(text, uuid), public.name_admin_like(text, uuid) from public, anon, authenticated;
-revoke execute on function public.name_reserved(text), public.name_look(text), public.name_script_ok(text) from public, anon, authenticated;
+revoke execute on function public.name_reserved(text), public.name_look(text), public.name_script_ok(text), public.name_chars_ok(text) from public, anon, authenticated;
 
 -- Новый пользователь: проверка кода приглашения + профиль. Первый = админ.
 create or replace function public.profile_name(p_meta jsonb, p_email text, p_id uuid) returns text
@@ -184,7 +222,8 @@ begin
   perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));
   if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
-  if not public.has_bidi(new.raw_user_meta_data->>'name') and not public.name_script_ok(new.raw_user_meta_data->>'name') then
+  if public.has_bidi(new.raw_user_meta_data->>'name') then raise exception 'bad_name_bidi' using errcode = 'PT400'; end if;   -- причина словами (сайт их и так убирает, CN1)
+  if not public.name_chars_ok(btrim(coalesce(new.raw_user_meta_data->>'name', ''))) then
     raise exception 'bad_name_letters' using errcode = 'PT400';   -- свой текст: какие буквы можно (круг 28, BC3)
   end if;
   if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 or not public.name_ok(btrim(coalesce(new.raw_user_meta_data->>'name', '')), new.id) then
@@ -459,8 +498,9 @@ grant execute on function public.sess_ok() to authenticated;   -- зовут п�
 -- держится во всех 5 повторах. Причина пишется в само значение: SQL Editor может не показать NOTICE (AJ4).
 do $$
 declare own text := (select proowner::regrole::text from pg_proc where oid = 'public.sess_ok()'::regprocedure);
-  can boolean; n_own bigint; n_ref bigint; why text; i int;
+  can boolean; n_own bigint; n_ref bigint; n_rec bigint; why text; i int;
 begin
+  perform set_config('aac.sess_check', '', false);
   for i in 1..5 loop
     why := null; n_ref := 0; n_own := null;
     -- сначала эталон, потом счёт владельца: вход между ними только прибавляет владельцу
@@ -481,7 +521,10 @@ begin
     update public.app_secrets set value = format('off (self-test %s: %s)', current_date, why) where key = 'session_check';
     raise notice 'session check turned OFF: %. Closed sessions keep working until the token ends (up to 1 hour).', why;
   elsif n_own = 0 then
-    raise notice 'session check: auth.sessions looks empty, cannot tell if it is readable; while it looks empty the check lets everyone in.';
+    -- сверяем со входами за 10 минут: сессий не видно ни при входах, ни без них — проверить нечем (строка результата: «не могу проверить», CL1)
+    begin n_rec := (select count(*) from auth.users where last_sign_in_at > now() - interval '10 minutes'); exception when others then n_rec := null; end;
+    perform set_config('aac.sess_check', 'unknown', false);
+    raise notice 'session check: auth.sessions looks empty (% sign-ins in the last 10 minutes), cannot tell if it is readable; while it looks empty the check lets everyone in.', coalesce(n_rec::text, '?');
   end if;
   if why is null and (select lower(regexp_replace(value, '\s', '', 'g')) from public.app_secrets where key = 'session_check') = 'off' then
     raise notice 'session check is OFF: old tokens work up to 1 hour after a password change. On: update public.app_secrets set value = ''on'' where key = ''session_check'';';
@@ -781,6 +824,16 @@ create trigger push_subs_limit before insert on public.push_subs for each row ex
 -- поэтому подписки со старого адреса (denisv1.github.io/aac-study, до переезда 02.11 ~18:48 UTC) удаляем.
 alter table public.push_subs add column if not exists origin text;
 delete from public.push_subs where origin is null and created_at < '2026-11-02 18:48:00+00';
+-- ключ шифрования устройства — у одной подписки: копия чужого адреса в другом написании несёт тот же ключ (круг 44, BK3/BK4).
+-- Ключ сравниваем в одном виде (base64url без «=»). Копии одного ключа (до этой проверки) — оставляем новейшую, о прочих пишем
+alter table public.push_subs add column if not exists key_norm text generated always as (translate(rtrim(p256dh, '='), '+/', '-_')) stored;
+do $k$ declare n int; begin
+  delete from public.push_subs s using (select endpoint, row_number() over (partition by key_norm order by created_at desc, endpoint) rn from public.push_subs) x
+    where s.endpoint = x.endpoint and x.rn > 1;
+  get diagnostics n = row_count;
+  if n > 0 then raise notice 'push_subs: % copies of one device key removed (newest kept)', n; end if;
+end $k$;
+create unique index if not exists push_subs_key_uniq on public.push_subs (key_norm);
 
 -- 2) Сообщения о проблемах: не больше ~4 МБ (4 фото), 10 в час и 300 всего от одного человека.
 alter table public.issues drop constraint if exists issues_info_size;
@@ -900,13 +953,17 @@ create policy "pass_changes: read own" on public.pass_changes for select to auth
 revoke insert, update, delete on public.pass_changes from anon, authenticated;
 grant select on public.pass_changes to authenticated;
 
+-- В 24 часа идёт только настоящая смена пароля самим человеком (вошёл и сменил, или «новый пароль» по своей ссылке из
+-- письма): не первый пароль после подтверждения, не сброс админом, не стирание при подтверждении и не то, что может
+-- вызвать чужой без входа (повторная регистрация на неподтверждённую почту) — круг 44, K10. Пишем строку в конце
+-- транзакции (pass_cooldown_end), когда журнал Auth уже сказал, кто менял.
 create or replace function public.pass_cooldown() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare last timestamptz;
 begin
-  -- первый пароль (регистрация) не считается; считается только замена старого
-  if new.encrypted_password is distinct from old.encrypted_password
-     and coalesce(old.encrypted_password, '') <> '' then
+  if new.encrypted_password is distinct from old.encrypted_password and coalesce(old.encrypted_password, '') <> ''
+     and coalesce(new.encrypted_password, '') <> '' and old.email_confirmed_at is not null then
+    perform set_config('aac.pass_rec', new.id::text, true);
     select changed_at into last from public.pass_changes where user_id = new.id;
     -- сброс по ссылке из письма («Забыл пароль?») не ждёт 24 часа: иначе после взлома хозяин сутки не мог вернуть
     -- аккаунт (круг 3). Признак: письмо было (recovery_sent_at) в последний час, ссылку уже открыли (токен стёрт)
@@ -921,11 +978,8 @@ begin
         end if;
       exception when others then null;   -- нет таблицы/прав — обычное правило
       end;
-      -- решение — в конце транзакции (pass_cooldown_end): сброс админом (Dashboard, admin API) ждать не должен (круг 14, AC3)
       if last is not null then perform set_config('aac.pass_cooldown', new.id::text, true); end if;
     end if;
-    insert into public.pass_changes(user_id, changed_at) values (new.id, now())
-      on conflict (user_id) do update set changed_at = excluded.changed_at;
   end if;
   return new;
 end $$;
@@ -934,19 +988,23 @@ drop trigger if exists pass_cooldown on auth.users;
 create trigger pass_cooldown before update of encrypted_password on auth.users
   for each row execute function public.pass_cooldown();
 -- Supabase Auth меняет пароль одним и тем же UPDATE и для человека, и для админа. Различаются они только журналом
--- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Журнала нет — правило 24 ч.
+-- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Админ не ждёт и не считается;
+-- журнала нет (нет прав) — как раньше: правило 24 ч и запись
 create or replace function public.pass_cooldown_end() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare acts text[];
+declare acts text[]; known boolean := true;
 begin
-  if coalesce(current_setting('aac.pass_cooldown', true), '') <> new.id::text then return null; end if;
+  if coalesce(current_setting('aac.pass_rec', true), '') <> new.id::text or coalesce(new.encrypted_password, '') = '' then return null; end if;
   begin
     select array_agg(payload->>'action') into acts from auth.audit_log_entries
       where xmin::text = (pg_current_xact_id()::xid)::text;
-  exception when others then acts := null;
+  exception when others then known := false;
   end;
-  if 'user_modified' = any(acts) and not 'user_updated_password' = any(acts) then return null; end if;
-  raise exception 'pass_cooldown' using errcode = 'PT429';
+  if known and not coalesce('user_updated_password' = any(acts), false) then return null; end if;
+  if coalesce(current_setting('aac.pass_cooldown', true), '') = new.id::text then raise exception 'pass_cooldown' using errcode = 'PT429'; end if;
+  insert into public.pass_changes(user_id, changed_at) values (new.id, now())
+    on conflict (user_id) do update set changed_at = excluded.changed_at;
+  return null;
 end $$;
 revoke execute on function public.pass_cooldown_end() from public, anon, authenticated;
 drop trigger if exists pass_cooldown_end on auth.users;

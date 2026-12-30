@@ -42,7 +42,9 @@ globalThis.fetch = async (url, init = {}) => {
   if (p === 'push_subs') {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
     const eps = q.get('endpoint') ? q.get('endpoint').replace(/^in\.\(|^eq\.|\)$/g, '').split(',').map((e) => e.replace(/^"|"$/g, '')) : null;
-    return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))), q));
+    const kn = q.get('key_norm') ? q.get('key_norm').replace(/^eq\./, '') : null;   // ключ устройства (BK3/BK4)
+    return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))
+      && (!kn || s.p256dh.replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_') === kn)), q));
   }
   if (p === 'profiles' && q.get('role')) return J(W.profiles.filter((x) => x.role === 'admin'));
   if (p === 'profiles' && !q.get('id')) return J(page(W.profiles, q));
@@ -67,7 +69,7 @@ const tick = async (key = W.cron) => { const r = await handler(new Request('http
 
 let passed = 0, failed = 0;
 async function step(name, fn) { try { await fn(); passed++; console.log('  ok   ' + name); } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.stack || e).split('\n').slice(0, 5).join('\n       ')); } }
-const sub = (uid, lang) => ({ user_id: uid, endpoint: 'https://fcm.googleapis.com/fcm/send/' + uid, p256dh: 'p', auth: 'a', lang, origin: 'https://aac-study.github.io' });
+const sub = (uid, lang) => ({ user_id: uid, endpoint: 'https://fcm.googleapis.com/fcm/send/' + uid, p256dh: 'p' + uid, auth: 'a', lang, origin: 'https://aac-study.github.io' });
 function reset() {
   W.items = [{ id: 'sql-1', due: '2026-11-20T12:00:00+02:00', title: { he: 'SQL', ru: 'Задание SQL', en: 'SQL task' } }, { id: 'old', due: '2026-10-01T12:00:00+02:00', title: { ru: 'Старое' } }];
   W.subs = [sub('dflt', 'ru'), sub('off', 'ru'), sub('ny', 'en'), sub('done', 'ru'), sub('auto', 'he')];

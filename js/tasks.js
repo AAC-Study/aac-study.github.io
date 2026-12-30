@@ -792,13 +792,17 @@
   document.addEventListener('userchange', function () {
     var u = Store.auth.current(), id = u ? u.id : null;
     if (id === ansUser) return;
-    ansUser = id; drafts = {};   // черновики в памяти — чужие; ответы из localStorage при выходе убирает store.js (forgetAnswers)
+    if (ansUser && !id) {   // вышел — его ответы из этого браузера убираем (черновики и так под его id)
+      try { Object.keys(localStorage).forEach(function (k) { if (k.indexOf('tk_ans:' + ansUser + ':') === 0) localStorage.removeItem(k); }); } catch (e) { /* */ }
+    }
+    ansUser = id; drafts = {};   // и черновики в памяти — чужие
   });
   var saveTimers = {};
+  /* только на правку человека: at — время правки, по нему с сервером решается, чей черновик новее (CA1) */
   function saveDraft(key, st) {
+    st.at = Date.now();
     clearTimeout(saveTimers[key]);
     saveTimers[key] = setTimeout(function () {
-      st.at = Date.now();
       var data = { strokes: st.strokes, text: st.text, mode: st.mode, answer: st.answer, at: st.at };
       if (!U.storage.set(draftKey(key), data)) {          // места мало: сохраняем хотя бы текст и ответ
         U.storage.set(draftKey(key), { strokes: [], text: st.text, mode: st.mode, answer: st.answer, at: st.at });
@@ -965,9 +969,10 @@
       saveDraft(key, st);
     });
 
-    function setMode(m) {
+    function setMode(m, edit) {
       if (codeLang) m = 'type';
-      st.mode = m; saveDraft(key, st);
+      st.mode = m;
+      if (edit) saveDraft(key, st);   // открытие окна и черновик с сервера — не правка: не сохраняем и не шлём (CA1)
       modeDraw.setAttribute('aria-pressed', m === 'draw' ? 'true' : 'false');
       modeType.setAttribute('aria-pressed', m === 'type' ? 'true' : 'false');
       work.classList.toggle('is-type', m === 'type');
@@ -977,8 +982,8 @@
       if (m === 'draw') draft.refresh();
       else lastField = textArea;
     }
-    modeDraw.addEventListener('click', function () { setMode('draw'); });
-    modeType.addEventListener('click', function () { setMode('type'); textArea.focus(); });
+    modeDraw.addEventListener('click', function () { setMode('draw', true); });
+    modeType.addEventListener('click', function () { setMode('type', true); textArea.focus(); });
     textArea.addEventListener('input', function () { st.text = textArea.value; saveDraft(key, st); });
 
     /* ---- answer ---- */
@@ -1184,10 +1189,7 @@
 
     /* черновик с другого устройства новее — подставляем его (рисунок, текст, ответ) */
     if (window.DraftSync) DraftSync.pull(key).then(function (r) {
-      if (!r || closed) return;
-      // тот же черновик, но ответ здесь убран при выходе (BY1) — берём ответ с сервера
-      if (r.at === st.at && !st.answer && r.answer && answerInput) { st.answer = r.answer; answerInput.value = r.answer; U.storage.set(ansKey(key), r.answer); updateCheck(); return; }
-      if (!(r.at > (st.at || 0))) return;
+      if (!r || closed || !(r.at > (st.at || 0))) return;   // правка здесь (и пока шёл запрос) новее — остаётся своя
       if (!r.big) st.strokes = Array.isArray(r.strokes) ? r.strokes : [];   // слишком большой рисунок на сервер не уходит — оставляем свой
       st.text = r.text || ''; st.answer = r.answer != null ? r.answer : st.answer; st.at = r.at;
       draft.setStrokes(st.strokes);

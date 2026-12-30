@@ -83,8 +83,10 @@ begin
     select s.lvl into need from public.sc_style_levels s where s.kind = 'frame' and s.id = new.frame;
     if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
   end if;
-  if new.name is distinct from old.name and not public.has_bidi(new.name) and not public.name_script_ok(new.name) then raise exception 'sc_err_name_letters'; end if;   -- круг 28, BC3
+  if new.name is distinct from old.name and public.has_bidi(new.name) then raise exception 'sc_err_bidi'; end if;   -- причина словами (CN1)
+  if new.name is distinct from old.name and not public.name_chars_ok(new.name) then raise exception 'sc_err_name_letters'; end if;   -- круги 28 (BC3), 44 (K21)
   if new.name is distinct from old.name and (char_length(new.name) > 64 or not public.name_ok(new.name, new.id)) then raise exception 'sc_err_bad_name'; end if;
+  if new.name is distinct from old.name then perform public.sc_rate_take('name', 5, 17280); end if;   -- 5 смен, дальше одна в 4.8 ч (~5 в сутки, K22)
   -- аватарка — только свой файл в нашем бакете avatars (иначе чужая ссылка-счётчик или 50 МБ data:)
   if new.avatar_url is distinct from old.avatar_url and new.avatar_url is not null then
     api := (select value from public.app_secrets where key = 'api_url');   -- адрес проекта, его пишет setup.html
@@ -298,9 +300,17 @@ begin
     raise exception 'sc_err_restore_late';
   end if;
   if public.sc_blocked_either(me, p_other) then raise exception 'sc_err_blocked'; end if;
+  -- второй после удаления отклонил заявку — вернуть без его согласия нельзя: сайт шлёт обычную заявку (круг 44, CP2)
+  if exists(select 1 from public.user_marks d join public.user_marks r on r.owner_id = me and r.target_id = p_other
+            where d.owner_id = p_other and d.target_id = me and d.declined_at >= r.removed_at) then
+    raise exception 'sc_err_restore_late';
+  end if;
   insert into public.friendships(user_a, user_b) values (least(me, p_other), greatest(me, p_other)) on conflict do nothing;
   perform public.sc_mark(me, p_other, 'removed', false);
   update public.user_marks set declined_at = null where (owner_id = me and target_id = p_other) or (owner_id = p_other and target_id = me);
+  -- снова друзья: старые заявки и их красные точки больше не нужны
+  delete from public.friend_requests where (from_id = me and to_id = p_other) or (from_id = p_other and to_id = me);
+  update public.sc_notifications set seen = true where kind = 'request' and ((user_id = me and actor_id = p_other) or (user_id = p_other and actor_id = me));
   return 'friend';
 end $$;
 
@@ -567,32 +577,36 @@ language plpgsql stable security definer set search_path = public, pg_temp as $$
 begin
   if not exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid()) then raise exception 'sc_err_not_member'; end if;
 end $$;
--- запрещённые слова ищем «на вид», как имена (name_key): без невидимых и надстрочных знаков (и зачёркивания U+0336),
--- NFKD (ｐｌｏｈ → ploh), похожие латинские/кириллические буквы — одни и те же; знаки внутри слова («пло·хое», «пло-хое»)
--- не разрывают слово. Пробелы остаются границей: слово не ищем через два соседних (круг 19, AM2)
-create or replace function public.sc_text_key(p text) returns text
+-- запрещённые слова (круг 44, CM1): целым словом — по границам букв/цифр (и целым словом без знаков внутри: «пло-хое»);
+-- запись не из букв («п***р», эмодзи) — целым куском между пробелами. Сравниваем «на вид»: NFKD, без надстрочных и невидимых,
+-- строчные, похожие латинские/кириллические/греческие буквы и конечные формы иврита — одни. Тот же код — js/social.js (ban-rule; тест сверяет)
+create or replace function public.sc_ban_fold(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
-  select btrim(regexp_replace(regexp_replace(public.name_key(regexp_replace(coalesce(p, ''), '\s+', '|', 'g')),
-    '[^[:alnum:]|]+', '', 'g'), '\|+', ' ', 'g'));
+  select translate(lower(regexp_replace(normalize(coalesce(p, ''), nfkd), '[\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0]', '', 'g')),
+    'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ', 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag');
 $$;
+-- materialized: формы текста — один раз, а не на каждую из 200 записей (4000 знаков < 50 мс)
 create or replace function public.sc_has_banned(p_words text[], p_text text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
+  with f as materialized (select btrim(regexp_replace(public.sc_ban_fold(p_text), '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'), ' ') t),
+  v as materialized (select ' ' || btrim(regexp_replace(t, '[^0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+', ' ', 'g'), ' ') || ' ' a,
+               ' ' || btrim(regexp_replace(regexp_replace(t, '[^0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af ]+', '', 'g'), ' +', ' ', 'g'), ' ') || ' ' b,
+               ' ' || t || ' ' c0,
+               ' ' || regexp_replace(regexp_replace(t, '(^| )[(\[«„“‘"'']+', '\1', 'g'), '[.,!?;:)\]»”’"'']+(?= |$)', '', 'g') || ' ' c from f)
   select p_text is not null and exists(
-    select 1 from (select public.sc_text_key(p_text) t) x, unnest(coalesce(p_words, '{}')) w, public.sc_text_key(w) k
-    where k <> '' and position(k in x.t) > 0);
+    select 1 from v, unnest(coalesce(p_words, '{}')) w,
+      lateral (select btrim(regexp_replace(public.sc_ban_fold(w), '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+', ' ', 'g'), ' ') e) k
+    where k.e <> '' and case when k.e ~ '^[0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af ]+$' then position(' ' || k.e || ' ' in v.a) > 0 or position(' ' || k.e || ' ' in v.b) > 0
+                             else position(' ' || k.e || ' ' in v.c) > 0 or position(' ' || k.e || ' ' in v.c0) > 0 end);
 $$;
--- ссылка (круг 43, CI4–CI6): http(s):// или www.; «метка.зона/…» для любой зоны из большого списка; «метка.зона» без пути —
--- только для веб-зон, которых нет в коде (com, ru, рф, de…): this.name, user.id, java.io, app.run(), main.py — не ссылки.
--- Ещё IPv4 (1.2.3.4) и punycode (xn--). Сначала приводим текст: NFKC, без невидимых знаков, 。 → «.», строчные (CI5).
--- Тот же код — в js/social.js (linkNorm, LINK_RE; тест social.db сверяет на списках и случайных строках)
-create or replace function public.sc_link_norm(p text) returns text
-language sql immutable set search_path = public, pg_temp as $$
-  select lower(translate(regexp_replace(normalize(coalesce(p, ''), NFKC), '[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U000e0000-\U000e0fff]+', '', 'g'), '。', '.'));
-$$;
+-- ссылка — ровно то, что чат делает кликабельным (круг 44, CK1): http(s):// где угодно, www. — не после буквы или цифры;
+-- до пробела (как \s в JS) или < > " ', без точки, запятой, скобки… в конце. Текст — как есть, без приведения:
+-- «example.com» без www — просто текст. Тот же шаблон — в js/social.js (LINK_RE; тест social.db сверяет)
 create or replace function public.sc_has_link(p_text text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
-  select coalesce(public.sc_link_norm(p_text) ~ '(https?://|www\.)[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|(^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(ac|ad|ae|af|ag|agency|ai|al|am|ao|app|aq|ar|art|as|at|au|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|biz|bj|blog|bm|bn|bo|br|bs|bt|bw|by|bz|ca|cc|cd|center|cf|cg|ch|ci|ck|cl|cloud|club|cm|cn|co|com|cr|cs|cu|cv|cw|cx|cy|cz|de|design|dev|digital|dj|dk|dm|do|dz|ec|edu|ee|eg|email|er|es|et|eu|fi|fj|fk|fm|fo|fr|fun|ga|games|gd|ge|gf|gg|gh|gi|gl|gm|gn|go|gov|gp|gq|gr|gs|gt|gu|gw|gy|help|hk|hm|hn|hr|ht|hu|icu|id|ie|il|im|in|info|ink|int|io|iq|ir|is|it|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|life|link|live|lk|lol|lr|ls|lt|lu|lv|ly|ma|mc|md|me|media|mg|mh|mil|mk|ml|mm|mn|mo|mobi|moe|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|name|nc|ne|net|news|nf|ng|ni|nl|no|np|nr|nu|nz|om|one|online|org|pa|page|pe|pf|pg|ph|pk|pl|plus|pm|pn|pr|pro|ps|pt|pw|py|qa|re|ro|rs|ru|run|rw|sa|sb|sc|sd|se|sg|sh|shop|si|site|sk|sl|sm|sn|so|space|sr|ss|st|store|studio|su|sv|sx|sy|sz|tc|td|tech|tf|tg|th|tj|tk|tl|tm|tn|to|today|top|tr|ts|tt|tv|tw|tz|ua|ug|uk|us|uy|uz|va|vc|ve|vg|vi|vip|vn|vu|website|wf|wiki|win|world|ws|xyz|ye|yt|za|zm|zw|бел|ком|мкд|мон|онлайн|орг|рус|рф|сайт|срб|укр|қаз|ישראל)/|(^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(com|ru|рф|рус|su|ua|укр|by|бел|kz|қаз|uz|de|fr|uk|eu|il|ישראל|онлайн|сайт|online|site|xyz|shop|club|live|bet|sbs|bond|xxx)($|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea.])((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])($|[^0-9.]|\.([^0-9]|$))|xn--[a-z0-9-]*\.[a-z0-9]|\.xn--[a-z0-9]', false);
+  select coalesce(p_text ~ '(^|[^A-Za-z0-9_])[wW][wW][wW]\.[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]|[hH][tT][tT][pP][sS]?://[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]', false);
 $$;
+drop function if exists public.sc_link_norm(text);
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
 -- Быстрая проверка. Storage проверяет права в отдельной транзакции, которую откатывает, поэтому очередь здесь
 -- не помогает: точный подсчёт одновременных загрузок — в триггере storage_quota ниже (проверка 28.12, круг 2).
@@ -804,10 +818,11 @@ revoke execute on function public.sc_rate_take(text, real, real) from public, an
 
 create or replace function public.sc_msg_before_insert() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb; sent timestamptz;
+declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb; sent timestamptz; took boolean := false; was public.messages;
 begin
   if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
-  select * into c from public.chats where id = new.chat_id;
+  -- порядок блокировок везде один: строка чата → лимиты (sc_rate, sc_quota) → участники, прочтения, отправки (круг 44, CI2/CI3)
+  select * into c from public.chats where id = new.chat_id for no key update;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
   if coalesce(current_setting('sc.internal', true), '') <> '1' then perform public.sc_need_member(new.chat_id); end if;   -- BN3
   new.created_at := now(); new.updated_at := now(); new.deleted := false; new.edited_at := null; new.expires_at := null;
@@ -817,6 +832,19 @@ begin
     if coalesce(current_setting('sc.internal', true), '') <> '1' then raise exception 'sc_err_no_rights'; end if;
   else
     if me is null then raise exception 'sc_err_auth'; end if;
+    -- повтор после потерянного ответа: уже сохранено — «отправлено» до лимитов и медленного режима; другое содержимое под тем же id — нельзя (круг 44, CQ1)
+    if new.client_id is not null then
+      select * into was from public.messages where sender_id = me and client_id = new.client_id;
+      if was.id is not null then
+        if was.chat_id = new.chat_id and was.kind = new.kind and was.media_path is not distinct from new.media_path
+           and (was.edited_at is not null or was.body is not distinct from new.body or (was.body is null and btrim(coalesce(new.body, '')) = ''))
+           and (was.reply_to is not distinct from new.reply_to or (was.reply_to is null and not exists(select 1 from public.messages r where r.id = new.reply_to and r.chat_id = new.chat_id)))
+           and (new.kind <> 'file' or was.file_name is not distinct from new.file_name) then
+          raise exception 'sc_err_sent' using errcode = '23505';   -- сайт по 23505 берёт сохранённое сообщение
+        end if;
+        raise exception 'sc_err_generic';
+      end if;
+    end if;
     perform public.sc_rate_take('msg', 10, 2);   -- защита от спама: 10 подряд, дальше 1 в 2 с
     new.sender_id := me;
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
@@ -842,11 +870,10 @@ begin
       select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
       if not found then raise exception 'sc_err_generic'; end if;
       if md->>'size' ~ '^[0-9]{1,15}$' then new.file_size := least((md->>'size')::bigint, 2147483647)::int; end if;
-      -- путь занят другим сообщением (или был занят) — нельзя; повтор того же сообщения (тот же client_id) дойдёт до 23505 (AV1)
+      -- путь одноразовый: занят другим сообщением (или был занят) — нельзя; повтор того же сообщения отвечен выше (CQ1)
       insert into public.chat_paths(h, path, chat_id, user_id) values (md5(new.media_path)::uuid, new.media_path, new.chat_id, me) on conflict (h) do nothing;
-      if not found and not exists(select 1 from public.messages x where x.media_path = new.media_path and x.sender_id = me and x.client_id = new.client_id) then
-        raise exception 'sc_err_generic';
-      end if;
+      took := found;
+      if not took then raise exception 'sc_err_generic'; end if;
       if new.file_size is not null and (new.file_size < 0 or new.file_size > 10485760) then raise exception 'sc_err_generic'; end if;
       if new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
     else
@@ -878,8 +905,11 @@ begin
           raise exception 'sc_err_slow' using hint = wait::text;
         end if;
       end if;
+      -- отказ без отката: попытка остаётся в лимите сообщений (sc_rate выше), перебором слова не подобрать (CM1).
+      -- Строку не пишем, файл снова свободен; сайт по пустому ответу пишет «запрещённое слово»
       if public.sc_has_banned(c.banned_words, new.body) or public.sc_has_banned(c.banned_words, new.file_name) then
-        raise exception 'sc_err_banned_word';
+        if took then delete from public.chat_paths where h = md5(new.media_path)::uuid; end if;
+        return null;
       end if;
     end if;
     insert into public.chat_reads(chat_id, user_id, last_read_at, last_sent_at) values (c.id, me, now(), now())   -- закрыто (BE3, BH1)
@@ -913,11 +943,11 @@ begin
   if new.sender_id is null and old.sender_id is not null
      and not exists(select 1 from public.profiles where id = old.sender_id) then return new; end if;
   if old.deleted or old.kind not in ('text', 'photo', 'file') then raise exception 'sc_err_no_rights'; end if;
+  select * into c from public.chats where id = old.chat_id for no key update;   -- строка чата — первой, как везде (CI2/CI3)
   perform public.sc_rate_take('edit', 10, 3);
   if new.body is not null and btrim(new.body) = '' then new.body := null; end if;
   if old.kind = 'text' and new.body is null then raise exception 'sc_err_empty'; end if;
   if old.kind <> 'text' and new.body is not null and char_length(new.body) > 1000 then raise exception 'sc_err_too_long'; end if;
-  select * into c from public.chats where id = old.chat_id;
   -- править можно, только если сейчас мог бы и написать: не выгнан, не ограничен, всё ещё друзья (проверка 28.12)
   select * into m from public.chat_members where chat_id = old.chat_id and user_id = old.sender_id;
   if m.user_id is null or not public.me_ok() then raise exception 'sc_err_not_member'; end if;
@@ -953,19 +983,25 @@ end $$;
 drop trigger if exists sc_messages_bu on public.messages;
 create trigger sc_messages_bu before update on public.messages
   for each row execute function public.sc_msg_before_update();
--- символы направления текста, сохранённые до круга 19 (имя файла, название и описание группы), убираем (круг 20, AO7).
+-- символы направления текста, сохранённые раньше (имя файла, название и описание группы, ник), убираем — только сами знаки (круги 20 AO7, 44 CN1).
+-- Название из одних знаков — «Группа» на языке владельца (по его уведомлениям), иначе по умолчанию сайта — иврит.
 -- Установка идёт без пользователя (is_service): триггеры правок их пропускают. Ошибка — не роняет установку.
 do $$
 declare n int;
 begin
   begin
-    update public.messages set file_name = nullif(regexp_replace(file_name, '[\u202A-\u202E\u2066-\u2069]', '', 'g'), '')
-      where public.has_bidi(file_name);
+    update public.messages set file_name = nullif(regexp_replace(file_name, '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]', '', 'g'), '')
+      where file_name ~ '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]';
     get diagnostics n = row_count; if n > 0 then raise notice 'bidi: % file name(s) cleaned', n; end if;
-    update public.chats set title = coalesce(nullif(btrim(regexp_replace(title, '[\u202A-\u202E\u2066-\u2069]', '', 'g')), ''), 'Group'),
-                            about = nullif(btrim(regexp_replace(about, '[\u202A-\u202E\u2066-\u2069]', '', 'g')), '')
-      where public.has_bidi(title) or public.has_bidi(about);
+    update public.chats c set title = coalesce(nullif(btrim(regexp_replace(title, '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]', '', 'g')), ''),
+                              case (select s.lang from public.push_subs s where s.user_id = c.owner_id order by s.created_at desc limit 1)
+                                when 'ru' then 'Группа' when 'en' then 'Group' else 'קבוצה' end),
+                            about = nullif(btrim(regexp_replace(about, '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]', '', 'g')), '')
+      where title ~ '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]' or about ~ '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]';
     get diagnostics n = row_count; if n > 0 then raise notice 'bidi: % group(s) cleaned', n; end if;
+    update public.profiles set name = coalesce(nullif(btrim(regexp_replace(name, '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]', '', 'g')), ''), 'User ' || left(id::text, 4))
+      where name ~ '[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]';
+    get diagnostics n = row_count; if n > 0 then raise notice 'bidi: % name(s) cleaned', n; end if;
   exception when others then raise notice 'bidi cleanup skipped: %', sqlerrm;
   end;
 end $$;
@@ -1029,6 +1065,16 @@ $$;
 create or replace function public.sc_muted(p_chat uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
   select coalesce((select r.muted from public.chat_reads r where r.chat_id = p_chat and r.user_id = auth.uid()), false) and public.me_ok();
+$$;
+-- сколько секунд ещё ждать медленного режима — по часам сервера (как проверка в sc_msg_before_insert): отсчёт на сайте
+-- не зависит от часов устройства; выключили режим или сделали админом — 0 (круг 44, CD3)
+create or replace function public.sc_slow_left(p_chat uuid) returns int
+language sql stable security definer set search_path = public, pg_temp as $$
+  select coalesce((select greatest(0, ceil(extract(epoch from (s.at + make_interval(secs => c.slow_sec) - now()))))::int
+    from public.chats c
+    join public.chat_members m on m.chat_id = c.id and m.user_id = auth.uid() and m.role not in ('owner', 'admin')
+    join public.chat_sent s on s.chat_id = c.id and s.user_id = auth.uid()
+    where c.id = p_chat and c.kind = 'group' and c.slow_sec > 0 and public.me_ok()), 0);
 $$;
 
 -- время — только в chat_reads, у всех (BE3)
@@ -1170,8 +1216,8 @@ begin
   if coalesce(cardinality(p_users), 0) > 50 then raise exception 'sc_err_group_full'; end if;
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   if not public.sc_can(p_chat, me, 'add') then raise exception 'sc_err_no_rights'; end if;
+  perform 1 from public.chats where id = p_chat for update;   -- одновременные добавления по очереди: не больше 50; строка чата — первой (CI2)
   perform public.sc_rate_take('gmod', 20, 6);   -- добавить, выгнать и бан — один общий лимит (круг 28, BD6)
-  perform 1 from public.chats where id = p_chat for update;   -- одновременные добавления по очереди: не больше 50
   foreach x in array coalesce(p_users, '{}') loop
     continue when x = me or exists(select 1 from public.chat_members where chat_id = p_chat and user_id = x);
     if not public.sc_are_friends(me, x) then raise exception 'sc_err_not_friends'; end if;
@@ -1236,6 +1282,7 @@ begin
   -- роли и права в группе меняем по очереди, и свою строку и цель читаем уже после очереди: иначе «повысить» шло мимо
   -- одновременного «снять/выгнать» его назначившего — назначенный оставался админом и повышал того обратно (CH1)
   perform 1 from public.chats where id = p_chat for update;
+  if p_action in ('kick', 'ban') then perform public.sc_rate_take('gmod', 20, 6); end if;   -- общий с добавлением (BD6); сразу за строкой чата, как в sc_group_add (CI2)
   select * into a from public.chat_members where chat_id = p_chat and user_id = me;
   if a.user_id is null then raise exception 'sc_err_not_member'; end if;
   perform public.sc_need_user(p_user);
@@ -1245,7 +1292,6 @@ begin
 
   if p_action in ('kick', 'ban', 'restrict', 'unrestrict') then
     if not public.sc_can(p_chat, me, 'ban') then raise exception 'sc_err_no_rights'; end if;
-    if p_action in ('kick', 'ban') then perform public.sc_rate_take('gmod', 20, 6); end if;   -- общий с добавлением (BD6)
     -- админа может ограничить только владелец или тот, кто его назначил
     if t.role = 'admin' and not (a.role = 'owner' or t.promoted_by = me) then raise exception 'sc_err_no_rights'; end if;
     if p_action = 'ban' then
@@ -1312,6 +1358,8 @@ create or replace function public.sc_leave(p_chat uuid) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid(); r text;
 begin
+  perform 1 from public.chats where id = p_chat and kind = 'group' for update;   -- строка чата — первой, как в sc_member_action (CI3)
+  perform public.sc_rate_take('leave', 20, 6);   -- выйти/войти по кругу — не бесплатные строки без конца (CJ2)
   select m.role into r from public.chat_members m join public.chats c on c.id = m.chat_id
     where m.chat_id = p_chat and m.user_id = me and c.kind = 'group';
   if r is null then raise exception 'sc_err_not_member'; end if;
@@ -1342,8 +1390,8 @@ declare me uuid := public.sc_uid(); k text; w text[];
 begin
   perform public.sc_need_member(p_chat);   -- BN3: до лимита частоты и прав
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
+  perform 1 from public.chats where id = p_chat for update;   -- p_add/p_pin/p_info — тоже права: по очереди с sc_member_action (CH1); первой (CI2)
   perform public.sc_rate_take('gupd', 20, 2);   -- правки группы по кругу (круг 27, BA1)
-  perform 1 from public.chats where id = p_chat for update;   -- p_add/p_pin/p_info — тоже права: по очереди с sc_member_action (CH1)
   if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["int",0,86400],"autodel_sec":["int",0,31622400],
       "banned_words":["array"],"only_admins":["boolean"],"p_text":["boolean"],"p_photos":["boolean"],"p_files":["boolean"],"p_stickers":["boolean"],
       "p_links":["boolean"],"p_reactions":["boolean"],"p_add":["boolean"],"p_pin":["boolean"],"p_info":["boolean"]}') then raise exception 'sc_err_generic'; end if;
@@ -1513,7 +1561,7 @@ begin
     'sc_group_add(uuid, uuid[])', 'sc_member_action(uuid, uuid, text, text, jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid, jsonb)', 'sc_pin_message(uuid, bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint, text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid, boolean)', 'sc_here(uuid, boolean)',
-    'sc_read_state(uuid)', 'sc_muted(uuid)'] loop
+    'sc_read_state(uuid)', 'sc_muted(uuid)', 'sc_slow_left(uuid)'] loop
     execute format('revoke execute on function public.%s from public, anon', f);
     execute format('grant execute on function public.%s to authenticated', f);
   end loop;
@@ -1839,33 +1887,104 @@ grant delete on public.issues to authenticated;   -- удалить может �
 -- PostgREST вызывает эту функцию перед каждым запросом (Supabase: Securing your API → pre-request). Одна проверка
 -- на запрос вместо проверки в каждой политике (круг 14, AC1/AC2). Файлы (Storage) проверяют свои политики.
 -- Любая своя ошибка — пропускаем запрос: эта функция не должна положить сайт (круг 15, AF2).
-create or replace function public.api_pre_request() returns void
+-- почему вход закрыт — сайт пишет причину словами (круг 44, CL3): заблокирован / сменили пароль (после выдачи токена) / вышли где-то ещё
+create or replace function public.sess_why() returns text
 language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare ok boolean := true;
+declare c jsonb; u uuid;
+begin
+  c := nullif(current_setting('request.jwt.claims', true), '')::jsonb; u := (c->>'sub')::uuid;
+  if exists(select 1 from public.profiles where id = u and banned) then return 'banned'; end if;
+  begin if exists(select 1 from auth.users where id = u and banned_until > now()) then return 'banned'; end if; exception when others then null; end;
+  if exists(select 1 from public.pass_changes where user_id = u and changed_at >= to_timestamp((c->>'iat')::bigint)) then return 'password'; end if;
+  return 'signout';
+exception when others then return 'signout';
+end $$;
+revoke execute on function public.sess_why() from public, anon, authenticated;
+-- Один человек не занимает базу (круг 44, CP1/K19): у вошедшего не больше 4 запросов к базе сразу, у гостя — 2 на адрес.
+-- Лишний сразу получает «занято» (PT429, hint busy), сайт сам повторяет его через долю секунды. Служба и SQL — без счёта
+create or replace function public.api_pre_request() returns void
+language plpgsql volatile security definer set search_path = public, pg_temp as $$
+declare ok boolean := true; who text; n int; got boolean := false; h json;
 begin
   begin ok := coalesce(public.sess_ok(), true); exception when others then ok := true; end;
-  if not ok then raise exception 'session_revoked' using errcode = 'PT401'; end if;
+  if not ok then raise exception 'session_revoked' using errcode = 'PT401', hint = public.sess_why(); end if;
+  begin
+    who := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role';
+    if who is distinct from 'service_role' then
+      who := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'; n := 4;
+      if who is null then
+        h := nullif(current_setting('request.headers', true), '')::json;
+        who := 'ip:' || coalesce(h->>'cf-connecting-ip', btrim(split_part(h->>'x-forwarded-for', ',', 1)), ''); n := 2;
+      end if;
+      for i in 1..n loop
+        got := pg_try_advisory_xact_lock(hashtext('aac_req:' || who), i);   -- до конца запроса
+        exit when got;
+      end loop;
+    else got := true;
+    end if;
+  exception when others then got := true;   -- своя ошибка не кладёт сайт
+  end;
+  if not got then raise exception 'busy' using errcode = 'PT429', hint = 'busy'; end if;
+end $$;
+-- запрос сайта не длиннее 5 с (гостя — 3 с); установка (postgres) и служба (service_role) — как были
+do $$ begin
+  alter role authenticated set statement_timeout = '5s';
+  alter role anon set statement_timeout = '3s';
+exception when others then raise notice 'statement_timeout: %', sqlerrm;
 end $$;
 
 -- Строка результата установки (круг 18, AL3): что не вышло, видно в результате Run, а не только в NOTICE
 -- (SQL Editor может их не показать). Смотрим на итог в базе; чистку оформления — по отметке из её блока.
 create or replace function public.setup_report() returns text
 language plpgsql set search_path = public, pg_temp as $$
-declare out text := ''; bad boolean := false; ok boolean; c text[];
+declare out text := ''; bad boolean := false; ok boolean; c text[]; v text;
 begin
-  -- каждая проверка — отдельный запрос: нет прав на одну таблицу — ✗ только у неё
+  -- каждая ✓ — проверка самого итога (круг 44, K15); отдельный запрос: нет прав на одну таблицу — ✗ только у неё
   foreach c slice 1 in array array[
-    ['Напоминания', 'select exists(select 1 from pg_extension where extname = ''pg_cron'')'],
-    ['Аватарки', 'select exists(select 1 from storage.buckets where id = ''avatars'' and allowed_mime_types is not null)'],
-    ['Файлы чата', 'select exists(select 1 from storage.buckets where id = ''chat'' and not public and allowed_mime_types is not null)'],
-    ['Лимит файлов', 'select exists(select 1 from pg_trigger where tgname = ''aac_storage_quota'' and tgrelid = ''storage.objects''::regclass)'],
-    ['Без 2FA', 'select exists(select 1 from pg_trigger where tgname = ''mfa_block'' and tgrelid = ''auth.mfa_factors''::regclass) and not exists(select 1 from auth.mfa_factors)'],
-    ['Выход сразу', 'select exists(select 1 from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname = ''authenticator'' and ''pgrst.db_pre_request=public.api_pre_request'' = any(s.setconfig))'],
+    ['Напоминания', 'select exists(select 1 from pg_extension where extname = ''pg_net'') and exists(select 1 from cron.job where jobname = ''hw-remind'' and active'
+      || ' and schedule = ''*/10 * * * *'' and command like ''%/functions/v1/push''''%'' and command like ''%''''action'''', ''''hw_tick''''%'' and command like ''%key = ''''cron_key''''%'')'],
+    ['Аватарки', 'select exists(select 1 from storage.buckets where id = ''avatars'' and public and file_size_limit = 204800'
+      || ' and (select array_agg(x order by x collate "C") from unnest(allowed_mime_types) x) = array[''image/jpeg'', ''image/png'', ''image/webp''])'],
+    ['Файлы чата', 'select exists(select 1 from storage.buckets where id = ''chat'' and not public and file_size_limit = 10485760'
+      || ' and (select array_agg(x order by x collate "C") from unnest(allowed_mime_types) x) = array[''application/msword'', ''application/octet-stream'', ''application/pdf'','
+      || ' ''application/vnd.ms-excel'', ''application/vnd.ms-powerpoint'', ''application/vnd.openxmlformats-officedocument.presentationml.presentation'','
+      || ' ''application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'', ''application/vnd.openxmlformats-officedocument.wordprocessingml.document'','
+      || ' ''application/x-zip-compressed'', ''application/zip'', ''image/gif'', ''image/jpeg'', ''image/png'', ''image/webp'', ''text/plain''])'],
+    -- правила Storage — ровно наши 7: лишнее правило (например, «читать всем») — ✗
+    ['Правила файлов', 'select (select array_agg(policyname || ''|'' || cmd || ''|'' || array_to_string(roles, '','') order by policyname collate "C") from pg_policies where schemaname = ''storage'' and tablename = ''objects'')'
+      || ' = array[''avatars: delete own|DELETE|authenticated'', ''avatars: read own|SELECT|authenticated'', ''avatars: update own|UPDATE|authenticated'', ''avatars: upload own|INSERT|authenticated'','
+      || ' ''chat files: delete own|DELETE|authenticated'', ''chat files: members read|SELECT|authenticated'', ''chat files: upload own|INSERT|authenticated'']'
+      || ' and not exists(select 1 from (select policyname n, coalesce(qual, '''') || coalesce(with_check, '''') e from pg_policies where schemaname = ''storage'' and tablename = ''objects'') x'
+      || '   where not (x.e like ''%bucket_id = '''''' || case when x.n like ''avatars:%'' then ''avatars'' else ''chat'' end || ''''''::text%'' and x.e ~ ''(sess_ok|avatar_upload_ok|sc_can_upload|sc_chat_file_ok|sc_file_del_ok)\(''))'],
+    ['Лимит файлов', 'select exists(select 1 from pg_trigger where tgname = ''aac_storage_quota'' and tgrelid = ''storage.objects''::regclass and tgenabled <> ''D'')'],
+    ['Без 2FA', 'select exists(select 1 from pg_trigger where tgname = ''mfa_block'' and tgrelid = ''auth.mfa_factors''::regclass and tgenabled <> ''D'') and not exists(select 1 from auth.mfa_factors)'],
+    ['Выход сразу', 'select exists(select 1 from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname = ''authenticator'' and ''pgrst.db_pre_request=public.api_pre_request'' = any(s.setconfig))'
+      || ' and has_function_privilege(''anon'', ''public.api_pre_request()'', ''execute'') and has_function_privilege(''authenticated'', ''public.api_pre_request()'', ''execute'')'],
+    -- функции: сайт может звать всё из списка, и ничего сверх списка и помощников политик; гостю — только две
+    ['Функции', 'select not exists(select 1 from unnest(public.setup_site_fns()) f where to_regprocedure(''public.'' || f) is null or not has_function_privilege(''authenticated'', to_regprocedure(''public.'' || f), ''execute''))'
+      || ' and not exists(select 1 from pg_proc p where p.pronamespace = ''public''::regnamespace and not exists(select 1 from pg_depend d where d.objid = p.oid and d.deptype = ''e'')'
+      || '   and (has_function_privilege(''anon'', p.oid, ''execute'') and p.oid not in (''public.api_pre_request()''::regprocedure, ''public.report_issue_guest(jsonb)''::regprocedure)'
+      || '     or has_function_privilege(''authenticated'', p.oid, ''execute'') and p.oid <> ''public.api_pre_request()''::regprocedure'
+      || '       and not exists(select 1 from unnest(public.setup_site_fns()) f where to_regprocedure(''public.'' || f) = p.oid)'
+      || '       and not exists(select 1 from pg_policy pol join pg_depend d on d.classid = ''pg_policy''::regclass and d.objid = pol.oid and d.refobjid = p.oid)))'],
+    -- таблицы: у всех включён RLS, гость не читает и не пишет ни одну, секреты не видит никто снаружи
+    ['Таблицы', 'select not exists(select 1 from pg_class c where c.relnamespace = ''public''::regnamespace and c.relkind = ''r'''
+      || ' and (not c.relrowsecurity or has_table_privilege(''anon'', c.oid, ''SELECT,INSERT,UPDATE,DELETE'')))'
+      || ' and not has_table_privilege(''authenticated'', ''public.app_secrets'', ''SELECT,INSERT,UPDATE,DELETE'')'],
+    ['Секреты', 'select (select count(*) from public.app_secrets where key = ''invite_code'' and char_length(value) between 6 and 64 and value <> ''CHANGE-ME'') = 1'
+      || ' and (select count(*) from public.app_secrets where key in (''ip_salt'', ''cron_key'') and char_length(value) >= 32) = 2'
+      || ' and exists(select 1 from public.app_secrets where key = ''email_domains'' and btrim(value) <> '''')'
+      || ' and exists(select 1 from public.app_secrets where key = ''session_check'')'],
     ['Оформление', 'select coalesce(current_setting(''aac.setup_cleanup'', true), '''') = '''' and not exists(select 1 from public.chats c where c.bg is not null and not exists(select 1 from public.sc_style_levels l where l.kind = ''bg'' and l.id = c.bg))']] loop
     begin execute c[2] into ok; exception when others then ok := false; end;   -- не смогли посмотреть — считаем, что не вышло
     out := out || ' ' || c[1] || ': ' || case when ok then '✓' else '✗' end;
     bad := bad or not coalesce(ok, false);
   end loop;
+  -- проверка входа: выключена — ✗; самопроверка не смогла понять — так и пишем (CL1)
+  begin v := (select lower(regexp_replace(value, '\s', '', 'g')) from public.app_secrets where key = 'session_check'); exception when others then v := null; end;
+  if coalesce(v, '') <> 'on' then out := out || ' Проверка входа: ✗'; bad := true;
+  elsif coalesce(current_setting('aac.sess_check', true), '') = 'unknown' then out := out || ' Проверка входа: не могу проверить / לא יכול לבדוק / can''t check';
+  else out := out || ' Проверка входа: ✓'; end if;
   return 'Готово! База настроена.' || out || case when bad then ' — есть ✗: напиши Claude' else '' end;
 end $$;
 
@@ -1894,11 +2013,15 @@ begin
   if tg_op <> 'DELETE' then un := public.sc_try_uuid(to_jsonb(new)->>col); bn := octet_length((to_jsonb(new) - 'pub_prefs')::text); end if;
   if tg_op <> 'INSERT' then uo := public.sc_try_uuid(to_jsonb(old)->>col); bo := octet_length((to_jsonb(old) - 'pub_prefs')::text); end if;
   -- чат поддержки и сообщения в нём — без предела: написать о проблеме можно и при полном месте (BC6).
-  -- Служебные строки («вышел», «выгнал», «добавил») — тоже: иначе при полном месте нельзя выйти из группы или выгнать (CG1)
+  -- Из служебных строк — только выход («вышел», «выгнал», «забанил»): иначе при полном месте не выйти и не выгнать (CG1).
+  -- «Добавил», «создал» — как обычные; бесплатных выходов не больше 200 в сутки, дальше — тоже как обычные (CI1/CJ2)
   if tg_op <> 'DELETE' then
     sup := (tg_table_name = 'chats' and to_jsonb(new)->>'kind' = 'support')
-        or (tg_table_name = 'messages' and to_jsonb(new)->>'kind' = 'system')
         or (tg_table_name = 'messages' and exists(select 1 from public.chats c where c.id = public.sc_try_uuid(to_jsonb(new)->>'chat_id') and c.kind = 'support'));
+    if not sup and tg_op = 'INSERT' and tg_table_name = 'messages' and to_jsonb(new)->>'kind' = 'system' and un is not null
+       and coalesce(substring(to_jsonb(new)->>'body' from '"e" *: *"([a-z]+)"'), '') in ('left', 'kicked', 'banned') then
+      sup := public.quota_take(un, 'sys_free', 1, 200, interval '1 day');
+    end if;
   end if;
   if uo is not null and (un is distinct from uo or bn < bo) then
     update public.sc_quota set n = greatest(0, n - case when un is distinct from uo then bo else bo - bn end) where user_id = uo and kind = 'store';
@@ -1950,9 +2073,9 @@ end $$;
 -- Функции (проверка 28.12, круг 2): снаружи можно звать только то, что зовёт сайт, и помощники политик
 -- (политики выполняются с правами вошедшего). Остальное — внутреннее: например, sc_has_banned на 200 КБ текста
 -- занимал базу на 3 с за вызов. Новую функцию для сайта — добавить в список.
-do $$
-declare f text;
-  site text[] := array['award(text,text,integer)', 'admin_invite_get()', 'admin_invite_set(text)', 'admin_ban(uuid,boolean)',
+-- список функций сайта — в одном месте: по нему права и проверка «Функции» в строке результата
+create or replace function public.setup_site_fns() returns text[] language sql immutable set search_path = public, pg_temp as $f$
+  select array['award(text,text,integer)', 'admin_invite_get()', 'admin_invite_set(text)', 'admin_ban(uuid,boolean)',
     'admin_people()', 'admin_issues(bigint)', 'me_profile()', 'report_issue_guest(jsonb)',
     'sc_friend_request(uuid)', 'sc_friend_cancel(uuid)', 'sc_friend_accept(uuid)', 'sc_friend_decline(uuid)',
     'sc_friend_remove(uuid)', 'sc_friend_restore(uuid)', 'sc_block(uuid,boolean)', 'sc_pin_user(uuid,boolean)',
@@ -1960,10 +2083,14 @@ declare f text;
     'sc_group_add(uuid,uuid[])', 'sc_member_action(uuid,uuid,text,text,jsonb)', 'sc_leave(uuid)',
     'sc_group_delete(uuid)', 'sc_group_update(uuid,jsonb)', 'sc_pin_message(uuid,bigint)', 'sc_delete_message(bigint)',
     'sc_react(bigint,text)', 'sc_notif_seen()', 'sc_support_open()', 'sc_mute(uuid,boolean)', 'sc_here(uuid,boolean)',
-    'sc_seen()', 'sc_presence(uuid[])', 'admin_db_size()', 'sc_read_state(uuid)', 'sc_muted(uuid)',
+    'sc_seen()', 'sc_presence(uuid[])', 'admin_db_size()', 'sc_read_state(uuid)', 'sc_muted(uuid)', 'sc_slow_left(uuid)',
     -- в политиках и в вычисляемом столбце pub_prefs; sc_msg_chat — в политике прошлой версии (откат на старый SQL, круг 16 AH1)
     'me_ok()', 'sc_is_member(uuid)', 'sc_try_uuid(text)', 'sc_can_upload(uuid)',
-    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()', 'sc_msg_chat(bigint)'];
+    'sc_file_del_ok(text)', 'avatar_upload_ok()', 'profile_pub_prefs(jsonb)', 'sess_ok()', 'sc_msg_chat(bigint)']
+$f$;
+do $$
+declare f text;
+  site text[] := public.setup_site_fns();
   r record;
 begin
   for f in select p.oid::regprocedure::text from pg_proc p

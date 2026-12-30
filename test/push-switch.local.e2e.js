@@ -30,7 +30,7 @@ const STUB = (ep) => {
 
 (async () => {
   const N = Date.now() % 1e8, email = 'psw' + N + '@test.local';
-  const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Psw-pass-12', email_confirm: true, user_metadata: { name: 'Psw ' + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+  const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Psw-pass-12', email_confirm: true, user_metadata: { name: ('Psw ' + N).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
   assert.strictEqual(u.s, 200, JSON.stringify(u.j));
   const b = await chromium.launch();
   const errs = [], saves = [];

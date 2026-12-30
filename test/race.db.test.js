@@ -37,7 +37,7 @@ async function step(name, fn) {
   admin("update public.app_secrets set value = 'TEST' where key = 'invite_code'");
   admin("update public.app_secrets set value = '' where key = 'email_domains'");
   let nu = 0;
-  const user = () => admin("insert into auth.users(email, raw_user_meta_data) values ('r" + (++nu) + "@x.y', '{\"name\":\"R" + nu + "\",\"invite\":\"TEST\"}') returning id");
+  const user = () => admin("insert into auth.users(email, raw_user_meta_data) values ('r" + (++nu) + "@x.y', '{\"name\":\"R" + String(nu).replace(/\d/g, (d) => 'abcdefghij'[d]) + "\",\"invite\":\"TEST\"}') returning id");   // имя — только буквы (K21)
   const friends = (a, b) => admin("insert into public.friendships(user_a, user_b) values (least(" + q(a) + "::uuid, " + q(b) + "::uuid), greatest(" + q(a) + "::uuid, " + q(b) + "::uuid)) on conflict do nothing");
   user();   // первый — админ сайта
   console.log('limits under ' + N + ' concurrent requests');
@@ -150,7 +150,7 @@ async function step(name, fn) {
     }
   });
   await step('one Gmail = one account (AI1): 50 «+tag» sign-ups at once', async () => {
-    const r = await race((i) => [null, "reset role; insert into auth.users(email, raw_user_meta_data) values ('race.box+" + i + "@gmail.com', '{\"name\":\"G" + i + "\",\"invite\":\"TEST\"}')"]);
+    const r = await race((i) => [null, "reset role; insert into auth.users(email, raw_user_meta_data) values ('race.box+" + i + "@gmail.com', '{\"name\":\"G" + String(i).replace(/\d/g, (d) => 'abcdefghij'[d]) + "\",\"invite\":\"TEST\"}')"]);
     assert.strictEqual(oks(r), 1);
     assert.strictEqual(admin("select count(*) from auth.users where email like 'race.box+%@gmail.com'"), '1');
   });
@@ -173,6 +173,32 @@ async function step(name, fn) {
       await one.apply(null, MA(o, b, 'demote'));
     }
     assert.deepStrictEqual(left, [], 'rounds with an orphan admin');
+  });
+  // третья сессия держит строку, которую берёт одна из сторон: одна очередь блокировок — без 40P01 (круг 44, CI2/CI3)
+  const hold = (sql) => new Promise((res) => { const p = execFile('psql', base.concat(['-d', DB]), { env }, () => res()); p.stdin.end('begin; ' + sql + ' for update; select pg_sleep(2.5); commit;'); });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const MA = (g, who, t, what, r) => [who, "select public.sc_member_action(" + q(g) + ", " + q(t) + ", '" + what + "', null, '" + (r || '{}') + "'::jsonb)"];
+  const no40P01 = (rs) => rs.forEach((r) => assert.ok(!/40P01|deadlock/.test(r.err), r.err));
+  for (const kase of ['send vs ban', 'leave vs promote', 'add vs kick']) await step('lock order: ' + kase + ' with a third session holding a row — no deadlock (CI2/CI3)', async () => {
+    const o = user(), m = user(), x = user(); friends(o, m); friends(o, x); friends(m, x);
+    admin("delete from public.sc_rate");
+    const cg = await one(o, "select public.sc_create_group('locks', array[" + q(m) + "]::uuid[])"), g = cg.out; assert.ok(g, cg.err);
+    const r0 = await one(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'first')"); assert.ok(r0.ok, g + ' ' + r0.err);
+    let h, a, b;
+    if (kase === 'send vs ban') {
+      h = hold("select 1 from public.chat_sent where chat_id = " + q(g) + " and user_id = " + q(m)); await sleep(400);
+      a = one(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'while banned')"); await sleep(400);
+      b = one.apply(null, MA(g, o, m, 'ban'));
+    } else if (kase === 'leave vs promote') {
+      h = hold("select 1 from public.chat_reads where chat_id = " + q(g) + " and user_id = " + q(m)); await sleep(400);
+      a = one(m, "select public.sc_leave(" + q(g) + ")"); await sleep(400);
+      b = one.apply(null, MA(g, o, m, 'promote', '{"pin":true}'));
+    } else {
+      h = hold("select 1 from public.chats where id = " + q(g)); await sleep(400);
+      a = one.apply(null, MA(g, o, m, 'kick')); await sleep(400);
+      b = one(o, "select public.sc_group_add(" + q(g) + ", array[" + q(x) + "]::uuid[])");
+    }
+    const r = await Promise.all([a, b, h]); no40P01(r.slice(0, 2));
   });
   psql(['-d', 'postgres', '-c', 'drop database if exists ' + DB]);
   console.log('\n' + passed + ' passed, ' + failed + ' failed');

@@ -26,7 +26,7 @@ const HW = 'sql-2026-10-29-ptiha';
   const N = Date.now() % 1e8, email = 'hwq' + N + '@test.local';
   const had = sql("select count(*) from public.hw_items where id = '" + HW + "'") !== '0';
   if (had) { console.log('hw_items already has ' + HW + ': test needs it missing'); process.exit(2); }
-  const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Hwq-pass-12', email_confirm: true, user_metadata: { name: 'Hwq ' + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+  const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Hwq-pass-12', email_confirm: true, user_metadata: { name: ('Hwq ' + N).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
   assert.strictEqual(u.s, 200, JSON.stringify(u.j));
   const b = await chromium.launch();
   const errs = [], posts = [];

@@ -28,7 +28,7 @@ const shape = (r) => JSON.stringify({ s: r.s, j: r.j && typeof r.j === 'object' 
   const N = Date.now() % 1e8, made = [];
   const mk = async (n) => {
     const email = 'or' + n + N + '@test.local';
-    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Orc-pass-1', email_confirm: true, user_metadata: { name: 'Or ' + n + N, invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
+    const u = await call('POST', '/auth/v1/admin/users', { email, password: 'Orc-pass-1', email_confirm: true, user_metadata: { name: ('Or ' + n + N).replace(/\d/g, (d) => 'abcdefghij'[d]), invite: process.env.SB_INVITE || 'TEST-INVITE-2026' } }, SK);
     assert.strictEqual(u.s, 200, JSON.stringify(u.j)); made.push(u.j.id);
     const tok = (await call('POST', '/auth/v1/token?grant_type=password', { email, password: 'Orc-pass-1' })).j.access_token;
     return { id: u.j.id, tok };
