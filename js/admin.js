@@ -5,21 +5,21 @@
   'use strict';
   var el = U.el;
   I18N.add({
-    he: { adm_head: 'ניהול', adm_lead: 'קוד הזמנה, משתתפים ודיווחים על בעיות.', adm_invite: 'קוד הזמנה',
+    he: { adm_db: 'מסד הנתונים כמעט מלא', adm_db_hint: 'תפוס {mb} MB מתוך 500 MB. כשהוא יתמלא, האתר יפסיק לשמור. כדאי למחוק קבצים או הודעות ישנים או לעבור לתוכנית בתשלום.', adm_head: 'ניהול', adm_lead: 'קוד הזמנה, משתתפים ודיווחים על בעיות.', adm_invite: 'קוד הזמנה',
       adm_invite_hint: 'בלי הקוד הזה אי אפשר להירשם. אם הקוד דלף — שנו אותו. מי שכבר רשום לא ייפגע.',
       adm_invite_save: 'שמירה', adm_invite_saved: 'הקוד החדש נשמר', adm_invite_bad: 'הקוד צריך 6–64 תווים',
       adm_people: 'משתתפים', adm_people_hint: 'חסימה: האדם לא יוכל להיכנס, לכתוב או לקבל התראות. אפשר לבטל בכל רגע.',
       adm_ban: 'לחסום', adm_unban: 'לבטל חסימה', adm_banned: 'חסום', adm_ban_sure: 'לחסום את {name}?', adm_you: 'את/ה',
       adm_admin: 'מנהל', adm_issues: 'דיווחים על בעיות', adm_ban_done: '{name} נחסם/ה', adm_unban_done: 'החסימה של {name} בוטלה',
       adm_announce: 'התראה על שיעור חדש', adm_announce_hint: 'אחרי שהשיעור עלה לאתר: בחרו אותו ושלחו. תגיע רק למי שהמקצוע פתוח אצלו.', adm_announce_btn: 'לשלוח', adm_announce_done: 'נשלח: {n}', adm_announce_again: 'על השיעור הזה כבר נשלחה התראה', adm_auto_done: 'נשלחה התראה על שיעור חדש: {title} ({n})', adm_auto_fail: 'לא הצלחתי לשלוח התראה על: {title}. אפשר לשלוח ידנית בניהול.', nav_admin: 'ניהול', err_banned: 'החשבון נחסם על ידי מנהל האתר', sc_err_banned: 'החשבון נחסם על ידי מנהל האתר' },
-    ru: { adm_head: 'Админка', adm_lead: 'Код приглашения, участники и сообщения о проблемах.', adm_invite: 'Код приглашения',
+    ru: { adm_db: 'База почти заполнена', adm_db_hint: 'Занято {mb} МБ из 500 МБ. Когда место кончится, сайт перестанет сохранять. Удали старые файлы или сообщения или перейди на платный тариф.', adm_head: 'Админка', adm_lead: 'Код приглашения, участники и сообщения о проблемах.', adm_invite: 'Код приглашения',
       adm_invite_hint: 'Без этого кода нельзя зарегистрироваться. Если код утёк — смени его. Тех, кто уже зарегистрирован, это не затронет.',
       adm_invite_save: 'Сохранить', adm_invite_saved: 'Новый код сохранён', adm_invite_bad: 'Код должен быть от 6 до 64 символов',
       adm_people: 'Участники', adm_people_hint: 'Бан: человек не сможет войти, писать и получать уведомления. Снять бан можно в любой момент.',
       adm_ban: 'Забанить', adm_unban: 'Снять бан', adm_banned: 'Забанен', adm_ban_sure: 'Забанить {name}?', adm_you: 'Ты',
       adm_admin: 'Админ', adm_issues: 'Сообщения о проблемах', adm_ban_done: '{name}: бан', adm_unban_done: '{name}: бан снят',
       adm_announce: 'Уведомление о новом уроке', adm_announce_hint: 'Когда урок появился на сайте: выбери его и отправь. Придёт только тем, у кого включён этот предмет.', adm_announce_btn: 'Разослать', adm_announce_done: 'Отправлено: {n}', adm_announce_again: 'Об этом уроке уже рассылали', adm_auto_done: 'Разослано уведомление о новом уроке: {title} ({n})', adm_auto_fail: 'Не удалось разослать уведомление: {title}. Можно вручную в админке.', nav_admin: 'Админка', err_banned: 'Аккаунт заблокирован администратором сайта', sc_err_banned: 'Аккаунт заблокирован администратором сайта' },
-    en: { adm_head: 'Admin', adm_lead: 'Invite code, members and problem reports.', adm_invite: 'Invite code',
+    en: { adm_db: 'The database is almost full', adm_db_hint: '{mb} MB of 500 MB used. When it is full, the site stops saving. Delete old files or messages, or move to a paid plan.', adm_head: 'Admin', adm_lead: 'Invite code, members and problem reports.', adm_invite: 'Invite code',
       adm_invite_hint: 'Nobody can sign up without this code. If it leaked, change it. People who already joined are not affected.',
       adm_invite_save: 'Save', adm_invite_saved: 'New code saved', adm_invite_bad: 'The code needs 6–64 characters',
       adm_people: 'Members', adm_people_hint: 'Ban: the person cannot sign in, write or get notifications. You can lift it any time.',
@@ -35,7 +35,13 @@
   var api = Store.mode === 'supabase' ? {
     inviteGet: function () { return sb().rpc('admin_invite_get'); },
     inviteSet: function (code) { return sb().rpc('admin_invite_set', { p_code: code }); },
-    people: function () { return sb().api('GET', '/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at&order=created_at.asc'); },
+    people: function () {   // бан и т. п. видит только админ; на старой базе — прежнее чтение
+      return sb().compat(function () { return sb().rpc('admin_people'); },
+        function () {   // страницы — по id (CQ4), показ — как раньше, по дате
+          return sb().all('/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at', ['id'])
+            .then(function (r) { return r.sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1; }); });
+        });
+    },
     ban: function (id, on) { return sb().rpc('admin_ban', { p_user: id, p_on: on }); }
   } : {
     inviteGet: function () { return Promise.resolve(U.storage.get('mock_invite', cfg.MOCK_INVITE_CODE)); },
@@ -155,6 +161,14 @@
     api: api,
     autoAnnounce: autoAnnounce,
     isBannedMock: function (id) { return !!mockBanned()[id]; },
-    tools: function () { return el('div', { class: 'adm-tools' }, [inviteCard(), announceCard(), peopleCard(), el('h2', { class: 'adm-h adm-h--issues' }, t('adm_issues'))]); }
+    tools: function () {
+      var box = el('div', { class: 'adm-tools' }, [inviteCard(), announceCard(), peopleCard(), el('h2', { class: 'adm-h adm-h--issues' }, t('adm_issues'))]);
+      // бесплатно — 500 МБ на всю базу: с 80 % предупреждаем (на старой базе функции нет — молчим)
+      if (Store.mode === 'supabase') sb().rpc('admin_db_size').then(function (n) {
+        if (+n > 0.8 * 500 * 1048576) box.insertBefore(el('div', { class: 'card adm-card' }, [el('h2', { class: 'adm-h' }, t('adm_db')),
+          el('p', { class: 'muted' }, t('adm_db_hint', { mb: Math.round(n / 1048576) }))]), box.firstChild);
+      }, function () {});
+      return box;
+    }
   };
 })();

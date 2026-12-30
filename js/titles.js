@@ -16,7 +16,7 @@
     { id: 'legend', lvl: 60, style: 'anim-gold', ic: '🏆', fx: 'sparkle', name: { he: 'אגדת AAC', ru: 'Легенда AAC', en: 'AAC legend' } },
     { id: 'immortal', lvl: 90, style: 'anim-rainbow', ic: '👑', fx: 'shine', name: { he: 'בלתי מנוצח', ru: 'Непобедимый', en: 'Unbeatable' } }
   ];
-  var byId = {};
+  var byId = Object.create(null);   // без прототипа: id из данных вроде «constructor»/«__proto__» не находит чужое (круг 6)
   L.forEach(function (x) { byId[x.id] = x; });
   window.Titles = {
     list: L,

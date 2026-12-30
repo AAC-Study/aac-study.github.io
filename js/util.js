@@ -10,6 +10,8 @@
     });
   };
   /* el('div', {class:'x', onclick: fn}, [children or text]) */
+  /* скрытые знаки направления письма (LRM, RLM, ALM, LRE…PDI) приходят с копированием: в именах и названиях — молча убираем (круг 44, CN1) */
+  U.noBidi = function (s) { return s == null ? s : String(s).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ''); };
   U.el = function (tag, attrs, children) {
     var n = document.createElement(tag);
     if (attrs) Object.keys(attrs).forEach(function (k) {
@@ -35,6 +37,13 @@
     },
     set: function (k, v) { try { window.localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
   };
+  /* prefs из базы бывают чем угодно (старые записи, консоль): не объект — {}, и то же для вложенных объектов (круг 7) */
+  U.prefs = function (p) {
+    var obj = function (v) { return !!v && typeof v === 'object' && !Array.isArray(v); };
+    if (!obj(p)) return {};
+    ['pushTopics', 'hwRemind'].forEach(function (k) { if (p[k] != null && !obj(p[k])) { p = Object.assign({}, p); delete p[k]; } });
+    return p;
+  };
   /* Текст на выбранном языке из объекта {he, ru, en}; если перевода нет — иврит, потом русский. */
   U.tr = function (obj) {
     if (obj == null) return '';
@@ -44,7 +53,7 @@
   };
   U.toast = function (text, kind) {
     var box = U.$('#toasts');
-    if (!box) return;
+    if (!box || !text) return;   // пустой текст — сказать нечего
     var t = U.el('div', { class: 'toast' + (kind ? ' toast--' + kind : ''), role: 'status' }, text);
     box.appendChild(t);
     setTimeout(function () { t.classList.add('toast--out'); }, 2600);

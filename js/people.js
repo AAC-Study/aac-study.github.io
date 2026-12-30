@@ -47,7 +47,7 @@
       A.push({ id: 'accept', icon: 'userCheck', label: t('sc_accept'), ok: true, onClick: function () { Social.accept(u.id).then(done(t('sc_now_friends')), fail); } });
       A.push({ id: 'decline', icon: 'close', label: t('sc_decline'), onClick: function () { Social.decline(u.id).then(done(), fail); } });
     }
-    if (p.rel === 'removed') A.push({ id: 'restore', icon: 'userCheck', label: t('sc_restore'), ok: true, onClick: function () { Social.restore(u.id).then(done(t('sc_now_friends')), fail); } });
+    if (p.rel === 'removed') A.push({ id: 'restore', icon: 'userCheck', label: t('sc_restore'), ok: true, onClick: function () { Social.restore(u.id).then(function (r) { done(t(r === 'friend' ? 'sc_now_friends' : 'sc_request_sent'))(); }, fail); } });
     if (p.rel !== 'blocked' && p.rel !== 'removed') {
       A.push(p.pinned
         ? { id: 'unpin', icon: 'pin', label: t('sc_unpin'), onClick: function () { Social.pinUser(u.id, false).then(done(), fail); } }
@@ -110,7 +110,7 @@
     } else if (p.rel === 'blocked') {
       side.appendChild(el('button', { type: 'button', class: 'btn sc-btn-s', 'data-act': 'unblock', onclick: function () { Social.block(u.id, false).then(function () { U.toast(t('sc_unblocked_ok')); refresh(); }, fail); } }, t('sc_unblock')));
     } else if (p.rel === 'removed') {
-      side.appendChild(el('button', { type: 'button', class: 'btn sc-btn-s', 'data-act': 'restore', onclick: function () { Social.restore(u.id).then(function () { U.toast(t('sc_now_friends')); refresh(); }, fail); } }, t('sc_restore')));
+      side.appendChild(el('button', { type: 'button', class: 'btn sc-btn-s', 'data-act': 'restore', onclick: function () { Social.restore(u.id).then(function (r) { U.toast(t(r === 'friend' ? 'sc_now_friends' : 'sc_request_sent')); refresh(); }, fail); } }, t('sc_restore')));
     }
     return el('div', { class: 'sc-row' + (red ? ' sc-row--red' : '') + ' sc-row--' + p.rel, 'data-uid': u.id }, [main, side]);
   }
@@ -260,7 +260,7 @@
         host.appendChild(el('a', { class: 'sc-row sc-nrow' + (n.seen ? '' : ' is-new'), href: n.href }, [
           el('span', { class: 'sc-row__main' }, [
             el('span', { class: 'sc-row__ava' }, n.user ? App.avatar(n.user, 44) : el('span', { class: 'sc-gava', html: ic('users') })),
-            el('span', { class: 'sc-row__text' }, [el('span', { class: 'sc-nrow__t' }, n.text), el('small', { class: 'muted' }, Social.fmt.ago(n.at))])
+            el('span', { class: 'sc-row__text' }, [el('span', { class: 'sc-nrow__t' }, [n.text, Social.adminBadge(n.user)]), el('small', { class: 'muted' }, Social.fmt.ago(n.at))])
           ]),
           el('span', { class: 'sc-row__side', html: ic('chevron') })
         ]));

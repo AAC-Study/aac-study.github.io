@@ -17,7 +17,7 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
       if (u.pathname === '/auth/v1/user' && r.request().method() === 'PUT') return opts.putErr ? j(500, { code: 500, error_code: 'unexpected_failure', msg: 'Database error updating user' }) : j(200, { id: 'u1' });
       if (u.pathname === '/auth/v1/user') return j(200, { id: 'u1', email: 'a@b.c' });
       if (u.pathname === '/rest/v1/pass_changes') return j(200, opts.recent ? [{ changed_at: new Date(Date.now() - 3600e3).toISOString() }] : []);
-      if (u.pathname === '/rest/v1/profiles') return j(200, [{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }]);
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(200, { id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(200, null);
       if (u.pathname.startsWith('/rest/v1/')) return j(200, []);
       return j(200, {});
@@ -77,14 +77,18 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.waitForSelector('#f-np1');
     assert.deepStrictEqual(errs, []); await ctx.close();
   });
-  await step('cooldown: recent change disables button with hours left', async () => {
+  await step('cooldown: reset link from the mail is not locked; in settings a recent change disables button with hours left', async () => {
     const { ctx, p, errs } = await mk({ recent: true });
     await p.goto('http://localhost:8765/index.html'); await p.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); localStorage.setItem('rec_req', JSON.stringify({ email: 'a@b.c', at: Date.now() })); });
     await p.goto('about:blank'); await p.goto(LINK);
+    await p.waitForSelector('#f-np1'); await p.waitForTimeout(500);   // круг 3: база по ссылке из письма 24 часа не ждёт
+    assert.strictEqual(await p.locator('.pw-note--wait').count(), 0);
+    assert(!(await p.locator('.pw-form button[type=submit]').isDisabled()));
+    await p.click('.auth__switch button'); await p.waitForSelector('.side');
+    await p.evaluate(() => App.changePassword());
     await p.waitForSelector('.pw-note--wait');
     assert(/23 ч/.test(await p.locator('.pw-note').innerText()), await p.locator('.pw-note').innerText());
     assert(await p.locator('.pw-form button[type=submit]').isDisabled());
-    await p.click('.auth__switch button'); await p.waitForSelector('.side');
     assert.deepStrictEqual(errs, []); await ctx.close();
   });
   await step('server refuses (cooldown) -> clear message', async () => {

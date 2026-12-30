@@ -11,18 +11,22 @@ async function step(name, fn) {
 }
 (async () => {
   const b = await chromium.launch();
-  await step('upload is a plain insert (no upsert), profile gets the new url, old file deleted', async () => {
+  await step('upload is a plain insert (no upsert), profile gets the new url, old file deleted, forgotten old files cleaned first', async () => {
     const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';   // routed locally, never reaches the real project
     const UID = '11111111-2222-3333-4444-555555555555';
     const OLD = SB + '/storage/v1/object/public/avatars/' + UID + '/avatar-1000.jpg';
     const ctx = await b.newContext({ viewport: { width: 1280, height: 900 } }); const p = await ctx.newPage(); const calls = [];
     await ctx.route('**/js/config.js', r => r.fulfill({ contentType: 'application/javascript', body: `window.APP_CONFIG={SUPABASE_URL:'${SB}',SUPABASE_ANON_KEY:'k',MOCK_INVITE_CODE:'AAC2026',TURNSTILE_SITE_KEY:''};` }));
-    let profile = { id: UID, name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none', avatar_url: OLD };
+    let profile = { id: UID, name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none', avatar_url: OLD }, bulk = null;
     await ctx.route(SB + '/**', async r => {
       const req = r.request(), u = new URL(req.url());
       calls.push(req.method() + ' ' + u.pathname + (req.headers()['x-upsert'] ? ' UPSERT' : ''));
       const j = (o, st) => r.fulfill({ status: st || 200, contentType: 'application/json', body: JSON.stringify(o) });
       if (u.pathname === '/auth/v1/user') return j({ id: UID, email: 'a@gmail.com' });
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(profile);   // свой профиль (28.12: чужим столбцы prefs/banned/last_seen не видны)
+      /* папка: текущая аватарка + две забытые (до 28.12 их нельзя было удалить — нет SELECT-правила) */
+      if (u.pathname === '/storage/v1/object/list/avatars') return j([{ name: 'avatar-1000.jpg' }, { name: 'avatar-900.jpg' }, { name: 'avatar-800.jpg' }]);
+      if (u.pathname === '/storage/v1/object/avatars' && req.method() === 'DELETE') { const d = JSON.parse(req.postData()); if (!bulk) bulk = d; else calls.push('DELETE ' + d.prefixes.join(',')); return j([]); }
       if (u.pathname.startsWith('/storage/v1/object/avatars/')) {
         /* like Supabase: upsert without a SELECT policy → 403 */
         if (req.method() === 'POST' && req.headers()['x-upsert']) return j({ statusCode: '403', error: 'Unauthorized', message: 'new row violates row-level security policy' }, 400);
@@ -48,7 +52,9 @@ async function step(name, fn) {
     assert.ok(/\/avatars\/1111.*\/avatar-\d+\.jpg$/.test(profile.avatar_url) && profile.avatar_url !== OLD, profile.avatar_url);
     assert.ok(calls.some(c => /^POST \/storage\/v1\/object\/avatars\/.*avatar-\d+\.jpg$/.test(c)), calls.join('\n'));
     assert.ok(!calls.some(c => /UPSERT/.test(c)), 'no upsert');
-    assert.ok(calls.includes('DELETE /storage/v1/object/avatars/' + UID + '/avatar-1000.jpg'), 'old photo removed: ' + calls.join('\n'));
+    assert.ok(calls.includes('DELETE ' + UID + '/avatar-1000.jpg'), 'old photo removed (with a body: Storage rejects an empty JSON DELETE): ' + calls.join('\n'));
+    assert.deepStrictEqual(bulk, { prefixes: [UID + '/avatar-900.jpg', UID + '/avatar-800.jpg'] }, 'forgotten files removed before upload, current kept');
+    assert.ok(calls.indexOf('DELETE /storage/v1/object/avatars') < calls.findIndex(c => /^POST \/storage\/v1\/object\/avatars\//.test(c)), 'cleanup before upload');
     await ctx.close();
   });
   await b.close();

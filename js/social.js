@@ -55,13 +55,23 @@
     ]
   };
   var STYLE_BY = {};
-  Object.keys(STYLES).forEach(function (k) { STYLE_BY[k] = {}; STYLES[k].forEach(function (s) { STYLE_BY[k][s.id] = s; }); });
+  Object.keys(STYLES).forEach(function (k) { STYLE_BY[k] = Object.create(null); STYLES[k].forEach(function (s) { STYLE_BY[k][s.id] = s; }); });
   var DEF_STYLE = { nick: 'plain', bubble: 'classic', bg: 'plain' };
   function styleOf(kind, id) { return STYLE_BY[kind][id] ? id : DEF_STYLE[kind]; }
 
   var STICKERS = ['🦊', '🐼', '🐸', '🐙', '🦄', '🐝', '🌵', '🍩', '☕', '📚', '🧠', '💡', '🚀', '🎉', '🔥', '💯', '👏', '😴', '🤯', '🫡'];
   var REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '🙏', '👀'];
-  var LINK_RE = /(https?:\/\/|www\.)\S+|\b[a-z0-9-]+\.(com|net|org|io|ru|il|co|me|app|dev|info|ly|gg|tv|xyz|link)\b/i;
+  /* link-rule: ссылка — ровно то, что чат делает кликабельным (links ниже, chat.js richText); тот же шаблон — public.sc_has_link
+     в social.sql, тест social.db сверяет (круг 44). http(s):// где угодно, www. — не после буквы или цифры («Awww...» — не ссылка);
+     конец — до пробела (как \s в JS) или < > " ', без точки, запятой, скобки… в самом конце */
+  var LINK_RE = /(^|[^A-Za-z0-9_])[wW][wW][wW]\.[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'.,!?;:)\]]|[hH][tT][tT][pP][sS]?:\/\/[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'.,!?;:)\]]/;
+  function links(s) {
+    var out = [], re = new RegExp(LINK_RE.source, 'g'), m;
+    s = String(s == null ? '' : s);
+    while ((m = re.exec(s))) { var k = (m[1] || '').length; out.push({ i: m.index + k, url: m[0].slice(k) }); }
+    return out;
+  }
+  /* /link-rule */
   var MAX_GROUP = 50;
 
   /* =====================================================================
@@ -73,17 +83,25 @@
     var data = (e && e.data) || {};
     var msg = String(data.message || (e && e.message) || '');
     var m = msg.match(/sc_err_[a-z_]+/);
-    var code = m ? m[0] : (/row-level security|permission denied/i.test(msg) ? 'sc_err_no_rights'
+    // deadlock и конфликт записи (40P01/40001), которые база не перехватила, — «сервер занят» (CR4)
+    var code = m ? m[0] : /^40(P01|001)$/.test(String(data.code || '')) ? 'sc_err_busy' : (/row-level security|permission denied/i.test(msg) ? 'sc_err_no_rights'
       : (/failed to fetch|networkerror|load failed/i.test(msg) ? 'err_network' : 'sc_err_generic'));
     var hint = data.hint != null ? parseInt(data.hint, 10) : null;
-    return scErr(code, isNaN(hint) ? null : hint);
+    var x = scErr(code, isNaN(hint) ? null : hint);
+    if (e && e.status != null) x.status = e.status;   // экрану чата: 4xx — ссылка плохая, 5xx — можно повторить
+    return x;
   }
   function errText(e) {
     e = normErr(e);
+    if (e.code === 'sc_err_gone') return '';   // вход закрыт: текст про вход уже показан
+    // долгое ожидание — в минутах (вверх): «через 1008 с» не читается (круг 25, AZ3)
+    if ((e.code === 'sc_err_slow' || e.code === 'sc_err_rate') && e.n > 90) return t(e.code + '_m', { n: Math.ceil(e.n / 60) });
     return t(e.code, { n: e.n != null ? e.n : '' });
   }
   function nowIso() { return new Date().toISOString(); }
   function tms(iso) { if (!iso) return 0; if (iso === 'infinity') return Infinity; var x = Date.parse(iso); return isNaN(x) ? 0 : x; }
+  /* ждать sec секунд с этого момента — по часам устройства, но счёт от сервера (CD3) */
+  function slowFrom(chat, sec) { chat.slowUntil = Date.now() + Math.max(0, sec) * 1000; }
   function isRestricted(m) { return !!(m && m.restricted_until && tms(m.restricted_until) > Date.now()); }
   function levelOf(u) { return Store.levelInfo((u && u.xp) || 0).level; }
   function emitChange(what) {
@@ -92,25 +110,49 @@
   function myId() { var u = Store.auth.current(); return u ? u.id : null; }
   /* чат, открытый сейчас на экране: его новые сообщения не попадают в колокольчик и точки */
   function openChatId() { var m = /^#\/chat\/([^/?#]+)/.exec(location.hash || ''); return m && !document.hidden ? decodeURIComponent(m[1]) : null; }
+  /* ban-rule: запрещённые слова — целым словом, «на вид»; тот же код — public.sc_has_banned (круг 44, CM1; тест social.db сверяет) */
+  var BAN_MARKS = '\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0\u0640',
+    BAN_LET = '0-9A-Za-z\u00b5\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0386\u0388-\u03f5\u03f7-\u0481\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u05ef-\u05f2\u0620-\u064a\u0660-\u0669\u066e-\u06d3\u06f0-\u06fc\u10a0-\u10ff\u1200-\u135a\u1e00-\u1fff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af',
+    BAN_WS = '\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000', BAN_LEAD = '(\\[«„“‘"\'', BAN_TRAIL = '.,!?;:)\\]»”’"\'',
+    BAN_FROM = 'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ∗﹡＊✱✲✳⁎', BAN_TO = 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag*******';
+  var BAN = { marks: new RegExp('[' + BAN_MARKS + ']', 'g'), ws: new RegExp('[' + BAN_WS + ']+', 'g'), nonlet: new RegExp('[^' + BAN_LET + ']+', 'g'),
+    nonlet2: new RegExp('[^' + BAN_LET + ' ]+', 'g'), word: new RegExp('^[' + BAN_LET + ' ]+$'), lead: new RegExp('(^| )[' + BAN_LEAD + ']+', 'g'),
+    trail: new RegExp('[' + BAN_TRAIL + ']+(?= |$)', 'g') };
+  function banFold(s) {
+    s = String(s == null ? '' : s); if (s.normalize) s = s.normalize('NFKD');
+    s = s.replace(BAN.marks, '').replace(/\uD83C[\uDFFB-\uDFFF]/g, '').toLowerCase();   // и оттенки кожи U+1F3FB–1F3FF (CM5)
+    var o = '';
+    for (var i = 0; i < s.length; i++) { var j = BAN_FROM.indexOf(s.charAt(i)); o += j >= 0 ? BAN_TO.charAt(j) : s.charAt(i); }
+    return o;
+  }
+  function banTrim(s) { return s.replace(BAN.ws, ' ').replace(/^ +| +$/g, ''); }
+  // запись списка — не длиннее 80 знаков (кодовых точек, как в базе: sc_ban_entries, CM3)
+  function banEntry(w) { var e = banTrim(banFold(w)), cp = e.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S]/g) || []; return cp.length > 80 ? cp.slice(0, 80).join('').replace(/ +$/, '') : e; }
   function hasBanned(words, text) {
-    if (!text || !words || !words.length) return false;
-    var low = String(text).toLowerCase();
+    if (text == null || !words || !words.length) return false;
+    var t = banTrim(banFold(text));
+    var a = ' ' + t.replace(BAN.nonlet, ' ').replace(/^ +| +$/g, '') + ' ', b = ' ' + t.replace(BAN.nonlet2, '').replace(/ +/g, ' ').replace(/^ +| +$/g, '') + ' ',
+      c0 = ' ' + t + ' ', c = ' ' + t.replace(BAN.lead, '$1').replace(BAN.trail, '') + ' ';
     for (var i = 0; i < words.length; i++) {
-      var w = String(words[i] || '').trim().toLowerCase();
-      if (w && low.indexOf(w) >= 0) return true;
+      var e = banEntry(words[i]);
+      if (!e) continue;
+      var k = ' ' + e + ' ';
+      if (BAN.word.test(e) ? a.indexOf(k) >= 0 || b.indexOf(k) >= 0 : c.indexOf(k) >= 0 || c0.indexOf(k) >= 0) return true;
     }
     return false;
   }
+  /* /ban-rule */
   function hasLink(text) { return !!text && LINK_RE.test(String(text)); }
   function cleanWords(list) {
     var seen = {}, out = [];
     (list || []).forEach(function (w) {
-      w = String(w || '').trim().slice(0, 40);
-      var k = w.toLowerCase();
-      if (w && !seen[k]) { seen[k] = 1; out.push(w); }
+      w = Array.from(String(w || '').replace(/^ +| +$/g, '')).slice(0, 40).join('');   // как в базе (sc_group_update)
+      if (w && !seen['$' + w]) { seen['$' + w] = 1; out.push(w); }
     });
     return out.slice(0, 200);
   }
+  // запись, от которой после «на вид» ничего не остаётся (۞, одни огласовки), не проверялась бы — не сохраняем (как sc_group_update, CP2)
+  function emptyWord(list) { return cleanWords(list).some(function (w) { return !banEntry(w); }); }
 
   /* Права в группе — то же, что sc_can() в SQL. what: info|settings|delete|ban|add|pin|promote */
   function can(chat, uid, what) {
@@ -163,8 +205,9 @@
       if (kind === 'file' && !p.files) return { code: 'sc_err_no_files' };
       if (kind === 'sticker' && !p.stickers) return { code: 'sc_err_no_stickers' };
       if (kind !== 'sticker' && !p.links && hasLink(body)) return { code: 'sc_err_no_links' };
-      if (chat.slow_sec > 0 && m.last_sent_at) {
-        var left = tms(m.last_sent_at) + chat.slow_sec * 1000 - Date.now();
+      if (chat.slow_sec > 0 && (chat.slowUntil != null || m.last_sent_at)) {
+        // срок от сервера — на часах этого устройства (CD3); без него (старая база, пробный режим) — от времени сообщения
+        var left = (chat.slowUntil != null ? chat.slowUntil : tms(m.last_sent_at) + chat.slow_sec * 1000) - Date.now();
         if (left > 0) return { code: 'sc_err_slow', n: Math.max(1, Math.ceil(left / 1000)) };
       }
     }
@@ -174,10 +217,11 @@
   /* Что пользователю можно в этом чате (для интерфейса) */
   function abilities(chat, uid, ctx) {
     var m = memberOf(chat, uid) || {};
+    // медленный режим — не «нет прав»: ждать, а поле ввода остаётся (обратный отсчёт на кнопке, CB4)
+    var may = function (kind, body) { var s = sendCheck(chat, uid, kind, body, null, ctx); return !s || s.code === 'sc_err_slow'; };
     var a = {
       member: !!m.role, role: m.role || null, restricted: isRestricted(m),
-      text: !sendCheck(chat, uid, 'text', 'x', null, ctx), photo: !sendCheck(chat, uid, 'photo', '', null, ctx),
-      file: !sendCheck(chat, uid, 'file', '', null, ctx), sticker: !sendCheck(chat, uid, 'sticker', '🙂', null, ctx),
+      text: may('text', 'x'), photo: may('photo', ''), file: may('file', ''), sticker: may('sticker', '🙂'),
       react: chat.kind === 'direct' ? !(ctx && ctx.blocked) : (m.role === 'owner' || m.role === 'admin' || (!!(chat.perms || {}).reactions && !isRestricted(m))),
       info: can(chat, uid, 'info'), settings: can(chat, uid, 'settings'), del: can(chat, uid, 'delete'), ban: can(chat, uid, 'ban'),
       add: can(chat, uid, 'add'), pin: can(chat, uid, 'pin'), promote: can(chat, uid, 'promote')
@@ -196,8 +240,8 @@
     if (mk.blocked) return 'blocked';
     if (f.friends[other]) return 'friend';
     if (f.incoming[other]) return 'incoming';
+    if (f.outgoing[other]) return 'outgoing';   // удалённому уже отправлена заявка — показываем как заявку
     if (mk.removed) return 'removed';
-    if (f.outgoing[other]) return 'outgoing';
     return 'none';
   }
   function buildPeople(me, users, f) {
@@ -223,10 +267,10 @@
   }
   function mockUsersRaw() { return U.storage.get('mock_users', {}) || {}; }
   function pubUser(u) {
-    return { id: u.id, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none', xp: u.xp || 0, role: u.role || 'student', prefs: u.prefs || {} };
+    return { id: u.id, name: u.name, avatar: u.avatar || null, frame: u.frame || 'none', xp: u.xp || 0, role: u.role || 'student', prefs: U.prefs(u.prefs) };
   }
   function MU() {
-    var raw = mockUsersRaw(), out = {};
+    var raw = mockUsersRaw(), out = Object.create(null);
     Object.keys(raw).forEach(function (e) { var u = raw[e]; if (u && u.id) out[u.id] = pubUser(u); });
     return out;
   }
@@ -288,7 +332,7 @@
   }
   function mVisible(m) { return !m.expires_at || tms(m.expires_at) > Date.now(); }
   function mMsgOut(d, m) {
-    var r = d.reacts[m.id] || {}, agg = {};
+    var r = d.reacts[m.id] || {}, agg = Object.create(null);   // эмодзи — данные: «constructor» не должен ломать чат (круг 6)
     Object.keys(r).forEach(function (uid) { var e = r[uid]; if (!agg[e]) agg[e] = []; agg[e].push(uid); });
     var o = JSON.parse(JSON.stringify(m));
     o.reactions = Object.keys(agg).map(function (e) { return { emoji: e, users: agg[e] }; });
@@ -358,6 +402,7 @@
     decline: function (from) {
       return act(function () {
         var me = needMe(), d = D();
+        if (d.requests[from + '>' + me]) { setMark(d, me, from, 'removed', mark(d, me, from).removed); d.marks[me][from].declinedAt = nowIso(); }
         delete d.requests[from + '>' + me];
         d.notifs.forEach(function (n) { if (n.user === me && n.actor === from && n.kind === 'request') n.seen = true; });
         W(d); return 'none';
@@ -366,7 +411,7 @@
     unfriend: function (other) {
       return act(function () {
         var me = needMe(), d = D();
-        if (d.friends[fk(me, other)]) { delete d.friends[fk(me, other)]; setMark(d, me, other, 'removed', true); }
+        if (d.friends[fk(me, other)]) { delete d.friends[fk(me, other)]; setMark(d, me, other, 'removed', true); d.marks[me][other].removedAt = nowIso(); }
         W(d); return 'removed';
       });
     },
@@ -375,8 +420,12 @@
         var me = needMe(), d = D();
         if (!mark(d, me, other).removed) throw scErr('sc_err_generic');
         if (blockedEither(d, me, other)) throw scErr('sc_err_blocked');
+        var dec = mark(d, other, me).declinedAt;
+        if (dec && tms(dec) >= tms(mark(d, me, other).removedAt)) throw scErr('sc_err_restore_late');   // отклонил после удаления — как в базе (CP2)
         d.friends[fk(me, other)] = { at: nowIso() };
         setMark(d, me, other, 'removed', false);
+        delete d.requests[me + '>' + other]; delete d.requests[other + '>' + me];
+        d.notifs.forEach(function (n) { if (n.kind === 'request' && ((n.user === me && n.actor === other) || (n.user === other && n.actor === me))) n.seen = true; });
         W(d); return 'friend';
       });
     },
@@ -457,10 +506,10 @@
         var uniq = {}; (ids || []).forEach(function (x) { if (x !== me) uniq[x] = 1; });
         ids = Object.keys(uniq);
         if (ids.length + 1 > MAX_GROUP) throw scErr('sc_err_group_full');
-        ids.forEach(function (x) {
-          if (!areFriends(d, me, x)) throw scErr('sc_err_not_friends');
-          if (blockedEither(d, me, x)) throw scErr('sc_err_blocked');
-        });
+        ids.forEach(function (x) { if (!areFriends(d, me, x)) throw scErr('sc_err_add_friends'); });
+        var n0 = ids.length;   // блок между мной и человеком — пропускаем, как база (круг 25)
+        ids = ids.filter(function (x) { return !blockedEither(d, me, x); });
+        if (n0 && !ids.length) throw scErr('sc_err_not_all_added');
         var id = 'g' + (d.seq++) + Date.now().toString(36);
         d.chats[id] = { id: id, kind: 'group', direct_key: null, title: title, about: null, bg: null, owner_id: me, pinned_msg_id: null,
           perms: defPerms(), only_admins: false, slow_sec: 0, autodel_sec: 0, autodel_scope: 'all', banned_words: [], created_at: nowIso(), last_msg_at: nowIso() };
@@ -509,7 +558,7 @@
         var replyOk = p.reply_to && d.msgs.some(function (m) { return m.id === p.reply_to && m.chat_id === chatId; });
         var msg = { id: d.seq++, chat_id: chatId, sender_id: me, kind: kind, body: body,
           media: kind === 'photo' ? p.photo : (kind === 'file' ? p.file.data : null),
-          file_name: kind === 'file' ? String(p.file.name).slice(0, 200) : null, file_size: kind === 'file' ? (p.file.size || 0) : null,
+          file_name: kind === 'file' ? U.noBidi(String(p.file.name)).slice(0, 200) : null, file_size: kind === 'file' ? (p.file.size || 0) : null,
           reply_to: replyOk ? p.reply_to : null, deleted: false, edited_at: null, expires_at: exp, created_at: now, updated_at: now };
         d.msgs.push(msg);
         my.last_sent_at = now; my.last_read_at = now; c.last_msg_at = now;
@@ -553,7 +602,8 @@
         var c = d.chats[m.chat_id], my = (d.members[m.chat_id] || {})[me];
         if (!my) throw scErr('sc_err_not_member');
         if (c.kind === 'direct') { var cx = directCtx(d, c, me); if (cx.blocked) throw scErr('sc_err_blocked'); }
-        else if (my.role === 'member' && (!c.perms.reactions || isRestricted(my))) throw scErr('sc_err_no_reactions');
+        else if (my.role === 'member' && isRestricted(my)) throw scErr('sc_err_restricted');
+        else if (my.role === 'member' && !c.perms.reactions) throw scErr('sc_err_no_reactions');
         if (!d.reacts[id]) d.reacts[id] = {};
         var r;
         if (d.reacts[id][me] === emoji) { delete d.reacts[id][me]; r = 'removed'; } else { d.reacts[id][me] = emoji; r = 'added'; }
@@ -612,7 +662,7 @@
         if ('slow_sec' in patch) c.slow_sec = clampInt(patch.slow_sec, 0, 86400);
         if ('autodel_sec' in patch) c.autodel_sec = clampInt(patch.autodel_sec, 0, 31622400);
         if ('autodel_scope' in patch) c.autodel_scope = patch.autodel_scope === 'except_admins' ? 'except_admins' : 'all';
-        if ('banned_words' in patch) c.banned_words = cleanWords(patch.banned_words);
+        if ('banned_words' in patch) { if (emptyWord(patch.banned_words)) throw scErr('sc_err_banned_empty'); c.banned_words = cleanWords(patch.banned_words); }
         W(d); return true;
       });
     },
@@ -625,10 +675,10 @@
         var n = 0, mem = d.members[chatId];
         (ids || []).forEach(function (x) {
           if (x === me || mem[x]) return;
-          if (!areFriends(d, me, x)) throw scErr('sc_err_not_friends');
-          if (blockedEither(d, me, x)) throw scErr('sc_err_blocked');
+          if (!areFriends(d, me, x)) throw scErr('sc_err_add_friends');
+          if (blockedEither(d, me, x)) return;
           var b = (d.bans[chatId] || {})[x];
-          if (b && (!b.until || tms(b.until) > Date.now()) && !can(detail, me, 'ban')) throw scErr('sc_err_user_banned');
+          if (b && (!b.until || tms(b.until) > Date.now()) && !can(detail, me, 'ban')) return;   // как на сервере: бан не выдаём (BI5)
           if (d.bans[chatId]) delete d.bans[chatId][x];
           if (Object.keys(mem).length >= MAX_GROUP) throw scErr('sc_err_group_full');
           mem[x] = memberObj('member'); notify(d, x, 'added', me, chatId); mSystem(d, chatId, me, 'added', x); n++;
@@ -727,20 +777,23 @@
   function rpc(name, args) { return sb().rpc(name, args || {}); }
   var profCache = null, profAt = 0;
   function sbUser(p) {
-    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: p.prefs || {} };
+    return { id: p.id, name: p.name, avatar: p.avatar_url || null, frame: p.frame || 'none', xp: p.xp || 0, role: p.role || 'student', prefs: U.prefs(p.pub_prefs || p.prefs) };
   }
   function profiles(force) {
     if (!force && profCache && Date.now() - profAt < 30000) return Promise.resolve(profCache);
-    return api('GET', '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,prefs&order=created_at.asc').then(function (rows) {
-      var m = {}; (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
+    // pub_prefs — та часть prefs, что видна всем (титул, стиль ника и сообщений)
+    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}';   // все, не первые 1000 (порядок — не важен: карта по id)
+    return sb().compat(function () { return sb().all(q.replace('{p}', 'pub_prefs'), ['id']); },
+      function () { return sb().all(q.replace('{p}', 'prefs'), ['id']); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
+      var m = Object.create(null); (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
       profCache = m; profAt = Date.now(); return m;
     });
   }
   function sbFacts(me) {
     return Promise.all([
-      api('GET', '/rest/v1/friend_requests?select=from_id,to_id,created_at'),
-      api('GET', '/rest/v1/friendships?select=user_a,user_b,created_at'),
-      api('GET', '/rest/v1/user_marks?select=target_id,pinned,blocked,removed')
+      sb().all('/rest/v1/friend_requests?select=from_id,to_id,created_at', ['from_id', 'to_id']),
+      sb().all('/rest/v1/friendships?select=user_a,user_b,created_at', ['user_a', 'user_b']),
+      sb().all('/rest/v1/user_marks?select=target_id,pinned,blocked,removed', ['target_id'])
     ]).then(function (r) {
       var f = { friends: {}, incoming: {}, outgoing: {}, marks: {} };
       (r[0] || []).forEach(function (x) { if (x.to_id === me) f.incoming[x.from_id] = x.created_at; else if (x.from_id === me) f.outgoing[x.to_id] = x.created_at; });
@@ -764,7 +817,7 @@
     return c;
   }
   function sbMsg(m, reacts) {
-    var agg = {};
+    var agg = Object.create(null);   // эмодзи — данные: «constructor» не должен ломать чат (круг 6)
     (reacts || []).forEach(function (r) { if (r.message_id === m.id) { if (!agg[r.emoji]) agg[r.emoji] = []; agg[r.emoji].push(r.user_id); } });
     return { id: m.id, chat_id: m.chat_id, sender_id: m.sender_id, kind: m.kind, body: m.body, media: m.media_path, file_name: m.file_name,
       file_size: m.file_size, reply_to: m.reply_to, deleted: m.deleted, edited_at: m.edited_at, expires_at: m.expires_at,
@@ -774,7 +827,7 @@
     rows = rows || [];
     var ids = rows.filter(function (m) { return !m.deleted && m.kind !== 'system'; }).map(function (m) { return m.id; });
     if (!ids.length) return Promise.resolve(rows.map(function (m) { return sbMsg(m, []); }));
-    return api('GET', '/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')').then(function (rs) {
+    return sb().all('/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')', ['message_id', 'user_id']).then(function (rs) {   // 60 сообщений × 50 человек > 1000
       return rows.map(function (m) { return sbMsg(m, rs); });
     });
   }
@@ -785,8 +838,30 @@
     return new Blob([arr], { type: mime });
   }
   function rnd() { return Math.random().toString(36).slice(2, 10); }
+  // «не друг» при добавлении в группу — свой текст, не «писать можно только друзьям» (круг 25, AZ2)
+  function addErr(e) { e = normErr(e); throw e.code === 'sc_err_not_friends' ? scErr('sc_err_add_friends') : e; }
+  var noCid = false;   // старая база без messages.client_id
+  function uuid4() {   // randomUUID нет в старых Safari — тогда из getRandomValues
+    var c = window.crypto;
+    if (c && c.randomUUID) return c.randomUUID();
+    if (!c || !c.getRandomValues) return null;
+    var b = c.getRandomValues(new Uint8Array(16)), h = '';
+    b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    for (var i = 0; i < 16; i++) h += (b[i] + 256).toString(16).slice(1);
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
   function extOf(name) { var m = String(name || '').match(/\.([a-z0-9]{1,8})$/i); return m ? m[1].toLowerCase() : 'bin'; }
-  var mediaCache = {};
+  var mediaCache = Object.create(null);
+  /* Старая база отказывает в загрузке общим «нарушает RLS» без причины (новая называет её сама): узнаём причину
+     по свежему чату. Ничего не нашли — значит лимит файлов: его отсюда не видно (круг 26, K7).
+     Вход закрыт (вышли везде) — молчим: про вход сайт уже сказал сам (круг 27, BB4) */
+  function upWhy(chatId, kind) {
+    var me = myId();
+    return SB.chat(chatId).then(function (c) { return sendCheck(c, me, kind, '', null, c.ctx); }, function (x) {
+      if (!myId()) return { code: 'sc_err_gone' };
+      return normErr(x).code === 'sc_err_not_member' ? { code: 'sc_err_not_member' } : null;
+    }).then(function (w) { throw scErr(w && w.code !== 'sc_err_empty' ? w.code : 'sc_err_upload_limit'); });
+  }
 
   var SB = {
     users: function () { return profiles(); },
@@ -808,7 +883,13 @@
     accept: function (from) { return rpc('sc_friend_accept', { p_from: from }); },
     decline: function (from) { return rpc('sc_friend_decline', { p_from: from }); },
     unfriend: function (other) { return rpc('sc_friend_remove', { p_other: other }); },
-    restore: function (other) { return rpc('sc_friend_restore', { p_other: other }); },
+    restore: function (other) {
+      // «вернуть» без согласия — только 10 минут после удаления; позже та же кнопка шлёт обычную заявку
+      return rpc('sc_friend_restore', { p_other: other }).catch(function (e) {
+        if (normErr(e).code !== 'sc_err_restore_late') throw e;
+        return rpc('sc_friend_request', { p_to: other });
+      });
+    },
     block: function (other, on) { return rpc('sc_block', { p_other: other, p_on: on !== false }); },
     pinUser: function (other, on) { return rpc('sc_pin_user', { p_other: other, p_on: on !== false }); },
 
@@ -823,17 +904,36 @@
     },
     openDirect: function (other) { return rpc('sc_open_direct', { p_other: other }); },
     openSupport: function () { return rpc('sc_support_open'); },
-    createGroup: function (title, ids) { return rpc('sc_create_group', { p_title: title, p_members: ids || [] }); },
+    createGroup: function (title, ids) {
+      return rpc('sc_create_group', { p_title: title, p_members: ids || [] }).then(function (id) {
+        if (!id) throw scErr('sc_err_not_all_added');   // никого нельзя добавить (круг 25)
+        return id;
+      }, addErr);
+    },
     chat: function (id) {
       var me = myId();
       return Promise.all([
         api('GET', '/rest/v1/chats?select=*&id=eq.' + enc(id)),
         api('GET', '/rest/v1/chat_members?select=*&chat_id=eq.' + enc(id)),
-        api('GET', '/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id)),
-        profiles()
+        sb().all('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id), ['user_id']),
+        profiles(),
+        rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
+        rpc('sc_muted', { p_chat: id }).catch(function () { return null; }),   // «без звука» — только своё и только отсюда (BH1)
+        // когда я писал сюда (медленный режим): строку участника больше не трогают, время — в chat_sent, своё видно себе (BX2)
+        api('GET', '/rest/v1/chat_sent?select=at&chat_id=eq.' + enc(id) + '&user_id=eq.' + enc(me)).catch(function () { return null; }),
+        rpc('sc_slow_left', { p_chat: id }).catch(function () { return null; })   // ждать — по часам сервера (CD3); старая база — null
       ]).then(function (r) {
         if (!r[0] || !r[0][0]) throw scErr('sc_err_not_member');
+        // «прочитал» — из sc_read_state: в строке участника время больше не движется (круг 29, BE3); от него — разделитель и галочки.
+        // Пусто — не читал: вступление — не «Прочитано» (BH2)
+        var rd = {}; (r[4] || []).forEach(function (x) { rd[x.user_id] = x; });
+        (r[1] || []).forEach(function (m) {
+          if (rd[m.user_id]) m.last_read_at = rd[m.user_id].last_read_at;
+          if (m.user_id === me && typeof r[5] === 'boolean') m.muted = r[5];
+          if (m.user_id === me && r[6] && r[6][0] && !(tms(m.last_sent_at) >= tms(r[6][0].at))) m.last_sent_at = r[6][0].at;
+        });
         var c = sbChat(r[0][0], r[1], r[2], r[3]);
+        if (typeof r[7] === 'number') slowFrom(c, r[7]);
         if (c.kind !== 'direct') { c.ctx = null; return c; }
         var other = (c.members.filter(function (m) { return m.user_id !== me; })[0] || {}).user_id;
         return sbFacts(me).then(function (f) {
@@ -854,21 +954,50 @@
         return withReactions(rows);
       });
     },
+    /* p.cid и p.media_path пишутся в сам p: повтор с тем же p — то же сообщение и тот же файл, без второй копии (круг 23, AV1) */
     send: function (chatId, p) {
-      var me = myId(), kind = p.kind || 'text', path = null, up = Promise.resolve();
-      if (kind === 'photo' || kind === 'file') {
+      if (!p.cid) p.cid = uuid4();
+      var me = myId(), kind = p.kind || 'text', path = p.media_path || null, fresh = false, up = Promise.resolve();
+      if ((kind === 'photo' || kind === 'file') && !path) {
         path = chatId + '/' + me + '/' + Date.now() + '-' + rnd() + '.' + (kind === 'photo' ? 'jpg' : extOf(p.file && p.file.name));
+        fresh = true;
         var blob = kind === 'photo' ? dataUrlToBlob(p.photo) : (p.file.blob || dataUrlToBlob(p.file.data));
-        up = api('POST', '/storage/v1/object/chat/' + path, blob, { raw: true, contentType: kind === 'photo' ? 'image/jpeg' : (blob.type || 'application/octet-stream') });
+        // файл — всегда как application/octet-stream: бакет не принимает типы, которые браузер открыл бы как страницу (SVG/HTML)
+        up = api('POST', '/storage/v1/object/chat/' + path, blob, { raw: true, contentType: kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' })
+          .then(function () { p.media_path = path; }, function (e) {
+            if (!/row-level security/i.test(String((e && e.data && e.data.message) || (e && e.message) || ''))) throw e;
+            return upWhy(chatId, kind);
+          });
       }
       var row = { chat_id: chatId, kind: kind, body: p.body || null, reply_to: p.reply_to || null };
       if (path) row.media_path = path;
-      if (kind === 'file') { row.file_name = String(p.file.name).slice(0, 200); row.file_size = p.file.size || null; }
-      return up.then(function () {
-        return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } });
-      }).then(function (r) { return sbMsg((r || [])[0] || {}, []); }, function (e) {
-        if (path) api('DELETE', '/storage/v1/object/chat/' + path).catch(function () {});
-        throw e;
+      if (kind === 'file') { row.file_name = U.noBidi(String(p.file.name)).slice(0, 200); row.file_size = p.file.size || null; }
+      if (p.cid && !noCid) row.client_id = p.cid;
+      var upOk = false;
+      function post() {
+        return api('POST', '/rest/v1/messages?select=' + MSG_COLS, row, { headers: { Prefer: 'return=representation' } }).then(function (r) {
+          if (r && r[0]) return r;
+          var e = scErr('sc_err_banned_word'); e.status = 400; throw e;   // база молча не записала: запрещённое слово (попытка в лимите, CM1)
+        }, function (e) {
+          // старая база (день перехода): столбца client_id ещё нет — шлём без него
+          if (row.client_id && /^(PGRST204|42703)$/.test(String((e && e.data && e.data.code) || '')) && /client_id/.test(String((e.data && e.data.message) || ''))) {
+            noCid = true; delete row.client_id; return post();
+          }
+          throw e;
+        });
+      }
+      return up.then(function () { upOk = true; return post(); }).then(function (r) { return sbMsg((r || [])[0] || {}, []); }, function (e) {
+        if (!upOk) throw e;
+        var dup = String((e && e.data && e.data.code) || '') === '23505';   // такое сообщение уже сохранено (ответ раньше потерялся)
+        // файл убираем, только если сервер ответил отказом и файл загружен этим вызовом; ответ потерялся — сообщение могло сохраниться (круг 22, AS2)
+        if (!dup && e && e.status >= 400 && e.status < 500) {
+          if (fresh) { delete p.media_path; api('DELETE', '/storage/v1/object/chat', { prefixes: [path] }).catch(function () {}); }   // DELETE без тела Storage не принимает (JSON-заголовок)
+          throw e;
+        }
+        var q = row.client_id ? '&sender_id=eq.' + enc(me) + '&client_id=eq.' + enc(row.client_id) : path ? '&media_path=eq.' + enc(path) : null;
+        if (!q) throw e;
+        return api('GET', '/rest/v1/messages?select=' + MSG_COLS + '&chat_id=eq.' + enc(chatId) + q)
+          .then(function (r) { if (r && r[0]) return sbMsg(r[0], []); throw e; }, function (e2) { throw dup ? e2 : e; });   // нет — файл уберёт ночная уборка
       });
     },
     edit: function (id, body) {
@@ -881,18 +1010,23 @@
     removeMsg: function (msg) {
       var id = typeof msg === 'object' ? msg.id : msg;
       return rpc('sc_delete_message', { p_msg: id }).then(function () {
-        if (msg && msg.media && msg.sender_id === myId()) api('DELETE', '/storage/v1/object/chat/' + msg.media).catch(function () {});
+        // файл тоже убираем: автору или админу с правом «удалять» это разрешает база (не вышло — уберёт ночная уборка)
+        if (msg && msg.media) api('DELETE', '/storage/v1/object/chat', { prefixes: [msg.media] }).catch(function () {});
         return true;
       });
     },
     react: function (id, emoji) { return rpc('sc_react', { p_msg: id, p_emoji: emoji }); },
     markRead: function (chatId) { return rpc('sc_mark_read', { p_chat: chatId }); },
     /* кто до какого момента прочитал — лёгкий запрос для галочек ✓✓ */
-    readState: function (chatId) { return api('GET', '/rest/v1/chat_members?select=user_id,last_read_at&chat_id=eq.' + enc(chatId)); },
+    // кто что прочитал — функцией: в строке участника время не движется, тем, с кем блок, — не видно (BD4, BE3); старая база — как раньше
+    readState: function (chatId) {
+      return rpc('sc_read_state', { p_chat: chatId }).catch(function () { return api('GET', '/rest/v1/chat_members?select=user_id,last_read_at&chat_id=eq.' + enc(chatId)); });
+    },
     here: function (chatId, on, keep) { return sb().rpc('sc_here', { p_chat: chatId, p_on: on !== false }, keep ? { keepalive: true } : undefined); },
     mute: function (chatId, on) { return rpc('sc_mute', { p_chat: chatId, p_on: on !== false }).then(function () { return on !== false; }); },
     pinMessage: function (chatId, msgId) { return rpc('sc_pin_message', { p_chat: chatId, p_msg: msgId == null ? null : msgId }); },
     groupUpdate: function (chatId, patch) {
+      if (patch.banned_words && emptyWord(patch.banned_words)) return Promise.reject(scErr('sc_err_banned_empty'));
       var p = {};
       Object.keys(patch).forEach(function (k) {
         if (k === 'perms') Object.keys(patch.perms).forEach(function (pk) { p['p_' + pk] = !!patch.perms[pk]; });
@@ -900,7 +1034,7 @@
       });
       return rpc('sc_group_update', { p_chat: chatId, p_patch: p });
     },
-    groupAdd: function (chatId, ids) { return rpc('sc_group_add', { p_chat: chatId, p_users: ids || [] }); },
+    groupAdd: function (chatId, ids) { return rpc('sc_group_add', { p_chat: chatId, p_users: ids || [] }).catch(addErr); },
     memberAction: function (chatId, uid, action, until, rights) {
       return rpc('sc_member_action', { p_chat: chatId, p_user: uid, p_action: action, p_until: until || null, p_rights: rights || {} });
     },
@@ -917,17 +1051,19 @@
       var path = m && m.media;
       if (!path) return Promise.resolve(null);
       if (/^(data:|blob:|https?:)/.test(path)) return Promise.resolve(path);
-      if (mediaCache[path]) return mediaCache[path];
-      mediaCache[path] = sb().token().then(function (tok) {
-        return fetch(sb().url + '/storage/v1/object/authenticated/chat/' + path, { headers: { apikey: sb().key, Authorization: 'Bearer ' + tok } });
+      var ck = (m.id || '') + '|' + path;   // по сообщению и пути: один путь у двух сообщений не покажет чужой файл (BS1)
+      if (mediaCache[ck]) return mediaCache[ck];
+      mediaCache[ck] = sb().token().then(function (tok) {
+        // по частям через encodeURIComponent: «?» или «#» в чужом имени не уведёт на другой путь (CX3)
+        return fetch(sb().url + '/storage/v1/object/authenticated/chat/' + path.split('/').map(encodeURIComponent).join('/'), { headers: { apikey: sb().key, Authorization: 'Bearer ' + tok } });
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.blob();
       }).then(function (b) {
         // тип задаём сами: присланный .html с типом text/html не должен открыться на нашем сайте как страница
         return URL.createObjectURL(new Blob([b], { type: m.kind === 'photo' ? 'image/jpeg' : 'application/octet-stream' }));
-      }, function (e) { delete mediaCache[path]; throw e; });
-      return mediaCache[path];
+      }, function (e) { delete mediaCache[ck]; throw e; });
+      return mediaCache[ck];
     }
   };
 
@@ -958,14 +1094,20 @@
     STYLES: STYLES, STICKERS: STICKERS, REACTIONS: REACTIONS, MAX_GROUP: MAX_GROUP,
     styleOf: styleOf,
     isUnlocked: function (kind, id, level) { var s = STYLE_BY[kind][id]; return !!s && (level || 0) >= s.lvl; },
-    can: can, abilities: abilities, sendCheck: sendCheck, isRestricted: isRestricted, memberOf: memberOf, hasLink: hasLink,
-    errText: errText, normErr: normErr, levelOf: levelOf,
+    can: can, abilities: abilities, sendCheck: sendCheck, isRestricted: isRestricted, memberOf: memberOf, hasLink: hasLink, links: links,
+    errText: errText, normErr: normErr, levelOf: levelOf, slowFrom: slowFrom,
     _mock: MOCK, _sb: SB, _setBackend: function (b) { B = b === 'supabase' ? SB : MOCK; Social.mode = b; profCache = null; },
     invalidate: function () { profCache = null; }
   };
   ['users', 'people', 'user', 'request', 'cancel', 'accept', 'decline', 'restore', 'block', 'pinUser',
    'chats', 'openDirect', 'openSupport', 'createGroup', 'chat', 'messages', 'send', 'edit', 'react', 'markRead', 'here', 'readState', 'mute', 'pinMessage',
    'groupUpdate', 'groupAdd', 'memberAction', 'leave', 'groupDelete', 'notifSeen', 'mediaUrl'].forEach(function (n) { Social[n] = wrap(n); });
+  var cg = Social.createGroup, gu = Social.groupUpdate;   // названия — без скрытых знаков направления (CN1)
+  Social.createGroup = function (title, ids) { return cg(U.noBidi(title), ids); };
+  Social.groupUpdate = function (chatId, patch) {
+    var p = {}; Object.keys(patch || {}).forEach(function (k) { p[k] = k === 'title' || k === 'about' ? U.noBidi(patch[k]) : patch[k]; });
+    return gu(chatId, p);
+  };
   Social.removeFriend = wrap('unfriend');
   Social.removeMessage = wrap('removeMsg');
 
@@ -1041,6 +1183,8 @@
   }
   function motionOff() { return U.reducedMotion() || document.documentElement.getAttribute('data-motion') === 'reduce'; }
   var RANK_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.2l1.4 2.9 3.2.4-2.3 2.2.6 3.1L6 8.3 3.1 9.8l.6-3.1L1.4 4.5l3.2-.4z" fill="currentColor"/></svg>';
+  // значок «админ» у имени админа сайта: имя «как у админа» иначе не отличить (круг 26, K1)
+  function adminBadge(u) { return u && u.role === 'admin' ? el('span', { class: 'chip sc-chip sc-adm' }, t('sc_site_admin')) : null; }
   function levelBadge(lvl) {
     var tier = lvl >= 90 ? 'max' : lvl >= 60 ? 'gold' : lvl >= 30 ? 'violet' : lvl >= 10 ? 'teal' : 'base';
     var b = el('span', { class: 'sc-lvl sc-lvl--' + tier, title: t('level', { n: lvl }), 'aria-label': t('level', { n: lvl }) });
@@ -1075,7 +1219,7 @@
     var track = el('span', { class: 'sc-name__track' }, nick);
     var clip = el('span', { class: 'sc-name__clip', dir: dir }, track);
     var root = el('span', { class: 'sc-name' + (opts.size ? ' sc-name--' + opts.size : '') + (opts.red ? ' sc-name--red' : '') + (STYLE_BY.nick[style].anim ? ' sc-name--anim' : ''),
-      title: name }, [clip, opts.badge === false ? null : levelBadge(levelOf(user))]);
+      title: name }, [clip, opts.badge === false ? null : levelBadge(levelOf(user)), opts.badge === false ? null : adminBadge(user)]);
     if (opts.marquee !== false) queueFit(root);
     return root;
   }
@@ -1121,6 +1265,7 @@
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { setTimeout(refitAll, 50); });
 
   Social.nameEl = nameEl;
+  Social.adminBadge = adminBadge;
   Social.levelBadge = levelBadge;
   Social.refitNames = refitAll;
   Social.textDir = textDir;
@@ -1297,7 +1442,7 @@
           Social.markNotificationsSeen();
         } }, [
           n.user ? App.avatar(n.user, 36) : el('span', { class: 'sc-notif__ic', html: Icons.get('chat') }),
-          el('span', { class: 'sc-notif__text' }, [el('span', null, n.text), el('small', { class: 'muted' }, fmtAgo(n.at))])
+          el('span', { class: 'sc-notif__text' }, [el('span', null, [n.text, adminBadge(n.user)]), el('small', { class: 'muted' }, fmtAgo(n.at))])
         ]));
       });
       box.appendChild(el('a', { class: 'sc-notif__all', href: '#/notifications' }, t('sc_n_all')));
@@ -1353,18 +1498,21 @@
       sc_n_message: '{name}: הודעות חדשות ({n})', sc_n_request: '{name} רוצה להיות חבר שלך', sc_n_accepted: '{name} אישר/ה את בקשת החברות',
       sc_n_added: '{name} הוסיף/ה אותך לקבוצה', sc_n_all: 'כל ההתראות',
       sc_today: 'היום', sc_yesterday: 'אתמול', sc_just_now: 'עכשיו', sc_min_ago: 'לפני {n} דק׳', sc_h_ago: 'לפני {n} שע׳',
-      sc_err_generic: 'משהו השתבש, נסו שוב', sc_err_auth: 'צריך להתחבר מחדש', sc_err_self: 'זה אתה 🙂',
+      sc_err_generic: 'משהו השתבש, נסו שוב', sc_err_busy: 'השרת עמוס כרגע. אפשר לנסות שוב', sc_err_auth: 'צריך להתחבר מחדש', sc_err_self: 'זה אתה 🙂',
       sc_err_no_user: 'המשתמש לא נמצא', sc_err_blocked: 'אי אפשר: יש חסימה בין המשתמשים', sc_err_not_friends: 'אפשר לכתוב רק לחברים',
       sc_err_no_request: 'הבקשה כבר לא בתוקף', sc_err_not_member: 'אתה לא בצ׳אט הזה', sc_err_no_rights: 'אין לך הרשאה לזה',
       sc_err_only_admins: 'בקבוצה הזו רק מנהלים כותבים', sc_err_restricted: 'הוגבלת בקבוצה הזו',
       sc_err_no_text: 'אסור לשלוח טקסט בקבוצה הזו', sc_err_no_photos: 'אסור לשלוח תמונות בקבוצה הזו', sc_err_no_files: 'אסור לשלוח קבצים בקבוצה הזו',
       sc_err_no_stickers: 'אסור לשלוח מדבקות בקבוצה הזו', sc_err_no_links: 'אסור לשלוח קישורים בקבוצה הזו', sc_err_no_reactions: 'תגובות כבויות בקבוצה הזו',
-      sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה',
+      sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה', sc_err_banned_empty: 'ברשימה יש רשומה שאי אפשר לבדוק (רק סימנים או תווים בלתי נראים) — צריך להסיר אותה',
+      sc_err_not_all_added: 'לא כולם נוספו', sc_err_title_taken: 'אי אפשר להשתמש בשם הזה', sc_site_admin: 'מנהל האתר', sc_err_store_full: 'נגמר המקום שלך במסד הנתונים (50 MB): מחקו הודעות או טיוטות ישנות', sc_err_banned: 'החשבון נחסם על ידי מנהל האתר', sc_err_avatar_many: 'שמרת יותר מדי תמונות פרופיל: הישנות יימחקו לבד תוך שעה, ואז נסו שוב', sc_err_name_letters: 'אפשר רק אותיות: לטיניות בלי אותיות מיוחדות (כמו באנגלית, ספרדית, גרמנית), קיריליות (רוסית, אוקראינית, בלארוסית), עבריות, ערביות או אתיופיות; בכל מילה אלפבית אחד. מספרים, סימנים ואימוג׳י מותר', sc_err_write_budget: 'יותר מדי שמירות היום. נסו שוב מחר', sc_err_add_friends: 'אפשר להוסיף רק חברים',
+      sc_err_slow_m: 'מצב איטי: אפשר לכתוב שוב בעוד {n} דק׳', sc_err_rate_m: 'יותר מדי מהר. אפשר שוב בעוד {n} דק׳',
       sc_err_group_full: 'בקבוצה יכולים להיות עד 50 משתתפים', sc_err_user_banned: 'המשתמש חסום בקבוצה', sc_err_owner: 'אי אפשר עם יוצר הקבוצה',
-      sc_err_title: 'צריך שם לקבוצה (עד 64 תווים)', sc_err_empty: 'ההודעה ריקה', sc_err_too_long: 'ההודעה ארוכה מדי',
-      sc_err_locked: 'הסגנון עוד נעול', sc_err_storage_full: 'אין מקום בדפדפן (מצב ניסיון). מחקו תמונות ישנות.',
+      sc_err_title: 'צריך שם לקבוצה (עד 64 תווים)', sc_err_bidi: 'יש בטקסט תווים נסתרים של כיוון כתיבה (מגיעים בהעתקה). מחקו אותם או הקלידו מחדש', sc_err_empty: 'ההודעה ריקה', sc_err_too_long: 'ההודעה ארוכה מדי',
+      sc_err_locked: 'הסגנון עוד נעול', sc_err_upload_rate: 'יותר מדי קבצים בשעה האחרונה. נסו שוב מאוחר יותר', sc_err_upload_limit: 'הקובץ לא הועלה: הגעתם למגבלת הקבצים (60 בשעה או 300 MB בסך הכול). נסו שוב מאוחר יותר', sc_err_upload_full: 'נגמר המקום לקבצים שלך (300 MB). מחקו קבצים ישנים בצ׳אטים', sc_err_storage_full: 'אין מקום בדפדפן (מצב ניסיון). מחקו תמונות ישנות.',
       sc_support: 'תמיכה', sc_support_from: 'תמיכה · {name}', sc_support_sub: 'מנהלי האתר רואים את ההודעות כאן',
-      sc_err_not_image: 'זו לא תמונה', sc_err_file_big: 'הקובץ גדול מדי (עד {n} MB)'
+      sc_err_not_image: 'זו לא תמונה', sc_err_file_big: 'הקובץ גדול מדי (עד {n} MB)',
+      sc_err_day_limit: 'הגעת למגבלת ההודעות להיום. אפשר לכתוב שוב מחר', sc_err_restore_late: 'עבר הזמן להחזרה. שלחו בקשת חברות', sc_err_bad_name: 'אי אפשר להשתמש בכינוי הזה'
     },
     ru: {
       sc_styles_static: 'Стили', sc_styles_anim: 'Анимированные стили', sc_lv_n: 'Ур. {n}', sc_sample_hi: 'Привет! 👋',
@@ -1372,18 +1520,21 @@
       sc_n_message: '{name}: новые сообщения ({n})', sc_n_request: '{name} хочет добавить тебя в друзья', sc_n_accepted: '{name} принял(а) заявку в друзья',
       sc_n_added: '{name} добавил(а) тебя в группу', sc_n_all: 'Все уведомления',
       sc_today: 'Сегодня', sc_yesterday: 'Вчера', sc_just_now: 'только что', sc_min_ago: '{n} мин назад', sc_h_ago: '{n} ч назад',
-      sc_err_generic: 'Что-то пошло не так, попробуй ещё раз', sc_err_auth: 'Нужно войти заново', sc_err_self: 'Это ты 🙂',
+      sc_err_busy: 'Сервер сейчас занят. Попробуй ещё раз', sc_err_generic: 'Что-то пошло не так, попробуй ещё раз', sc_err_auth: 'Нужно войти заново', sc_err_self: 'Это ты 🙂',
       sc_err_no_user: 'Пользователь не найден', sc_err_blocked: 'Нельзя: между вами блокировка', sc_err_not_friends: 'Писать можно только друзьям',
       sc_err_no_request: 'Заявка уже недействительна', sc_err_not_member: 'Тебя нет в этом чате', sc_err_no_rights: 'Нет прав на это действие',
       sc_err_only_admins: 'В этой группе пишут только админы', sc_err_restricted: 'Тебя ограничили в этой группе',
       sc_err_no_text: 'В этой группе нельзя отправлять текст', sc_err_no_photos: 'В этой группе нельзя отправлять фото', sc_err_no_files: 'В этой группе нельзя отправлять файлы',
       sc_err_no_stickers: 'В этой группе нельзя отправлять стикеры', sc_err_no_links: 'В этой группе нельзя отправлять ссылки', sc_err_no_reactions: 'Реакции в этой группе выключены',
-      sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово',
+      sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово', sc_err_banned_empty: 'В списке есть запись, которую нельзя проверить (только значки или невидимые знаки) — убери её',
+      sc_err_not_all_added: 'Не всех удалось добавить', sc_err_title_taken: 'Такое название нельзя использовать', sc_site_admin: 'админ сайта', sc_err_store_full: 'Твоё место в базе закончилось (50 МБ): удали старые сообщения или черновики', sc_err_banned: 'Аккаунт заблокирован администратором сайта', sc_err_avatar_many: 'Сохранено слишком много аватарок: старые удалятся сами в течение часа, потом попробуй снова', sc_err_name_letters: 'Можно только буквы: латиница без особых букв (как в английском, испанском, немецком), кириллица (русская, украинская, белорусская), иврит, арабский или эфиопский; в одном слове — один алфавит. Цифры, знаки и эмодзи можно', sc_err_write_budget: 'Сегодня слишком много сохранений. Попробуй завтра', sc_err_add_friends: 'Добавлять можно только друзей',
+      sc_err_slow_m: 'Медленный режим: следующее сообщение через {n} мин', sc_err_rate_m: 'Слишком быстро. Можно снова через {n} мин',
       sc_err_group_full: 'В группе может быть до 50 участников', sc_err_user_banned: 'Пользователь заблокирован в группе', sc_err_owner: 'Нельзя с создателем группы',
-      sc_err_title: 'Нужно название группы (до 64 символов)', sc_err_empty: 'Пустое сообщение', sc_err_too_long: 'Слишком длинное сообщение',
-      sc_err_locked: 'Этот стиль ещё закрыт', sc_err_storage_full: 'В браузере нет места (пробный режим). Удали старые фото.',
+      sc_err_bidi: 'В тексте скрытые знаки направления письма (попадают при копировании). Убери их или набери заново', sc_err_title: 'Нужно название группы (до 64 символов)', sc_err_empty: 'Пустое сообщение', sc_err_too_long: 'Слишком длинное сообщение',
+      sc_err_locked: 'Этот стиль ещё закрыт', sc_err_upload_rate: 'Слишком много файлов за последний час. Попробуй позже', sc_err_upload_limit: 'Файл не загружен: достигнут лимит файлов (60 в час или 300 МБ всего). Попробуй позже', sc_err_upload_full: 'Место для твоих файлов закончилось (300 МБ). Удали старые файлы в чатах', sc_err_storage_full: 'В браузере нет места (пробный режим). Удали старые фото.',
       sc_support: 'Поддержка', sc_support_from: 'Поддержка · {name}', sc_support_sub: 'Здесь сообщения видят админы сайта',
-      sc_err_not_image: 'Это не картинка', sc_err_file_big: 'Файл слишком большой (до {n} МБ)'
+      sc_err_not_image: 'Это не картинка', sc_err_file_big: 'Файл слишком большой (до {n} МБ)',
+      sc_err_day_limit: 'На сегодня лимит сообщений исчерпан. Можно снова завтра', sc_err_restore_late: 'Вернуть уже нельзя. Отправь заявку в друзья', sc_err_bad_name: 'Такой ник нельзя'
     },
     en: {
       sc_styles_static: 'Styles', sc_styles_anim: 'Animated styles', sc_lv_n: 'Lv {n}', sc_sample_hi: 'Hi there! 👋',
@@ -1391,18 +1542,21 @@
       sc_n_message: '{name}: new messages ({n})', sc_n_request: '{name} wants to be your friend', sc_n_accepted: '{name} accepted your friend request',
       sc_n_added: '{name} added you to a group', sc_n_all: 'All notifications',
       sc_today: 'Today', sc_yesterday: 'Yesterday', sc_just_now: 'just now', sc_min_ago: '{n} min ago', sc_h_ago: '{n} h ago',
-      sc_err_generic: 'Something went wrong, please try again', sc_err_auth: 'Please log in again', sc_err_self: 'That is you 🙂',
+      sc_err_generic: 'Something went wrong, please try again', sc_err_busy: 'The server is busy right now. Please try again', sc_err_auth: 'Please log in again', sc_err_self: 'That is you 🙂',
       sc_err_no_user: 'User not found', sc_err_blocked: 'Not possible: one of you blocked the other', sc_err_not_friends: 'You can only message friends',
       sc_err_no_request: 'This request is no longer valid', sc_err_not_member: 'You are not in this chat', sc_err_no_rights: 'You don’t have permission for this',
       sc_err_only_admins: 'Only admins can write in this group', sc_err_restricted: 'You are restricted in this group',
       sc_err_no_text: 'Text messages are off in this group', sc_err_no_photos: 'Photos are off in this group', sc_err_no_files: 'Files are off in this group',
       sc_err_no_stickers: 'Stickers are off in this group', sc_err_no_links: 'Links are off in this group', sc_err_no_reactions: 'Reactions are off in this group',
-      sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group',
+      sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group', sc_err_banned_empty: 'The list has an entry that can’t be checked (only marks or invisible characters) — remove it',
+      sc_err_not_all_added: 'Not everyone could be added', sc_err_title_taken: 'This name cannot be used', sc_site_admin: 'site admin', sc_err_store_full: 'Your database space is full (50 MB): delete old messages or drafts', sc_err_banned: 'This account was blocked by the site admin', sc_err_avatar_many: 'Too many saved avatars: the old ones are removed by themselves within an hour, then try again', sc_err_name_letters: 'Only these letters: Latin without special letters (as in English, Spanish, German), Cyrillic (Russian, Ukrainian, Belarusian), Hebrew, Arabic or Ethiopic; one alphabet per word. Digits, signs and emoji are fine', sc_err_write_budget: 'Too many saves today. Try again tomorrow', sc_err_add_friends: 'You can only add friends',
+      sc_err_slow_m: 'Slow mode: you can write again in {n} min', sc_err_rate_m: 'Too fast. You can try again in {n} min',
       sc_err_group_full: 'A group can have up to 50 members', sc_err_user_banned: 'This user is banned from the group', sc_err_owner: 'Not possible with the group owner',
-      sc_err_title: 'The group needs a name (up to 64 characters)', sc_err_empty: 'The message is empty', sc_err_too_long: 'The message is too long',
-      sc_err_locked: 'This style is still locked', sc_err_storage_full: 'Browser storage is full (demo mode). Delete old photos.',
+      sc_err_title: 'The group needs a name (up to 64 characters)', sc_err_bidi: 'The text has hidden text-direction characters (they come with copied text). Remove them or type it again', sc_err_empty: 'The message is empty', sc_err_too_long: 'The message is too long',
+      sc_err_locked: 'This style is still locked', sc_err_upload_rate: 'Too many files in the last hour. Try again later', sc_err_upload_limit: 'The file was not uploaded: file limit reached (60 per hour or 300 MB in total). Try again later', sc_err_upload_full: 'Your file space is full (300 MB). Delete old files in your chats', sc_err_storage_full: 'Browser storage is full (demo mode). Delete old photos.',
       sc_support: 'Support', sc_support_from: 'Support · {name}', sc_support_sub: 'Site admins see messages here',
-      sc_err_not_image: 'That is not an image', sc_err_file_big: 'The file is too big (up to {n} MB)'
+      sc_err_not_image: 'That is not an image', sc_err_file_big: 'The file is too big (up to {n} MB)',
+      sc_err_day_limit: 'You reached today’s message limit. You can write again tomorrow', sc_err_restore_late: 'Too late to restore. Send a friend request', sc_err_bad_name: 'This nickname is not allowed'
     }
   });
 })();

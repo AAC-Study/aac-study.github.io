@@ -31,27 +31,35 @@
 <body>
 <main>
   <h1>Настройка базы</h1>
-  <p>Делается один раз. Нужно только администратору сайта.</p>
+  <p>Делается при установке и при каждом обновлении базы. Нужно только администратору сайта. Адрес этой страницы: <b>https://aac-study.github.io/setup.html</b></p>
 
   <div class="card">
     <h2><span class="n">1</span>Код приглашения</h2>
-    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. Минимум 6 символов.</p>
+    <p>Придумай код, который ты будешь давать одногруппникам. Без него никто не зарегистрируется. От 6 до 64 символов. Запускаешь повторно — впиши текущий код (он есть на странице админа), иначе он заменится этим.</p>
     <input id="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="например AAC-2026-...">
     <button id="copyDb" disabled>Скопировать код базы</button>
     <div class="err" id="err1"></div>
-    <p>Потом в Supabase: <b>SQL Editor</b> → <b>New query</b> → вставить → <b>Run</b>.</p>
+    <p>Потом в Supabase: <b>SQL Editor</b> → <b>New query</b> → вставить → <b>Run</b>. Запускать, когда на сайте мало людей: на секунду несколько запросов могут не пройти.</p>
+    <p>После <b>Run</b> в строке результата всё должно быть ✓. Есть ✗ — скопировать эту строку и написать Claude.</p>
+    <p>Supabase может спросить «Run a potentially destructive operation?» / «Запустить опасную операцию?» — нажать <b>Run this query</b> (подтвердить): код базы ничего нужного не удаляет.<br><span dir="rtl" lang="he">Supabase עשוי לשאול «Run a potentially destructive operation?» — ללחוץ <b>Run this query</b> (לאשר).</span><br><span lang="en">Supabase may ask «Run a potentially destructive operation?» — press <b>Run this query</b> (confirm).</span></p>
+    <p>Внизу красная ошибка вместо строки результата — скопируй её и напиши Claude.<br><span dir="rtl" lang="he">שגיאה אדומה למטה — להעתיק אותה ולכתוב ל-Claude.</span><br><span lang="en">A red error at the bottom — copy it and send it to Claude.</span></p>
+    <p>Один раз: <b>Authentication</b> → <b>Multi-Factor</b> → <b>TOTP</b>, <b>Phone</b> и <b>WebAuthn</b> → <b>Disabled</b> → <b>Save</b>. Сайт двухфакторный вход не использует. Код базы удаляет уже добавленные факторы; проверить: <b>SQL Editor</b> → <code>select count(*) from auth.mfa_factors</code> → должно быть 0. Не 0 — проверить, что MFA выключен (как выше), и снова <b>Run</b>; всё ещё не 0 — написать Claude.</p>
+    <p>После <b>Run</b> проверить: <b>SQL Editor</b> → <code>select value from public.app_secrets where key = 'session_check';</code> → должно быть <code>on</code>. Если начинается с <code>off</code>, после смены пароля или «выйти» старый вход ещё до 1 часа работает. Ровно <code>off</code> — выключали сами; включить: <code>update public.app_secrets set value = 'on' where key = 'session_check';</code>. <code>off (self-test …)</code> — выключила проверка при установке, причина в скобках: не включать, написать Claude.</p>
   </div>
 
   <div class="card">
     <h2><span class="n">2</span>Функция уведомлений</h2>
     <button id="copyFn" disabled>Скопировать код функции push</button>
     <div class="err" id="err2"></div>
-    <p>В Supabase: <b>Edge Functions</b> → <b>Deploy a new function</b> → <b>Via Editor</b> → стереть всё → вставить. Имя функции: <b>push</b></p>
+    <p>Первый раз: <b>Edge Functions</b> → <b>Deploy a new function</b> → <b>Via Editor</b> → стереть всё → вставить. Имя функции: <b>push</b> → <b>Deploy function</b>.</p>
+    <p>Обновление: <b>Edge Functions</b> → <b>push</b> → вкладка <b>Code</b> → стереть всё → вставить → <b>Deploy updates</b>. Новую функцию не создавать.</p>
+    <p>Проверка JWT у <b>push</b> должна быть выключена: <b>push</b> → <b>Details</b> → <b>Verify JWT</b> (Enforce JWT verification) → выкл → <b>Save</b>. Напоминания по расписанию приходят без JWT.</p>
   </div>
 
   <div class="card">
-    <h2><span class="n">3</span>Красивые письма (по желанию)</h2>
-    <p>В Supabase: <b>Authentication</b> → <b>Emails</b> → вкладка письма. В поле <b>Subject</b> вставить тему, в поле с текстом письма вставить письмо → <b>Save</b>.</p>
+    <h2><span class="n">3</span>Письма</h2>
+    <p>При обновлении сайта — обязательно, все письма заново: в старых письмах имя (<code>{{ .Data.name }}</code>) и старые тексты. Новый проект — по желанию.</p>
+    <p>В Supabase: <b>Authentication</b> → <b>Emails</b> (страница <b>Email Templates</b>) → вкладка письма. В поле <b>Subject</b> вставить тему, в поле с текстом письма вставить письмо → <b>Save</b>.</p>
     <p>На новых бесплатных проектах Supabase даёт менять письма только после подключения своей почты (SMTP).</p>
     <div id="mails"></div>
     <div class="err" id="err3"></div>
@@ -91,13 +99,18 @@
       var keys = [], ok = /^[A-Za-z0-9._-]{1,80}$/;
       (window.LESSON_INDEX || []).forEach(function (l) {
         if (!ok.test(l.id)) return;
-        keys.push('read:' + l.id);
+        keys.push(['read:' + l.id, 0]);
         var L = window.LESSONS[l.id] || {}, tk = L.tasks || {};
-        (tk.teacher || []).concat(tk.ai || []).forEach(function (t) { if (t && ok.test(String(t.id))) keys.push('solve:' + l.id + ':' + t.id); });
+        /* уровень задачи (AI-задачи 1–3) — база по нему считает очки, браузеру не верит */
+        (tk.teacher || []).concat(tk.ai || []).forEach(function (t) {
+          if (t && ok.test(String(t.id))) keys.push(['solve:' + l.id + ':' + t.id, Math.max(0, Math.min(3, parseInt(t.level, 10) || 0))]);
+        });
       });
+      var seen = {};
+      keys = keys.filter(function (k) { if (seen[k[0]]) return false; seen[k[0]] = 1; return true; });   // один ключ — одна строка (иначе on conflict падает)
       if (!keys.length) { files.keys = ''; return; }
-      files.keys = '\n\n-- за что дают очки (' + keys.length + ')\ndelete from public.award_keys;\ninsert into public.award_keys(key) values\n' +
-        keys.map(function (k) { return "  ('" + k + "')"; }).join(',\n') + '\non conflict do nothing;\n';
+      files.keys = '\n\n-- за что дают очки (' + keys.length + ')\ndelete from public.award_keys;\ninsert into public.award_keys(key, lvl) values\n' +
+        keys.map(function (k) { return "  ('" + k[0] + "', " + k[1] + ")"; }).join(',\n') + '\non conflict (key) do update set lvl = excluded.lvl;\n';
     });
   }
   /* домашние задания для напоминаний + расписание: раз в 10 минут база сама зовёт функцию push (action hw_tick) */
@@ -113,6 +126,11 @@
         out += 'delete from public.hw_items where id not in (' + list.map(function (h) { return q(h.id); }).join(', ') + ');\n';
       }
       var C = window.APP_CONFIG || {}, url = String(C.SUPABASE_URL || ''), key = String(C.SUPABASE_ANON_KEY || '');
+      /* адрес проекта: аватарка в профиле — только ссылка на наш бакет (без него база аватарки не принимает).
+         127.0.0.1 — тестовая копия сайта с локальной базой */
+      if (/^(https:\/\/[a-z0-9]+\.supabase\.co|http:\/\/127\.0\.0\.1:\d{2,5})$/.test(url)) {
+        out += "\n-- адрес проекта\ninsert into public.app_secrets(key, value) values ('api_url', '" + url + "') on conflict (key) do update set value = excluded.value;\n";
+      }
       if (/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(url) && /^[A-Za-z0-9._-]+$/.test(key)) {
         out += "\n-- расписание напоминаний (если расширения недоступны — просто пропускаем, остальное уже готово)\n" +
           "do $cron$ begin\n" +
@@ -153,12 +171,12 @@
 
   dbBtn.addEventListener('click', function () {
     var code = codeEl.value.trim();
-    if (code.length < 6) { err1.textContent = 'Код слишком короткий (минимум 6 символов).'; codeEl.focus(); return; }
-    if (/['\\]/.test(code)) { err1.textContent = 'Без кавычек и обратной косой черты, пожалуйста.'; return; }
+    var len = Array.from(code).length;   // как char_length в admin_invite_set: 6–64, иначе админка код не пересохранит
+    if (len < 6 || len > 64) { err1.textContent = 'Код должен быть от 6 до 64 символов.'; codeEl.focus(); return; }
     err1.textContent = '';
     var sql = files.schema + '\n\n' + files.social + (files.keys || '') + (files.hw || '') +
-      "\n\n-- код приглашения\nupdate public.app_secrets set value = '" + code + "' where key = 'invite_code';\n" +
-      "select 'Готово! База настроена.' || case when exists (select 1 from pg_extension where extname = 'pg_cron') then ' Напоминания: ✓' else ' Напоминания: ✗ (напиши Claude)' end as result;\n";
+      "\n\n-- код приглашения (кавычка в коде удваивается: любой код, что сохраняет админка, подходит и здесь)\nupdate public.app_secrets set value = '" + code.replace(/'/g, "''") + "' where key = 'invite_code';\n" +
+      "select public.setup_report() as result;\n";
     copy(sql, dbBtn, 'Скопировать код базы');
   });
   fnBtn.addEventListener('click', function () { copy(files.fn, fnBtn, 'Скопировать код функции push'); });

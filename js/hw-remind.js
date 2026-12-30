@@ -25,7 +25,7 @@
     { id: 'th', code: 'TH', f: 'th', tz: 'Asia/Bangkok', name: { he: 'תאילנד', ru: 'Таиланд', en: 'Thailand' } },
     { id: 'ae', code: 'AE', f: 'ae', tz: 'Asia/Dubai', name: { he: 'איחוד האמירויות', ru: 'ОАЭ (Дубай)', en: 'UAE (Dubai)' } }
   ];
-  var ZBY = {}; ZONES.forEach(function (z) { ZBY[z.id] = z; });
+  var ZBY = Object.create(null); ZONES.forEach(function (z) { ZBY[z.id] = z; });
 
   /* флажки рисуем сами (SVG): на Windows эмодзи-флаги показываются буквами «IL», «RU» */
   function bands(cols, vertical) {
@@ -84,22 +84,71 @@
     if (!server()) return Promise.resolve(cache());
     if (loaded) return loaded;
     loaded = Store.sb.api('GET', '/rest/v1/hw_done?select=hw_id').then(function (rows) {
-      done = {}; (rows || []).forEach(function (r) { done[r.hw_id] = true; }); keep(); return done;
+      done = {}; (rows || []).forEach(function (r) { done[r.hw_id] = true; });
+      var q = queued(); Object.keys(q).forEach(function (id) { if (q[id].on) done[id] = true; else delete done[id]; });   // ещё не отправленное — как нажато
+      keep(); flush(); return done;
     }, function () { loaded = null; return cache(); });   // таблицы ещё нет / нет сети — показываем то, что помним
     return loaded;
   }
   document.addEventListener('userchange', function () { done = null; loaded = null; });
   function isDone(id) { return !!cache()[id]; }
+  /* Не отправилось (нет сети, сбой, задания ещё нет в базе до setup — 403): отметку не теряем, отправим позже, как очки (BM3).
+     Запись очереди — {on, at}: стираем только ту, что отправляли (новее — остаётся); старше 14 дней — забываем */
+  function qkey() { var u = me(); return 'hw_q:' + (u ? u.id : '-'); }
+  function queued() {
+    var q = U.storage.get(qkey(), {}) || {}, out = {}, changed = false;
+    Object.keys(q).forEach(function (id) {
+      var v = q[id] && typeof q[id] === 'object' ? q[id] : (changed = true, { on: !!q[id], at: Date.now() });   // старый вид true/false — переводим один раз
+      if (Date.now() - v.at < 14 * 864e5) out[id] = v; else changed = true;
+    });
+    if (changed) U.storage.set(qkey(), out);   // иначе отметка времени новая при каждом чтении: не совпадала и не старела (BQ2)
+    return out;
+  }
+  function queue(id, v) { var q = queued(); if (v) q[id] = v; else delete q[id]; U.storage.set(qkey(), q); }
+  function unqueue(id, v) { var q = queued(); if (q[id] && q[id].at === v.at) queue(id, null); }
+  var skip = {};   // 403 на задание, которого ещё нет в базе: в этот раз больше не пробуем
+  function send(id, on) {
+    return on
+      ? Store.sb.api('POST', '/rest/v1/hw_done?on_conflict=user_id,hw_id', { hw_id: id }, { headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' } })
+      : Store.sb.api('DELETE', '/rest/v1/hw_done?hw_id=eq.' + encodeURIComponent(id));
+  }
+  // отложить или это настоящий отказ? 403 — отложить, только если задания правда ещё нет в базе
+  function later(id, e) {
+    if (!e || !e.status || e.status >= 500) return Promise.resolve(true);
+    if (e.status !== 403) return Promise.resolve(false);
+    return Store.sb.api('GET', '/rest/v1/hw_items?select=id&id=eq.' + encodeURIComponent(id))
+      .then(function (r) { if (r && r.length) return false; skip[id] = 1; return true; }, function () { return true; });
+  }
+  function revert(id, on) { cache(); if (on) delete done[id]; else done[id] = true; keep(); }
+  function flush() {
+    if (!server() || !me()) return;
+    var q = queued();
+    Object.keys(q).forEach(function (id) {
+      if (skip[id]) return;
+      var v = q[id];
+      send(id, v.on).then(function () { unqueue(id, v); }, function (e) {
+        later(id, e).then(function (wait) {
+          if (wait) return;
+          unqueue(id, v); revert(id, v.on); U.toast(t('hr_err'), 'err');   // отказ навсегда — вернуть как было
+        });
+      });
+    });
+  }
+  window.addEventListener('online', function () { setTimeout(flush, 1500); });
   function setDone(id, on) {
     cache();
     var was = !!done[id];
     if (on) done[id] = true; else delete done[id];
     keep();
     if (!server()) return Promise.resolve();
-    var req = on
-      ? Store.sb.api('POST', '/rest/v1/hw_done?on_conflict=user_id,hw_id', { hw_id: id }, { headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' } })
-      : Store.sb.api('DELETE', '/rest/v1/hw_done?hw_id=eq.' + encodeURIComponent(id));
-    return req.catch(function (e) { if (was) done[id] = true; else delete done[id]; keep(); throw e; });
+    var v = { on: on, at: Date.now() };
+    queue(id, v);   // сразу в очередь: старая отправка, которая ответит позже, эту не сотрёт
+    return send(id, on).then(function () { unqueue(id, v); }, function (e) {
+      return later(id, e).then(function (wait) {
+        if (wait) return;
+        unqueue(id, v); if (was) done[id] = true; else delete done[id]; keep(); throw e;
+      });
+    });
   }
 
   /* кнопка внизу страницы задания */
@@ -123,8 +172,8 @@
     }
     function act(on) {
       var p = setDone(h.id, on); draw();
-      if (on && window.U && U.toast) U.toast(t('hr_done_on'), 'level');
-      p.catch(function () { draw(); U.toast(t('hr_err'), 'err'); });
+      // одно сообщение: успех — когда сохранено (или отложено), ошибка — только при отказе
+      p.then(function () { if (on) U.toast(t('hr_done_on'), 'level'); }, function () { draw(); U.toast(t('hr_err'), 'err'); });
     }
     draw();
     load().then(function () { if (box.isConnected) draw(); });
@@ -146,7 +195,7 @@
   }
 
   /* ---------- настройки напоминания ---------- */
-  function cfg() { var u = me(); var c = (u && u.prefs && u.prefs.hwRemind) || {}; return { on: c.on !== false, zone: c.zone || 'default', time: /^\d\d:\d\d$/.test(c.time || '') ? c.time : DEF_TIME, tz: c.tz || '' }; }
+  function cfg() { var u = me(); var c = (u && u.prefs && u.prefs.hwRemind) || {}; return { on: c.on !== false, zone: typeof c.zone === 'string' && c.zone || 'default', time: /^\d\d:\d\d$/.test(c.time || '') ? c.time : DEF_TIME, tz: typeof c.tz === 'string' ? c.tz : '' }; }
   function tzOf(zone) { return zone === 'auto' ? deviceTz() : (ZBY[zone] ? ZBY[zone].tz : DEF_TZ); }
   /* надпись на кнопке и в списке: «🌍 По умолчанию (Израиль)», «📱 Как на телефоне (Jerusalem)», страны — флажок и код */
   function zoneHtml(zone) {

@@ -22,7 +22,7 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
       if (u.pathname === '/auth/v1/token') return opts.tokenErr ? j(400, opts.tokenErr) : j(200, { access_token: 'AT', refresh_token: 'RT', expires_in: 3600, user: { id: 'u1', email: 'a@gmail.com' } });
       if (u.pathname === '/auth/v1/logout') return r.fulfill({ status: 204, body: '' });
       if (u.pathname === '/auth/v1/user') return opts.userBad ? j(401, { msg: 'bad jwt' }) : j(200, { id: 'u1', email: 'a@gmail.com' });
-      if (u.pathname === '/rest/v1/profiles') return j(200, [{ id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' }]);
+      if (u.pathname === '/rest/v1/rpc/me_profile') return j(200, { id: 'u1', name: 'A', role: 'student', xp: 0, prefs: {}, frame: 'none' });
       if (u.pathname.startsWith('/rest/v1/rpc/')) return j(200, null);
       if (u.pathname.startsWith('/rest/v1/')) return j(200, []);
       if (u.pathname.startsWith('/functions/')) return j(200, {});
@@ -119,8 +119,9 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.seen = Date.now() - 29 * 60e3; localStorage.setItem('auth_pol', JSON.stringify(x)); });
     await p.reload(); await p.waitForSelector('.side');
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.seen = Date.now() - 31 * 60e3; localStorage.setItem('auth_pol', JSON.stringify(x)); });
-    await p.reload(); await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/автоматически вышел/.test(await p.locator('.toast').first().innerText()));
+    await p.reload(); await p.waitForSelector('#f-email'); await p.waitForSelector('.form-note');
+    assert(/автоматически вышел/.test(await p.locator('.form-note').first().innerText()));
+    assert.strictEqual(await p.inputValue('#f-email'), 'a@gmail.com');   // вышли не сами — почта осталась
     assert(calls.filter(x => x.path === '/auth/v1/logout?scope=local').length >= 1);
     await ctx.close();
   });
@@ -133,8 +134,9 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.reload(); await p.waitForSelector('.side');
     // открытая вкладка: срок подходит, проверка при возврате на вкладку выкидывает
     await p.evaluate(() => { var x = JSON.parse(localStorage.getItem('auth_pol')); x.at = Date.now() - (7 * 864e5 - 60e3); localStorage.setItem('auth_pol', JSON.stringify(x)); document.dispatchEvent(new Event('visibilitychange')); });
-    await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/автоматически вышел/.test(await p.locator('.toast').first().innerText()));
+    await p.waitForSelector('#f-email'); await p.waitForSelector('.form-note');
+    assert(/автоматически вышел/.test(await p.locator('.form-note').first().innerText()));
+    assert.strictEqual(await p.inputValue('#f-email'), 'a@gmail.com');   // вышли не сами — почта осталась
     await ctx.close();
   });
   await step('signed in before this version: kept for a week from now', async () => {
@@ -218,12 +220,14 @@ const SB = 'https://zckcgydjbjpanegmyzvs.supabase.co';
     await p.screenshot({ path: require('os').tmpdir() + '/guest-report.png' });
     await ctx.close();
   });
-  await step('expired link -> login page + message', async () => {
+  await step('expired link -> straight to «Forgot password» with why (round 26, K9)', async () => {
     const { ctx, p, errs } = await mk({ key: false });
     await p.goto('http://localhost:8765/index.html'); await p.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); });
     await p.goto('http://localhost:8765/index.html#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired');
-    await p.waitForSelector('#f-email'); await p.waitForSelector('.toast');
-    assert(/не действует/.test(await p.locator('.toast').first().innerText()));
+    await p.waitForSelector('#f-email');
+    const txt = await p.locator('#app').innerText();
+    assert(txt.includes(await p.evaluate(() => t('pw_forgot_title'))) && /не действует/.test(txt), txt.slice(0, 300));
+    assert(!(await p.$('#f-pass')), 'not the login form');
     assert.strictEqual(await p.evaluate(() => location.hash), '#/');
     await ctx.close();
   });

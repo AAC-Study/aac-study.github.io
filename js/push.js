@@ -15,7 +15,7 @@
       push_goal: 'מטרת בדיקה: ללחוץ על 3 כפתורים', push_goal_hint: 'כשכל ה-3 דולקים, תגיע התראה כמו על הישג אמיתי.',
       push_sent: 'נשלח. אפשר לסגור את האתר', push_nosub: 'השרת לא מצא את המכשיר הזה. כבו את ההתראות והפעילו שוב.', push_sent_local: 'ההתראה תופיע בעוד רגע', push_on: 'התראות הופעלו', push_off: 'התראות כבויות',
       push_need_https: 'התראות יעבדו באתר האמיתי (GitHub Pages). כאן, בגרסת הניסיון או מקובץ, הן לא זמינות.', push_ios_home: 'באייפון: שתפו ← «הוספה למסך הבית», ופתחו את האתר מהסמל.',
-      push_old: 'הדפדפן הזה לא תומך בהתראות. נסו Chrome, Edge, Firefox או Safari חדש.', push_denied: 'ההתראות חסומות בדפדפן. לחצו על המנעול ליד הכתובת ← התראות ← לאפשר.',
+      push_taken: 'ההתראות של המכשיר הזה כבר מחוברות לחשבון אחר באתר.', push_old: 'הדפדפן הזה לא תומך בהתראות. נסו Chrome, Edge, Firefox או Safari חדש.', push_denied: 'ההתראות חסומות בדפדפן. לחצו על המנעול ליד הכתובת ← התראות ← לאפשר.',
       push_fail: 'לא הצלחנו להפעיל התראות', push_demo_note: 'גרסת ניסיון: ההתראה מגיעה רק כשהאתר פתוח. עם הבסיס האמיתי היא תגיע גם כשהאתר סגור.',
       push_offer_title: 'להפעיל התראות?', push_offer_text: 'נודיע על תשובות, הישגים ושיעורים חדשים. אפשר לכבות בהגדרות.', push_offer_yes: 'להפעיל', push_offer_later: 'לא עכשיו', push_offer_never: 'לא לשאול שוב',
       push_goal_done: 'המטרה הושגה!', push_site_only: 'רק באתר האמיתי', push_blocked_chip: 'חסום בדפדפן' },
@@ -24,7 +24,7 @@
       push_goal: 'Тестовая цель: нажми 3 кнопки', push_goal_hint: 'Когда загорятся все 3, придёт уведомление, как за настоящее достижение.',
       push_sent: 'Отправлено. Можно закрыть сайт', push_nosub: 'Сервер не нашёл это устройство. Выключи уведомления и включи снова.', push_sent_local: 'Уведомление появится через пару секунд', push_on: 'Уведомления включены', push_off: 'Уведомления выключены',
       push_need_https: 'Уведомления заработают на настоящем сайте (GitHub Pages). В пробной ссылке и из файла на компьютере их нет.', push_ios_home: 'На iPhone: «Поделиться» → «На экран Домой», и открыть сайт со значка.',
-      push_old: 'Этот браузер не умеет уведомления. Попробуй Chrome, Edge, Firefox или новый Safari.', push_denied: 'Уведомления запрещены в браузере. Нажми на замок у адреса → Уведомления → Разрешить.',
+      push_taken: 'Уведомления этого устройства уже подключены к другому аккаунту на сайте.', push_old: 'Этот браузер не умеет уведомления. Попробуй Chrome, Edge, Firefox или новый Safari.', push_denied: 'Уведомления запрещены в браузере. Нажми на замок у адреса → Уведомления → Разрешить.',
       push_fail: 'Не удалось включить уведомления', push_demo_note: 'Пробная версия: уведомление приходит, только пока сайт открыт. С настоящей базой придёт и при закрытом сайте.',
       push_offer_title: 'Включить уведомления?', push_offer_text: 'Сообщим об ответах, достижениях и новых уроках. Выключить можно в настройках.', push_offer_yes: 'Включить', push_offer_later: 'Не сейчас', push_offer_never: 'Больше не спрашивать',
       push_goal_done: 'Цель выполнена!', push_site_only: 'Только на настоящем сайте', push_blocked_chip: 'Запрещено в браузере' },
@@ -33,7 +33,7 @@
       push_goal: 'Test goal: press 3 buttons', push_goal_hint: 'When all 3 light up, you get a notification like a real achievement.',
       push_sent: 'Sent. You can close the site', push_nosub: 'The server could not find this device. Turn notifications off and on again.', push_sent_local: 'The notification will appear in a moment', push_on: 'Notifications on', push_off: 'Notifications off',
       push_need_https: 'Notifications will work on the real site (GitHub Pages). They are not available in this demo link or from a file.', push_ios_home: 'On iPhone: Share → “Add to Home Screen”, then open the site from the icon.',
-      push_old: 'This browser does not support notifications. Try Chrome, Edge, Firefox or a recent Safari.', push_denied: 'Notifications are blocked. Click the lock next to the address → Notifications → Allow.',
+      push_taken: 'Notifications on this device are already linked to another account on this site.', push_old: 'This browser does not support notifications. Try Chrome, Edge, Firefox or a recent Safari.', push_denied: 'Notifications are blocked. Click the lock next to the address → Notifications → Allow.',
       push_fail: 'Could not turn on notifications', push_demo_note: 'Demo: the notification only arrives while the site is open. With the real database it arrives even when closed.',
       push_offer_title: 'Turn on notifications?', push_offer_text: 'We will tell you about answers, achievements and new lessons. You can turn them off in settings.', push_offer_yes: 'Turn on', push_offer_later: 'Not now', push_offer_never: 'Don’t ask again',
       push_goal_done: 'Goal reached!', push_site_only: 'Live site only', push_blocked_chip: 'Blocked in browser' }
@@ -90,8 +90,22 @@
         return s || registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) });
       });
     }).then(function (sub) {
-      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua });
-    }).then(function () { synced = (Store.auth.current() || {}).id + '|' + lang; });
+      return fn({ action: 'save', sub: sub.toJSON(), lang: lang, ua: ua }).then(function () { return sub; }, function (e) {
+        // адрес этого браузера записан на другой аккаунт (сменили вход) — берём новый адрес, старый перестанет получать пуши
+        if (!e || e.status !== 409) throw e;
+        return sub.unsubscribe().then(function () {
+          return registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(U.storage.get('push_vapid', '')) });
+        }).then(function (s2) { return fn({ action: 'save', sub: s2.toJSON(), lang: lang, ua: ua }).then(function () { return s2; }); });
+      });
+    }).then(function (sub) {
+      synced = (Store.auth.current() || {}).id + '|' + lang;
+      U.storage.set('push_saved', (Store.auth.current() || {}).id + '|' + sub.endpoint);   // «включено» = сервер принял это устройство
+    }, function (e) {
+      // сервер не принял адрес этого браузера: выключено и понятная причина, а не «включено» без устройства (BK2)
+      if (e && (e.status === 400 || e.status === 409)) { U.storage.set('push_saved', ''); throw new Error(e.status === 409 ? 'push_taken' : 'push_old'); }   // 409 — устройство у другого аккаунта, а не «браузер не умеет»
+      if (U.storage.get('push_saved', null) === null) U.storage.set('push_saved', '');   // сбой до первого «принято» — тоже не «включено»
+      throw e;
+    });
   }
   var synced = null;
   var Push = {
@@ -101,7 +115,10 @@
       if (reason() || Notification.permission !== 'granted') return Promise.resolve(false);
       if (U.storage.get('push_on', null) === false) return Promise.resolve(false);   // выключил сам кнопкой
       if (!server()) return Promise.resolve(true);
-      return mySub().then(function (s) { return !!s; }, function () { return false; });
+      return mySub().then(function (s) {
+        var saved = U.storage.get('push_saved', null);   // null — включили до этой проверки: как раньше
+        return !!s && (saved === null || saved === (Store.auth.current() || {}).id + '|' + s.endpoint);
+      }, function () { return false; });
     },
     /* вызывать только из нажатия кнопки (так требуют браузеры) */
     enable: function () {
@@ -168,15 +185,17 @@
   function syncLang() {
     if (!server() || reason() || Notification.permission !== 'granted') return;
     var me = Store.auth.current();
-    if (!me || U.storage.get('push_on', null) === false) return;
+    if (!me) { synced = null; return; }   // вышел: при новом входе подписка запишется снова (выход её удаляет, круг 13 AB3)
+    if (U.storage.get('push_on', null) === false) return;
     var key = me.id + '|' + I18N.lang;
     if (synced === key) return;
     synced = key;
     reg().then(subscribeAndSave).then(function () { U.storage.set('push_on', true); })
-      .catch(function () { synced = null; /* попробуем в следующий раз */ });
+      .catch(function (e) { if (!e || (e.message !== 'push_old' && e.message !== 'push_taken')) synced = null; /* сбой сети — в следующий раз; отказ сервера — не повторяем */ });
   }
   document.addEventListener('langchange', syncLang);
   document.addEventListener('userchange', syncLang);
+  document.addEventListener('passchange', function () { synced = null; syncLang(); });   // новый пароль — база удалила пуш-устройства (круг 11)
   if (Store.ready && Store.ready.then) Store.ready.then(syncLang, function () {});
   /* при каждом открытии сайта проверяем, нет ли новой версии «обработчика уведомлений» (sw.js) —
      иначе телефон может ещё долго показывать уведомления по-старому */
