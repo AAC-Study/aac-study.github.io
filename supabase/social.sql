@@ -248,7 +248,8 @@ begin
   if not exists(select 1 from public.profiles where id = p_to and confirmed) then raise exception 'sc_err_generic'; end if;
   if public.sc_blocked_either(me, p_to) then raise exception 'sc_err_blocked'; end if;
   if public.sc_are_friends(me, p_to) then return 'friend'; end if;
-  perform public.sc_rate_take('friend', 10, 60);   -- 10 заявок подряд, дальше 1 в минуту
+  -- 10 заявок подряд, дальше 1 в минуту; админ сайта (учитель собирает класс) — 60 подряд, дальше 1 в 5 с (DD3)
+  if public.is_admin() then perform public.sc_rate_take('friend', 60, 5); else perform public.sc_rate_take('friend', 10, 60); end if;
   if exists(select 1 from public.friend_requests where from_id = p_to and to_id = me) then
     return public.sc_friend_accept(p_to);   -- встречная заявка = дружба
   end if;
@@ -1268,7 +1269,8 @@ begin
   if not public.sc_title_visible(ttl) then raise exception 'sc_err_title'; end if;   -- одни невидимые знаки (BE6, BI4); «:)», «???» — можно (BG3)
   if not public.name_script_ok(ttl) then raise exception 'sc_err_name_letters'; end if;   -- круг 28, BC3
   if public.name_reserved(ttl) or public.name_admin_like(ttl, me) then raise exception 'sc_err_title_taken'; end if;   -- как поддержка или админ сайта (K1, BC4)
-  perform public.sc_rate_take('group', 3, 1200);   -- 3 группы подряд, дальше 1 в 20 мин
+  -- 3 группы подряд, дальше 1 в 20 мин; админ сайта — 20 подряд, дальше 1 в минуту (DD3)
+  if public.is_admin() then perform public.sc_rate_take('group', 20, 60); else perform public.sc_rate_take('group', 3, 1200); end if;
   select coalesce(array_agg(distinct u), '{}') into ids from unnest(coalesce(p_members, '{}')) u where u <> me;
   if cardinality(ids) + 1 > 50 then raise exception 'sc_err_group_full'; end if;
   foreach x in array ids loop
@@ -1792,6 +1794,11 @@ begin
   if not pg_try_advisory_xact_lock(7020, 0) then return 0; end if;
   -- отметки пушей старше 30 дней больше ничего не решают (окна — минуты, часы, день); «урок» — навсегда
   delete from public.push_log where at < now() - interval '30 days' and key !~ '^l:';
+  -- журнал Supabase Auth в базе: старше суток не нужен ничему нашему (DD1); за раз — не больше 100 тыс. строк
+  begin
+    delete from auth.audit_log_entries where id in (select a.id from auth.audit_log_entries a where a.created_at < now() - interval '1 day' limit 100000);
+  exception when others then null;   -- нет таблицы или прав — уборка остального идёт
+  end;
   -- порядок как везде (CM2), всё заранее, до удаления (CO1): истёкшие сообщения (занятые — в следующий раз) → ответы
   -- на них по id → чаты по id → лимиты по user_id. Иначе удаление запирало ответы и sc_quota многих людей в порядке данных
   select array_agg(id) into ids from (select m.id from public.messages m
@@ -1977,6 +1984,29 @@ begin
 end $$;
 revoke execute on function public.push_budget(uuid, text, real, real) from public, anon, authenticated;
 grant execute on function public.push_budget(uuid, text, real, real) to service_role;
+-- журнал Supabase Auth в базе (DD1): «PUT /auth/v1/user» по кругу, даже с пустым телом, писал строку навсегда (~500 в секунду).
+-- Только то, что человек может слать без предела самого Supabase Auth: 30 подряд, дальше 1 в 10 с; отказ откатывает и саму правку
+create or replace function public.aac_audit_rate() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare u uuid := public.sc_try_uuid(new.payload->>'actor_id');
+begin
+  if new.payload->>'action' in ('user_modified', 'user_updated_password', 'user_reauthenticate_requested') and u is not null then
+    begin
+      if exists(select 1 from auth.users where id = u) and not public.push_budget(u, 'auth_audit', 30, 10) then
+        raise exception 'too_many_updates' using errcode = 'PT429';
+      end if;
+    exception when others then
+      if sqlerrm = 'too_many_updates' then raise; end if;   -- любой другой сбой здесь не должен ломать вход и регистрацию
+    end;
+  end if;
+  return new;
+end $$;
+revoke execute on function public.aac_audit_rate() from public, anon, authenticated;
+do $a$ begin
+  drop trigger if exists aac_audit_rate on auth.audit_log_entries;
+  create trigger aac_audit_rate before insert on auth.audit_log_entries for each row execute function public.aac_audit_rate();
+exception when others then raise notice 'audit log limit: %', sqlerrm;   -- нет таблицы или прав: журнал в базе лучше выключить (etapy.md)
+end $a$;
 
 
 -- =====================================================================

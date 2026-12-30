@@ -404,10 +404,10 @@ step('anti-spam 04.11: messages, edits, reactions, requests, groups, uploads, av
   // friend requests: burst of 10
   admin("insert into public.sc_rate(user_id, kind, tokens) values (" + q(D) + ", 'friend', 0.5)");
   fails(D, rpc('sc_friend_request', q(C)), 'sc_err_rate');
-  // groups: 3 in a row (A already made groups earlier in this test file)
+  // groups: 3 in a row for a student (A is the site admin — more, round 53)
   admin("delete from public.sc_rate where kind = 'group'");
-  ok(A, "do $x$ begin for i in 1..3 loop perform public.sc_create_group('g' || i, array[" + q(C) + "]::uuid[]); end loop; end $x$");
-  fails(A, rpc('sc_create_group', "'g4', array[" + q(C) + "]::uuid[]"), 'sc_err_rate');
+  ok(C, "do $x$ begin for i in 1..3 loop perform public.sc_create_group('g' || i, array[" + q(A) + "]::uuid[]); end loop; end $x$");
+  fails(C, rpc('sc_create_group', "'g4', array[" + q(A) + "]::uuid[]"), 'sc_err_rate');
   // nobody can read or reset the counters, nor call the helper directly
   fails(C, "select count(*) from public.sc_rate", 'permission denied');
   fails(C, "delete from public.sc_rate", 'permission denied');
@@ -1285,6 +1285,19 @@ step('AC1/AC2 closed session: no admin issues, no own avatars; AC3 admin passwor
   pw('c6', []);   // в журнале транзакции ничего (SQL, уборка, чужой триггер) — не смена человеком: не ждёт и не считается
   assert.throws(function () { pw('c7', ['user_updated_password']); }, /PT429/, 'a real change still waits');
   assert.strictEqual(admin("select encrypted_password from auth.users where id = " + q(x)), 'c6');
+  // DD1: журнал в базе выключен — смена через Supabase Auth: человек остаётся в своём входе (ждёт 24 ч), админ выводит отовсюду (не считается)
+  if (admin("select count(*) from pg_roles where rolname = 'supabase_auth_admin' and rolcanlogin") === '1') {
+    const y = newUser('DDa y');
+    admin("grant usage on schema auth to supabase_auth_admin; grant select, update on auth.users to supabase_auth_admin; update auth.users set email_confirmed_at = now(), encrypted_password = 'd0' where id = " + q(y));
+    const viaAuth = (h) => execFileSync('psql', ['-U', 'supabase_auth_admin', '-d', DB, '-v', 'ON_ERROR_STOP=1', '-qtAX', '-c', "update auth.users set encrypted_password = '" + h + "' where id = '" + y + "'"], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    viaAuth('d1');   // нет сессии — как у админа: не считается
+    viaAuth('d2');
+    admin("insert into auth.sessions(user_id) values (" + q(y) + ")");
+    viaAuth('d3');   // своя сессия осталась — смена человеком
+    assert.throws(function () { viaAuth('d4'); }, /pass_cooldown/, 'second change by the person within 24 h waits');
+    admin("delete from auth.sessions where user_id = " + q(y)); viaAuth('d5');   // админ выводит отовсюду — не ждёт
+    assert.strictEqual(admin("select encrypted_password from auth.users where id = " + q(y)), 'd5');
+  } else console.log('       (no supabase_auth_admin role: DD1 no-journal path not checked)');
   // AC4: приглашение из Dashboard
   const v = admin("insert into auth.users(email, raw_user_meta_data, encrypted_password, email_confirmed_at, invited_at) values ('ac4@x.y', '{\"name\":\"ACe v\",\"invite\":\"TEST\"}', 'hashI', null, now()) returning id");
   admin("update auth.users set email_confirmed_at = now() where id = " + q(v));
@@ -2585,6 +2598,30 @@ step('round 52: floods of each new limit are refused; leaving a chat (here off),
   // запись изнутри функции сайта (/rpc/…) жетон таблицы не берёт: у функции свой
   admin('delete from public.sc_rate');
   assert.ok(as(o, "select set_config('request.path', '/rpc/x', false) \\g /dev/null\n" + 'do $$ begin for i in 1..100 loop update public.profiles set prefs = jsonb_build_object(\'i\', i) where id = auth.uid(); end loop; end $$').ok);
+});
+step('round 53: Auth journal and own-data edits in a loop are refused after 30 (DD1); site admins create more friends/groups (DD3)', function () {
+  const z = newUser('DDb z'); admin('delete from public.sc_rate');
+  const audit = (act, n) => { try { admin("do $$ begin for i in 1.." + n + " loop insert into auth.audit_log_entries(payload) values (json_build_object('action', '" + act + "', 'actor_id', '" + z + "')); end loop; end $$"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } };
+  assert.strictEqual(audit('user_modified', 30), 'ok');
+  assert.ok(/too_many_updates/.test(audit('user_modified', 1)), 'journal flood refused');
+  assert.strictEqual(audit('login', 50), 'ok', 'sign-ins are not limited here (Auth has its own limit)');
+  const meta = (n) => { try { admin("do $$ begin for i in 1.." + n + " loop update auth.users set raw_user_meta_data = jsonb_build_object('i', i) where id = '" + z + "'; end loop; end $$"); return 'ok'; } catch (e) { return String(e.stderr || e.message); } };
+  admin('delete from public.sc_rate');
+  assert.strictEqual(meta(30), 'ok'); assert.ok(/too_many_updates/.test(meta(1)), 'own-data flood refused');
+  // уборка: строки журнала старше суток уходят
+  admin("insert into auth.audit_log_entries(payload, created_at) values ('{\"action\":\"login\"}', now() - interval '2 days')");
+  admin('select public.sc_expired_purge(10)');
+  assert.strictEqual(admin("select count(*) from auth.audit_log_entries where created_at < now() - interval '1 day'"), '0');
+  // DD3: учитель-админ — 60 заявок и 20 групп подряд; ученик — как раньше 10 и 3
+  const t = newUser('DDc t'), st = newUser('DDc s'); admin("update public.profiles set role = 'admin' where id = " + q(t));
+  const others = []; for (let i = 0; i < 12; i++) others.push(newUser('DDc o' + i));
+  admin('delete from public.sc_rate');
+  for (const o of others) ok(t, rpc('sc_friend_request', q(o)));
+  for (let i = 0; i < 10; i++) ok(st, rpc('sc_friend_request', q(others[i])));
+  assert.ok(/sc_err_rate/.test(fails(st, rpc('sc_friend_request', q(others[10])))), 'student: 10 then wait');
+  for (let i = 0; i < 5; i++) ok(t, rpc('sc_create_group', q('Class ' + 'abcde'[i]) + ", '{}'"));
+  for (let i = 0; i < 3; i++) ok(st, rpc('sc_create_group', q('Mine ' + 'abc'[i]) + ", '{}'"));
+  assert.ok(/sc_err_rate/.test(fails(st, rpc('sc_create_group', "'Mine d', '{}'"))), 'student: 3 groups then wait');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

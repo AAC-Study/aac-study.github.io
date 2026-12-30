@@ -279,6 +279,12 @@ begin
      and octet_length(coalesce(new.raw_user_meta_data::text, '')) > 4096 then
     raise exception 'bad_signup_data' using errcode = 'PT400';
   end if;
+  -- данные человека правят по кругу (PUT /auth/v1/user) — 30 подряд, дальше 1 в 10 с на аккаунт (DD1; push_budget — в social.sql)
+  if tg_op = 'UPDATE' and new.raw_user_meta_data is distinct from old.raw_user_meta_data
+     and to_regprocedure('public.push_budget(uuid,text,real,real)') is not null
+     and not public.push_budget(new.id, 'auth_meta', 30, 10) then
+    raise exception 'too_many_updates' using errcode = 'PT429';
+  end if;
   return new;
 end $$;
 drop trigger if exists meta_cap on auth.users;
@@ -1058,19 +1064,27 @@ drop trigger if exists pass_cooldown on auth.users;
 create trigger pass_cooldown before update of encrypted_password on auth.users
   for each row execute function public.pass_cooldown();
 -- Supabase Auth меняет пароль одним и тем же UPDATE и для человека, и для админа. Различаются они только журналом
--- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Админ не ждёт и не считается;
--- журнала нет (нет прав) — как раньше: правило 24 ч и запись
+-- в той же транзакции: человек — 'user_updated_password', админ — одно 'user_modified'. Админ не ждёт и не считается.
+-- Журнал в базе можно выключить (Authentication → Audit Logs, DD1): тогда признак другой — это Supabase Auth (не SQL Editor),
+-- и человек остаётся в своём входе (выходит только на других устройствах), а админа Auth выводит отовсюду
 create or replace function public.pass_cooldown_end() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare acts text[]; known boolean := true;
+declare acts text[];
 begin
   if coalesce(current_setting('aac.pass_rec', true), '') <> new.id::text or coalesce(new.encrypted_password, '') = '' then return null; end if;
   begin
     select array_agg(payload->>'action') into acts from auth.audit_log_entries
       where xmin::text = (pg_current_xact_id()::xid)::text;
-  exception when others then known := false;
+  exception when others then acts := null;
   end;
-  if known and not coalesce('user_updated_password' = any(acts), false) then return null; end if;
+  if acts is not null then
+    if not ('user_updated_password' = any(acts)) then return null; end if;
+  else
+    begin
+      if session_user <> 'supabase_auth_admin' or not exists(select 1 from auth.sessions s where s.user_id = new.id) then return null; end if;
+    exception when others then null;   -- нет прав — как раньше: правило 24 ч и запись
+    end;
+  end if;
   if coalesce(current_setting('aac.pass_cooldown', true), '') = new.id::text then raise exception 'pass_cooldown' using errcode = 'PT429'; end if;
   insert into public.pass_changes(user_id, changed_at) values (new.id, now())
     on conflict (user_id) do update set changed_at = excluded.changed_at;
