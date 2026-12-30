@@ -174,6 +174,13 @@
     var done = {};            // ключи полученных очков
     var refreshing = null;
 
+    // вход ссылкой под другим аккаунтом: со старым — то же, что при выходе (вход отозвать, пуши сюда снять, ответы убрать, CA2)
+    function leaveOld(x) {
+      if (!sess || !sess.user || !x || !x.user || sess.user.id === x.user.id) return;
+      var tok = sess.access_token;
+      forgetAnswers(sess.user.id); done = {}; U.storage.set('sb_me_cache', null);
+      if (tok) dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); }).catch(function () {});
+    }
     function saveSess(x) { if (!x && sess && sess.user) forgetAnswers(sess.user.id); sess = x; U.storage.set('sb_session', x); }
     function sessFrom(r) {
       return { access_token: r.access_token, refresh_token: r.refresh_token,
@@ -326,7 +333,7 @@
           if (setPass && asked.su && asked.name) Store.signupName = asked.name;   // имя, введённое здесь при регистрации (W4)
           else if (asked.sn) Store.signupNameIf = asked.sn;   // ссылку подтверждения открыл сканер почты: имя — после «Забыл пароль» (BD7)
           U.storage.set('rec_req', null);
-          saveSess(linkSess);
+          leaveOld(linkSess); saveSess(linkSess);
           Store.pendingReset = true; Policy.start(false);   // ссылка «сменить пароль»: короткий вход
         })
         .catch(function () { Store.linkNote = 'auth_link_bad'; Store.linkForgot = 'pw_link_dead'; });
@@ -390,7 +397,7 @@
     /* ссылка «сменить пароль» открыта не там, где просили: человек сам подтверждает аккаунт */
     Store.linkAccept = function () {
       var l = Store.pendingLink; if (!l) return Promise.resolve();
-      Store.pendingLink = null; saveSess(l); Policy.start(false); me = null;
+      Store.pendingLink = null; leaveOld(l); saveSess(l); Policy.start(false); me = null;
       return loadMe();
     };
     Store.linkReject = function () {

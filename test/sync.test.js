@@ -21,9 +21,13 @@ const tick = () => new Promise((r) => setImmediate(r));
   answer = Object.assign(new Error('too_many_drafts'), { status: 400 });
   for (const k of ['b', 'c', 'd']) { win.DraftSync.push(k, { text: 'x' }); timers.splice(0).forEach((f) => f()); await tick(); }
   assert.deepStrictEqual(toasts, ['draft_sync_full'], 'limit: told once');
+  // очки/профиль того же человека (тоже userchange) — не повторяем (круг 39)
+  docEv.userchange(); win.DraftSync.push('s', { text: 'x' }); timers.splice(0).forEach((f) => f()); await tick();
+  assert.deepStrictEqual(toasts, ['draft_sync_full'], 'same user: still once');
   // другой человек вошёл — ему тоже скажут; и на 15 МБ / общее место / запись за день (BX3, круг 38)
+  let n = 0;
   for (const code of ['sc_err_store_full', 'sc_err_write_budget']) {
-    docEv.userchange();
+    const id = 'u' + (2 + n++); win.Store.auth.current = () => ({ id }); docEv.userchange();
     answer = Object.assign(new Error(code), { status: 400 });
     win.DraftSync.push('e', { text: 'x' }); timers.splice(0).forEach((f) => f()); await tick();
   }

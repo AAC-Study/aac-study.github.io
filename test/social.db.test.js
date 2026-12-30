@@ -1994,6 +1994,11 @@ step('round 37: slow mode timer survives leave + re-add and kick + re-add (BX2)'
   fails(m, "update public.chat_sent set at = now() - interval '1 day' where chat_id = " + q(g), 'permission denied');
   fails(m, "delete from public.chat_sent where chat_id = " + q(g), 'permission denied');
   assert.strictEqual(admin("select count(*) from public.chat_sent x join public.chats c on c.id = x.chat_id where c.kind <> 'group'"), '0', 'groups only');
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'kick', null, '{}')");
+  assert.strictEqual(ok(m, "select count(*) from public.chat_sent where chat_id = " + q(g)), '0', 'kicked: sees none (CA3)');
+  add(); ok(m, rpc('sc_leave', q(g)));
+  assert.strictEqual(ok(m, "select count(*) from public.chat_sent where chat_id = " + q(g)), '0', 'left: sees none');
+  assert.strictEqual(admin("select count(*) from public.chat_sent where chat_id = " + q(g) + " and user_id = " + q(m)), '1', 'the row itself stays (BX2)');
 });
 step('round 37: drafts — 1000 keys (more than the site has) still save, 3000 is the limit (BX3)', function () {
   const u = newUser('R37 d');

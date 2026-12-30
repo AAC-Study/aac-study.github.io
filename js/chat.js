@@ -625,6 +625,9 @@
       var ph = ab.text ? t('sc_type_message') : t('sc_err_no_text');
       if (S.chat.kind === 'group' && S.chat.slow_sec && (ab.role === 'member')) ph = t('sc_slow_ph', { d: fmtDur(S.chat.slow_sec) });
       ta.setAttribute('placeholder', ph);
+      // открыли чат (или перезагрузили) во время ожидания — отсчёт от своего последнего сообщения (CB4)
+      var mem = Social.memberOf(S.chat, S.myId), until = mem && mem.last_sent_at ? Date.parse(mem.last_sent_at) + (S.chat.slow_sec || 0) * 1000 : 0;
+      if (S.chat.kind === 'group' && S.chat.slow_sec > 0 && ab.role === 'member' && until > S.cooldownUntil) S.cooldownUntil = until;
       tickCooldown();
     }
     var cdTimer = null;

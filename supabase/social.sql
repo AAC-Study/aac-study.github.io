@@ -442,9 +442,7 @@ insert into public.chat_sent(chat_id, user_id, at)
   where r.last_sent_at is not null
   on conflict (chat_id, user_id) do update set at = greatest(chat_sent.at, excluded.at);
 delete from public.chat_sent x using public.chats c where c.id = x.chat_id and c.kind <> 'group';   -- только группы, как пишет сайт (BZ1)
--- своё время видно себе: сайт показывает обратный отсчёт медленного режима и после перезагрузки (чужое — нет)
-drop policy if exists "chat_sent: own read" on public.chat_sent;
-create policy "chat_sent: own read" on public.chat_sent for select to authenticated using (user_id = auth.uid());
+-- своё время видно себе (политика — ниже, у остальных): сайт показывает обратный отсчёт медленного режима и после перезагрузки
 grant select on public.chat_sent to authenticated;
 -- и старое «я в чате» (here_at) — его тоже видели все (круг 31, BI6)
 update public.chat_members set muted = false, last_sent_at = null, here_at = null where muted or last_sent_at is not null or here_at is not null;
@@ -668,6 +666,9 @@ drop policy if exists "chats: members read" on public.chats;
 create policy "chats: members read" on public.chats for select to authenticated using (public.sc_is_member(id));
 drop policy if exists "members: members read" on public.chat_members;
 create policy "members: members read" on public.chat_members for select to authenticated using (public.sc_is_member(chat_id));
+drop policy if exists "chat_sent: own read" on public.chat_sent;
+create policy "chat_sent: own read" on public.chat_sent for select to authenticated
+  using (user_id = auth.uid() and public.sc_is_member(chat_id));   -- вышел или выгнали — не видно (CA3)
 drop policy if exists "bans: members read" on public.chat_bans;
 -- список банов (и кто забанил) — только тем, кто может банить: сайт показывает его только им (круг 30, BH1)
 create or replace function public.sc_can_ban_here(p_chat uuid) returns boolean

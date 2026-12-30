@@ -176,10 +176,11 @@
   /* Что пользователю можно в этом чате (для интерфейса) */
   function abilities(chat, uid, ctx) {
     var m = memberOf(chat, uid) || {};
+    // медленный режим — не «нет прав»: ждать, а поле ввода остаётся (обратный отсчёт на кнопке, CB4)
+    var may = function (kind, body) { var s = sendCheck(chat, uid, kind, body, null, ctx); return !s || s.code === 'sc_err_slow'; };
     var a = {
       member: !!m.role, role: m.role || null, restricted: isRestricted(m),
-      text: !sendCheck(chat, uid, 'text', 'x', null, ctx), photo: !sendCheck(chat, uid, 'photo', '', null, ctx),
-      file: !sendCheck(chat, uid, 'file', '', null, ctx), sticker: !sendCheck(chat, uid, 'sticker', '🙂', null, ctx),
+      text: may('text', 'x'), photo: may('photo', ''), file: may('file', ''), sticker: may('sticker', '🙂'),
       react: chat.kind === 'direct' ? !(ctx && ctx.blocked) : (m.role === 'owner' || m.role === 'admin' || (!!(chat.perms || {}).reactions && !isRestricted(m))),
       info: can(chat, uid, 'info'), settings: can(chat, uid, 'settings'), del: can(chat, uid, 'delete'), ban: can(chat, uid, 'ban'),
       add: can(chat, uid, 'add'), pin: can(chat, uid, 'pin'), promote: can(chat, uid, 'promote')
