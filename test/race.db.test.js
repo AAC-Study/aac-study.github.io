@@ -68,10 +68,11 @@ async function step(name, fn) {
     let r = await race((i) => [u, "insert into public.messages(chat_id, body) values (" + q(chat) + ", 'm" + i + "')"]);
     assert.strictEqual(oks(r), 10, 'burst');
     admin("delete from public.sc_rate where user_id = " + q(u));
-    admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, body) select " + q(chat) + ", " + q(u) + ", 'old' from generate_series(1, 1485)");
+    admin("update public.sc_quota set n = 1495 where user_id = " + q(u) + " and kind = 'msgday'");   // счётчик дня (CT2): 10 уже есть
     r = await race((i) => [u, "insert into public.messages(chat_id, body) values (" + q(chat) + ", 'd" + i + "')"]);
     assert.strictEqual(oks(r), 5, 'day cap');
-    assert.strictEqual(admin("select count(*) from public.messages where sender_id = " + q(u)), '1500');
+    assert.strictEqual(admin("select count(*) from public.messages where sender_id = " + q(u)), '15');
+    assert.strictEqual(admin("select n from public.sc_quota where user_id = " + q(u) + " and kind = 'msgday'"), '1500');
   });
   await step('drafts: 3000 per user', async () => {
     const u = user();

@@ -172,17 +172,17 @@ alter table public.sc_notifications enable row level security;
 
 drop policy if exists "requests: own" on public.friend_requests;
 create policy "requests: own" on public.friend_requests for select to authenticated
-  using ((from_id = auth.uid() or to_id = auth.uid()) and public.me_ok());
+  using ((from_id = auth.uid() or to_id = auth.uid()) and (select public.me_ok()));
 drop policy if exists "friendships: own" on public.friendships;
 create policy "friendships: own" on public.friendships for select to authenticated
-  using (auth.uid() in (user_a, user_b) and public.me_ok());
+  using (auth.uid() in (user_a, user_b) and (select public.me_ok()));
 drop policy if exists "marks: own" on public.user_marks;
-create policy "marks: own" on public.user_marks for select to authenticated using (owner_id = auth.uid() and public.me_ok());
+create policy "marks: own" on public.user_marks for select to authenticated using (owner_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "notif: own read" on public.sc_notifications;
-create policy "notif: own read" on public.sc_notifications for select to authenticated using (user_id = auth.uid() and public.me_ok());
+create policy "notif: own read" on public.sc_notifications for select to authenticated using (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "notif: own seen" on public.sc_notifications;
 create policy "notif: own seen" on public.sc_notifications for update to authenticated
-  using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
+  using (user_id = auth.uid()) with check (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "notif: own delete" on public.sc_notifications;
 create policy "notif: own delete" on public.sc_notifications for delete to authenticated using (user_id = auth.uid());
 
@@ -577,6 +577,13 @@ language sql stable security definer set search_path = public, pg_temp as $$
   select exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
      and not exists(select 1 from public.profiles where id = auth.uid() and banned) and public.sess_ok();
 $$;
+-- мои чаты одним списком, с той же проверкой, что sc_is_member: политика берёт его раз на запрос (хеш), а не функцию
+-- на каждую строку — список бакета chat на 20 тыс. файлов шёл ~2 с и при 30 сразу клал Storage всем (CT1)
+create or replace function public.sc_my_chat_ids() returns setof uuid
+language sql stable security definer set search_path = public, pg_temp as $$
+  select k.chat_id from public.chat_members k
+   where k.user_id = auth.uid() and not exists(select 1 from public.profiles where id = auth.uid() and banned) and public.sess_ok();
+$$;
 create or replace function public.sc_try_uuid(p text) returns uuid
 language plpgsql immutable as $$
 begin return p::uuid; exception when others then return null; end $$;
@@ -712,15 +719,17 @@ revoke execute on function public.sc_can(uuid, uuid, text) from public, anon, au
 revoke execute on function public.sc_msg_chat(bigint) from public, anon;
 revoke execute on function public.sc_can_upload(uuid) from public, anon;
 revoke execute on function public.sc_is_member(uuid) from public, anon;
+revoke execute on function public.sc_my_chat_ids() from public, anon;
 
 -- ---------- политики ----------
 drop policy if exists "chats: members read" on public.chats;
-create policy "chats: members read" on public.chats for select to authenticated using (public.sc_is_member(id));
+create policy "chats: members read" on public.chats for select to authenticated using (id in (select public.sc_my_chat_ids()));   -- CT1
 drop policy if exists "members: members read" on public.chat_members;
-create policy "members: members read" on public.chat_members for select to authenticated using (public.sc_is_member(chat_id));
+create policy "members: members read" on public.chat_members for select to authenticated
+  using (chat_id in (select public.sc_my_chat_ids()));   -- = sc_is_member(chat_id), но раз на запрос (CT1)
 drop policy if exists "chat_sent: own read" on public.chat_sent;
 create policy "chat_sent: own read" on public.chat_sent for select to authenticated
-  using (user_id = auth.uid() and public.sc_is_member(chat_id));   -- вышел или выгнали — не видно (CA3)
+  using (user_id = auth.uid() and chat_id in (select public.sc_my_chat_ids()));   -- вышел или выгнали — не видно (CA3); раз на запрос (CT1)
 drop policy if exists "bans: members read" on public.chat_bans;
 -- список банов (и кто забанил) — только тем, кто может банить: сайт показывает его только им (круг 30, BH1)
 create or replace function public.sc_can_ban_here(p_chat uuid) returns boolean
@@ -848,7 +857,7 @@ revoke execute on function public.sc_rate_take(text, real, real) from public, an
 
 create or replace function public.sc_msg_before_insert() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; cnt int; md jsonb; sent timestamptz; took boolean := false; was public.messages;
+declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; md jsonb; sent timestamptz; took boolean := false; was public.messages;
 begin
   if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
   -- порядок блокировок везде один: строка чата → лимиты (sc_rate, sc_quota) → участники, прочтения, отправки (круг 44, CI2/CI3)
@@ -880,9 +889,8 @@ begin
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
     if m.user_id is null then raise exception 'sc_err_not_member'; end if;
     -- за сутки от одного человека не больше 1500 сообщений и ~3 МБ текста: иначе один аккаунт забьёт базу (проверка 28.12).
-    -- Сообщения одного человека уже идут по очереди (sc_rate_take выше), поэтому подсчёт точный.
-    select count(*) into cnt from public.messages x where x.sender_id = me and x.created_at > now() - interval '1 day';
-    if cnt >= 1500 then raise exception 'sc_err_day_limit'; end if;
+    -- Тоже счётчиком, не подсчётом строк: в группе с автоудалением уборка стирала бы сообщения из подсчёта (CT2)
+    if not public.quota_take(me, 'msgday', 1, 1500, interval '1 day') then raise exception 'sc_err_day_limit'; end if;
     -- байты — счётчиком: в него же идёт и рост при правке (круг 2)
     if not public.quota_take(me, 'msg_bytes', coalesce(octet_length(new.body), 0), 3000000, interval '1 day') then
       raise exception 'sc_err_day_limit';
@@ -935,7 +943,8 @@ begin
           raise exception 'sc_err_slow' using hint = wait::text;
         end if;
       end if;
-      -- отказ без отката: попытка остаётся в лимите сообщений (sc_rate выше), перебором слова не подобрать (CM1).
+      -- отказ без отката: попытка остаётся в лимите сообщений (sc_rate выше). Список слов участникам виден, как правила группы:
+      -- сайт по нему предупреждает до отправки; эта проверка — для старых сайтов и обхода сайта (CM1, CT3).
       -- Строку не пишем, файл снова свободен; сайт по пустому ответу пишет «запрещённое слово»
       if public.sc_has_banned_f(c.banned_fold, new.body) or public.sc_has_banned_f(c.banned_fold, new.file_name) then
         if took then delete from public.chat_paths where h = md5(new.media_path)::uuid; end if;
@@ -959,6 +968,12 @@ end $$;
 drop trigger if exists sc_messages_bi on public.messages;
 create trigger sc_messages_bi before insert on public.messages
   for each row execute function public.sc_msg_before_insert();
+-- счётчик дня (CT2) при первой установке — из сообщений за сутки, как считало прежнее правило: иначе +1500 в день переноса.
+-- Уже есть — не трогаем (повторный запуск)
+insert into public.sc_quota(user_id, kind, n, win)
+  select x.sender_id, 'msgday', count(*), min(x.created_at) from public.messages x
+   where x.sender_id is not null and x.created_at > now() - interval '1 day' group by x.sender_id
+on conflict (user_id, kind) do nothing;
 
 -- правка своего сообщения: те же запрещённые слова; служебные правки (удаление, реакции) — только из sc_*
 create or replace function public.sc_msg_before_update() returns trigger
@@ -1685,9 +1700,12 @@ grant execute on function public.sc_file_del_ok(text) to authenticated;
 drop policy if exists "chat files: members read" on storage.objects;
 -- без подписанных ссылок (/object/sign): они работают без входа и после исключения из чата; сайт их не делает (круг 13, AA4)
 -- удаление (Storage: DELETE … RETURNING) проверяет и чтение: удалить файл чужого удалённого сообщения админ с правом «удалять» может
+-- список бакета (/object/list, list-v2) сайту не нужен: пусто сразу, без работы на каждый файл. Иначе сначала дешёвая проверка папки
+-- по списку моих чатов (раз на запрос), дорогая sc_chat_file_ok — только для файлов моих чатов (CT1)
 create policy "chat files: members read" on storage.objects for select to authenticated
-  using (bucket_id = 'chat' and (public.sc_chat_file_ok(name) or (current_setting('request.method', true) = 'DELETE' and public.sc_file_del_ok(name)))
-         and coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/sign(/|$)');
+  using (bucket_id = 'chat' and (select coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/(sign|list[a-z0-9-]*)(/|$)')
+         and (((storage.foldername(name))[1] in (select c::text from public.sc_my_chat_ids() c) and public.sc_chat_file_ok(name))
+              or ((select coalesce(current_setting('request.method', true), '') = 'DELETE') and public.sc_file_del_ok(name))));   -- null and … звал бы её на каждую строку
 drop policy if exists "chat files: delete own" on storage.objects;
 create policy "chat files: delete own" on storage.objects for delete to authenticated
   using (bucket_id = 'chat' and public.sc_file_del_ok(name));
@@ -1722,7 +1740,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare n int; ids bigint[]; rs bigint[];
 begin
   -- две уборки сразу не идут: ответы на истёкшие запирались бы накрест
-  if not pg_try_advisory_xact_lock(hashtext('sc_expired_purge')) then return 0; end if;
+  if not pg_try_advisory_xact_lock(7020, 0) then return 0; end if;
   -- отметки пушей старше 30 дней больше ничего не решают (окна — минуты, часы, день); «урок» — навсегда
   delete from public.push_log where at < now() - interval '30 days' and key !~ '^l:';
   -- порядок как везде (CM2), всё заранее, до удаления (CO1): истёкшие сообщения (занятые — в следующий раз) → ответы

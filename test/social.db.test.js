@@ -492,9 +492,21 @@ step('P4 banned with a still valid token: no chat list, no profile edit, no push
 });
 step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
   const g = ok(P.p, rpc('sc_create_group', "'cap', array[" + q(P.r) + "]::uuid[]"));
-  admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
+  admin("insert into public.sc_quota(user_id, kind, n) values (" + q(P.r) + ", 'msgday', 1499) on conflict (user_id, kind) do update set n = 1499, win = now()");
+  ok(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'the 1500th')");
   fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'one more')", 'sc_err_day_limit');
+  // CT2: стёртые сообщения (уборка автоудаления, удаление) лимит не возвращают
   admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
+  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'after the purge')", 'sc_err_day_limit');
+  // установка заводит счётчик из сообщений за сутки (первый перенос не даёт +1500), а заведённый не сбрасывает
+  admin("delete from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'");
+  admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  assert.strictEqual(admin("select n from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'"), '1500');
+  admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'after setup')", 'sc_err_day_limit');
+  admin("delete from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'");
   // байты — суточным счётчиком: почти полный → короткое ещё можно, длинное уже нет
   admin("insert into public.sc_quota(user_id, kind, n) values (" + q(P.r) + ", 'msg_bytes', 2999990) on conflict (user_id, kind) do update set n = 2999990, win = now()");
   const m = ok(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'z') returning id");
@@ -1232,7 +1244,7 @@ step('AA1 no MFA factors; AA3 admin-created confirmed user keeps password; AA2 c
   admin("insert into public.messages(chat_id, sender_id, kind, media_path) values (" + q(dm) + ", " + q(x) + ", 'photo', " + q(dm + '/' + x + '/aa4.jpg') + ")");
   const path = function (pth) { return "select set_config('request.path', '" + pth + "', false) \\g /dev/null\n"; };
   const n = function (pth) { return ok(y, path(pth) + "select count(*) from storage.objects where bucket_id = 'chat' and name = " + q(dm + '/' + x + '/aa4.jpg')); };
-  assert.strictEqual(n('/object/authenticated/chat/' + dm + '/' + x + '/aa4.jpg') + n('/object/list/chat'), '11', 'member reads and lists');
+  assert.strictEqual(n('/object/authenticated/chat/' + dm + '/' + x + '/aa4.jpg') + n('/object/list/chat') + n('/storage/v1/object/list-v2/chat'), '100', 'member reads; the bucket list is empty (CT1)');
   assert.strictEqual(n('/object/sign/chat/' + dm + '/' + x + '/aa4.jpg') + n('/storage/v1/object/sign/chat'), '00', 'sign refused');
   assert.strictEqual(n('/object/authenticated/chat/' + dm + '/object/sign/x.jpg'), '1', 'only the route start counts');
 });
@@ -1805,7 +1817,7 @@ step('round 28: letters only from the site scripts (BC3/BD5), titles ≠ admin n
   assert.ok(refused >= 8, 'kick/add loop limited: ' + refused);
   assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(f) + " and kind = 'added' and chat_id = " + q(g2)), '1');
   assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(f) + " and kind = 'added' and chat_id = " + q(g2) + " and created_at > now() - interval '5 seconds' and created_at < (select min(created_at) + interval '1 second' from public.sc_notifications where user_id = " + q(f) + " and chat_id = " + q(g2) + ")"), '1');
-  admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, body) select " + q(g2) + ", " + q(o) + ", 'x' from generate_series(1, 1500)");
+  admin("insert into public.sc_quota(user_id, kind, n) values (" + q(o) + ", 'msgday', 1500) on conflict (user_id, kind) do update set n = 1500, win = now()");
   admin("delete from public.sc_rate where user_id = " + q(o));
   const sys = () => admin("select count(*) from public.messages where chat_id = " + q(g2) + " and kind = 'system'");
   const s1 = sys();

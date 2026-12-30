@@ -17,12 +17,11 @@ begin
   if ts is null then return; end if;   -- новая база: менять ещё нечего
   -- сначала «ворота»: каждый запрос сайта берёт их на входе (api_pre_request), до любой таблицы. Ждём, пока идущие
   -- закончатся, новые встают в очередь у ворот — таблицы освобождаются, и LOCK ниже не спорит с запросами сайта (круг 47)
-  -- Ключи замков — парой (класс, номер): у каждого вида свой класс, ключ из ввода людей (почта, адрес) с воротами не совпадёт
-  -- (CR1): 7001 — ворота, 7002 — почта, 7011–7014 — места запросов (api_pre_request).
+  -- Ключи замков сайта — только парой (класс, номер), у каждого вида свой класс: ключ из ввода людей (почта, адрес) с другим
+  -- не совпадёт (CR1). Storage и прочие берут ключи одним числом — с парой они не встречаются никогда (CS1).
+  -- 7001 — ворота, 7002 — почта, 7011–7014 — места запросов (api_pre_request), 7020 — уборка (sc_expired_purge).
   begin
     set local lock_timeout = '10s';
-    -- shortcut: старые ворота (одно число) — для api_pre_request до этой версии; убрать после первой установки версии с CR1
-    perform pg_advisory_xact_lock(hashtext('aac_setup'));
     perform pg_advisory_xact_lock(7001, 0);
   exception when lock_not_available then
     raise exception 'setup: the site is busy, requests kept running for 10 s. Nothing was changed: press Run again in a minute';
@@ -721,7 +720,7 @@ end $$;
 
 -- забаненный не пишет о проблемах и не получает очки
 drop policy if exists "issues: anyone signed in can report" on public.issues;
-create policy "issues: anyone signed in can report" on public.issues for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+create policy "issues: anyone signed in can report" on public.issues for insert to authenticated with check (user_id = auth.uid() and (select public.me_ok()));
 -- админ — ещё и me_ok(): не забанен и вход не закрыт (раньше смотрели только role, круг 14 AC1)
 drop policy if exists "issues: admin reads" on public.issues;
 create policy "issues: admin reads" on public.issues for select to authenticated
@@ -735,11 +734,11 @@ create policy "issues: admin updates" on public.issues for update to authenticat
 -- и не меняет профиль, не подписывает устройства на пуши (токен живёт ещё до часа после бана, проверка 28.12)
 drop policy if exists "profiles: update own" on public.profiles;
 create policy "profiles: update own" on public.profiles for update to authenticated
-  using (id = auth.uid()) with check (id = auth.uid() and public.me_ok());
+  using (id = auth.uid()) with check (id = auth.uid() and (select public.me_ok()));
 drop policy if exists "push: own insert" on public.push_subs;
-create policy "push: own insert" on public.push_subs for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+create policy "push: own insert" on public.push_subs for insert to authenticated with check (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "push: own update" on public.push_subs;
-create policy "push: own update" on public.push_subs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
+create policy "push: own update" on public.push_subs for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and (select public.me_ok()));
 
 -- забаненный со старым токеном видит только себя (проверка 28.12, круг 2)
 drop policy if exists "profiles: read by members" on public.profiles;
@@ -790,9 +789,9 @@ alter table public.drafts enable row level security;
 drop policy if exists "drafts: own read" on public.drafts;
 create policy "drafts: own read" on public.drafts for select to authenticated using (user_id = auth.uid());
 drop policy if exists "drafts: own insert" on public.drafts;
-create policy "drafts: own insert" on public.drafts for insert to authenticated with check (user_id = auth.uid() and public.me_ok());
+create policy "drafts: own insert" on public.drafts for insert to authenticated with check (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "drafts: own update" on public.drafts;
-create policy "drafts: own update" on public.drafts for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and public.me_ok());
+create policy "drafts: own update" on public.drafts for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid() and (select public.me_ok()));
 drop policy if exists "drafts: own delete" on public.drafts;
 create policy "drafts: own delete" on public.drafts for delete to authenticated using (user_id = auth.uid());
 revoke all on public.drafts from anon;
@@ -1109,7 +1108,7 @@ drop policy if exists "hw_done: read own" on public.hw_done;
 create policy "hw_done: read own" on public.hw_done for select to authenticated using (user_id = auth.uid());
 drop policy if exists "hw_done: add own" on public.hw_done;
 create policy "hw_done: add own" on public.hw_done for insert to authenticated
-  with check (user_id = auth.uid() and public.me_ok() and exists (select 1 from public.hw_items i where i.id = hw_id));
+  with check (user_id = auth.uid() and (select public.me_ok()) and exists (select 1 from public.hw_items i where i.id = hw_id));
 drop policy if exists "hw_done: remove own" on public.hw_done;
 create policy "hw_done: remove own" on public.hw_done for delete to authenticated using (user_id = auth.uid());
 revoke all on public.hw_done from anon;
