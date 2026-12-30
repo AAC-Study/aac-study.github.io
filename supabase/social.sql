@@ -230,6 +230,7 @@ create or replace function public.sc_friend_accept(p_from uuid) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('friend_op', 20, 2);   -- лёгкий предел частоты на любую запись (CZ4)
   delete from public.friend_requests where from_id = p_from and to_id = me;
   if not found then raise exception 'sc_err_no_request'; end if;
   delete from public.friend_requests where from_id = me and to_id = p_from;
@@ -267,6 +268,7 @@ create or replace function public.sc_friend_cancel(p_to uuid) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('friend_op', 20, 2);   -- лёгкий предел частоты на любую запись (CZ4)
   delete from public.friend_requests where from_id = me and to_id = p_to;
   delete from public.sc_notifications where user_id = p_to and actor_id = me and kind = 'request';
   return 'none';
@@ -276,6 +278,7 @@ create or replace function public.sc_friend_decline(p_from uuid) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('friend_op', 20, 2);   -- лёгкий предел частоты на любую запись (CZ4)
   delete from public.friend_requests where from_id = p_from and to_id = me;
   if found then
     insert into public.user_marks(owner_id, target_id, declined_at) values (me, p_from, now())
@@ -289,6 +292,7 @@ create or replace function public.sc_friend_remove(p_other uuid) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('friend_op', 20, 2);   -- лёгкий предел частоты на любую запись (CZ4)
   delete from public.friendships where user_a = least(me, p_other) and user_b = greatest(me, p_other);
   if found then perform public.sc_mark(me, p_other, 'removed', true); end if;
   return 'removed';
@@ -298,6 +302,7 @@ create or replace function public.sc_friend_restore(p_other uuid) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
+  perform public.sc_rate_take('friend_op', 20, 2);   -- лёгкий предел частоты на любую запись (CZ4)
   if not exists(select 1 from public.user_marks where owner_id = me and target_id = p_other and removed) then
     raise exception 'sc_err_generic';
   end if;
@@ -333,6 +338,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_other = me then raise exception 'sc_err_self'; end if;
+  perform public.sc_rate_take('mark', 20, 2);   -- CZ4
   perform public.sc_need_user(p_other);
   perform public.sc_mark(me, p_other, 'blocked', coalesce(p_on, true));
   if coalesce(p_on, true) then
@@ -347,6 +353,7 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare me uuid := public.sc_uid();
 begin
   if p_other = me then raise exception 'sc_err_self'; end if;
+  perform public.sc_rate_take('mark', 20, 2);   -- CZ4
   perform public.sc_need_user(p_other);
   perform public.sc_mark(me, p_other, 'pinned', coalesce(p_on, true));
   return 'ok';
@@ -1119,6 +1126,7 @@ $$;
 
 create or replace function public.sc_mute(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
+  select public.sc_rate_take('mute', 20, 2);   -- CZ4: до записи прочтений
   insert into public.chat_reads(chat_id, user_id, muted)   -- в закрытой таблице: другим не видно (BH1)
     select p_chat, auth.uid(), coalesce(p_on, true)
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
@@ -1143,6 +1151,7 @@ $$;
 -- время — только в chat_reads, у всех (BE3)
 create or replace function public.sc_here(p_chat uuid, p_on boolean) returns void
 language sql security definer set search_path = public, pg_temp as $$
+  select public.sc_rate_take('here', 30, 1);   -- CZ4: до записи прочтений
   insert into public.chat_reads(chat_id, user_id, here_at)
     select p_chat, auth.uid(), case when coalesce(p_on, true) then now() end
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
@@ -1151,6 +1160,7 @@ $$;
 
 create or replace function public.sc_mark_read(p_chat uuid) returns void
 language sql security definer set search_path = public, pg_temp as $$
+  select public.sc_rate_take('read', 30, 1);   -- CZ4: до записи прочтений
   insert into public.chat_reads(chat_id, user_id, last_read_at)
     select p_chat, auth.uid(), now()
     where public.me_ok() and exists(select 1 from public.chat_members where chat_id = p_chat and user_id = auth.uid())
@@ -1181,6 +1191,7 @@ begin
   if cid is not null then return cid; end if;
   if not public.sc_are_friends(me, p_other) then raise exception 'sc_err_not_friends'; end if;
   if public.sc_blocked_either(me, p_other) then raise exception 'sc_err_blocked'; end if;
+  perform public.sc_rate_take('open', 20, 2);   -- новый чат — с пределом частоты, до строки чата (CZ4)
   insert into public.chats(kind, direct_key) values ('direct', k) on conflict (direct_key) do nothing returning id into cid;
   if cid is null then select id into cid from public.chats where direct_key = k; return cid; end if;
   insert into public.chat_members(chat_id, user_id) values (cid, me), (cid, p_other);
@@ -1194,6 +1205,7 @@ declare me uuid := public.sc_uid(); k text := 'support:' || me::text; cid uuid;
 begin
   select id into cid from public.chats where direct_key = k;
   if cid is null then
+    perform public.sc_rate_take('open', 20, 2);   -- CZ4
     insert into public.chats(kind, direct_key, owner_id) values ('support', k, me)
       on conflict (direct_key) do nothing returning id into cid;
     if cid is null then select id into cid from public.chats where direct_key = k; end if;
@@ -1228,21 +1240,9 @@ delete from public.chat_members k using public.chats c
     and not exists(select 1 from public.profiles p where p.id = k.user_id and p.role = 'admin');
 insert into public.chat_members(chat_id, user_id)
   select c.id, p.id from public.chats c cross join public.profiles p where c.kind = 'support' and p.role = 'admin' on conflict do nothing;
--- чат, где никого не осталось (аккаунты удалены, все вышли), удаляем с сообщениями; файлы уберёт уборка (sc_orphan_files).
--- Чат поддержки сюда не попадает, пока в нём есть админы: переписка с удалённым автором остаётся у них, как и раньше.
--- Раз на запрос, не на строку: удаление аккаунта убирает много строк участников сразу (CW2)
-create or replace function public.sc_chat_empty() returns trigger
-language plpgsql security definer set search_path = public, pg_temp as $$
-begin
-  delete from public.chats c where c.id in (select distinct g.chat_id from gone g)
-    and not exists(select 1 from public.chat_members k where k.chat_id = c.id);
-  return null;
-end $$;
+-- удаление пустых чатов (CW2, круг 50) отменено: ломало выход последнего участника и историю поддержки (CY1, CY3)
 drop trigger if exists sc_chat_empty on public.chat_members;
-create trigger sc_chat_empty after delete on public.chat_members referencing old table as gone
-  for each statement execute function public.sc_chat_empty();
--- и один раз для того, что уже есть
-delete from public.chats c where not exists(select 1 from public.chat_members k where k.chat_id = c.id);
+drop function if exists public.sc_chat_empty();
 
 -- в названии должен быть хоть один видимый знак: буква, цифра, знак, символ. Убираем всё, что не видно само по себе:
 -- надстрочные и прочие соединяемые значки (Mn, Me — всех письменностей, напр. эфиопские \u135D), форматные (Cf),

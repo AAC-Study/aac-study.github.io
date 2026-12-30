@@ -2,7 +2,13 @@
 -- ОТКАТ БАЗЫ на версию сайта 2026-12-28.4 (origin/main): schema.sql + social.sql той версии,
 -- а до них — снять новые триггеры, с которыми старый сайт не работает, после — вернуть старому сайту чтение профилей.
 -- Данные людей не удаляются: новые таблицы и столбцы остаются (старый код их не видит), удаляются только
--- триггеры, один индекс и одна проверка. Supabase → SQL Editor → New query → вставить всё → Run.
+-- триггеры, один индекс и одна проверка, новые вызовы (функции, не данные). Supabase → SQL Editor → New query → вставить всё → Run.
+-- Остаётся от новой версии и старому сайту не мешает (сверено со схемой origin/main, круг 51, CZ2):
+--   триггеры mfa_block (вторые факторы — старый сайт их не использует) и sc_quota_gone (чистит счётчики удалённого);
+--   правила чтения: баны для админов группы, chat_sent, удаление проблем админом, «свои аватарки» — только добавляют доступ;
+--   проверки и индексы новых таблиц и индексы скорости на messages; свободнее проверка sc_style_levels;
+--   функции-помощники для этих правил, пустая api_pre_request, строка session_check в app_secrets;
+--   список типов файлов бакета chat (без него SVG открывался бы как страница), дополнен частыми типами — см. ниже.
 -- Порядок и проверка — etapy.md, «Откат». Файл собран из origin/main (круг 44, CL2).
 -- =====================================================================
 do $rb$
@@ -1539,6 +1545,33 @@ language sql stable security definer set search_path = public as $$
 $$;
 revoke execute on function public.sc_presence(uuid[]) from public, anon;
 grant execute on function public.sc_presence(uuid[]) to authenticated;
+
+-- новые вызовы, которых старый сайт не знает: они опираются на снятые выше триггеры и правила новой версии.
+-- Удаляются, а не закрываются: новый сайт на старой базе узнаёт «нет функции» и берёт старый путь,
+-- а на «нет прав» сломался бы вход (me_profile). Повторный запуск новой версии создаёт их снова — круг 51, CZ2
+do $rb$
+declare f text;
+begin
+  drop trigger if exists sc_chat_empty on public.chat_members;
+  foreach f in array array['admin_db_size()', 'admin_issues(bigint)', 'admin_people()', 'me_profile()',
+      'sc_member_action(uuid,uuid,text,text,jsonb)', 'sc_muted(uuid)', 'sc_read_state(uuid)', 'sc_slow_left(uuid)', 'sc_chat_empty()'] loop
+    begin
+      execute 'drop function if exists public.' || f;
+    exception when others then raise notice 'rollback %: %', f, sqlerrm;
+    end;
+  end loop;
+end $rb$;
+-- файлы чата: новая версия пускает только безопасные типы (без SVG/HTML), а старый сайт шлёт тип самого файла.
+-- Список оставлен (иначе SVG снова открывался бы как страница) и дополнен частыми типами, которые шлёт старый сайт
+do $rb$ begin
+  update storage.buckets set allowed_mime_types = allowed_mime_types || array['video/mp4', 'video/quicktime', 'video/webm',
+    'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/webm', 'audio/aac', 'image/heic', 'image/heif', 'image/bmp',
+    'text/csv', 'application/rtf', 'application/json', 'application/epub+zip', 'application/vnd.rar', 'application/x-rar-compressed',
+    'application/x-7z-compressed', 'application/vnd.oasis.opendocument.text', 'application/vnd.oasis.opendocument.spreadsheet',
+    'application/vnd.oasis.opendocument.presentation']
+  where id = 'chat' and allowed_mime_types is not null and not ('video/mp4' = any(allowed_mime_types));
+exception when others then raise notice 'chat bucket: %', sqlerrm;
+end $rb$;
 
 -- старый сайт читает свой профиль целиком (select=*): новая версия оставила только часть столбцов
 grant select on public.profiles to authenticated;

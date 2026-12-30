@@ -2327,7 +2327,6 @@ step('round 44: bidi marks — refused with the right reason; setup strips only 
   const g1 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('Math\u200f 101') + ", " + q(o) + ") returning id").split('\n').pop();
   const g2 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('\u200f\u202e\u061c') + ", " + q(o) + ") returning id").split('\n').pop();
   const g3 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('\u2067\u2069') + ", " + q(ru) + ") returning id").split('\n').pop();
-  admin(R + "insert into public.chat_members(chat_id, user_id, role) values (" + q(g1) + ", " + q(o) + ", 'owner'), (" + q(g2) + ", " + q(o) + ", 'owner'), (" + q(g3) + ", " + q(ru) + ", 'owner')");   // чат без участников установка уберёт (CW2)
   admin(R + "update public.profiles set name = " + q('Da\u200fna') + " where id = " + q(u));
   const r = setup(); assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(admin("select title from public.chats where id = " + q(g1)), 'Math 101');
@@ -2407,7 +2406,7 @@ step('round 46: tatweel is no letter, full Hebrew pointing allowed (CO3/CO4); un
   admin("select public.sc_expired_purge(1)");
   assert.strictEqual(admin("select string_agg(key, ',' order by key) from public.push_log where key like '%:r46'"), 'l:r46,n:r46');
 });
-step('round 50: long input refused before any work (CW1); banned words after the rights checks; safe file paths (CX3); empty chats go (CW2); re-seed counts the open window only (CX2)', function () {
+step('round 50: long input refused before any work (CW1); banned words after the rights checks; safe file paths (CX3); empty chats stay, leave and support history work (CY1, CY3); re-seed counts the open window only (CX2)', function () {
   const o = newUser('Rf own'), m = newUser('Rf mem'), z = newUser('Rf res');
   befriend(o, m); befriend(o, z);
   const g = ok(o, "select public.sc_create_group('Rf group', array[" + q(m) + ", " + q(z) + "]::uuid[])");
@@ -2445,20 +2444,45 @@ step('round 50: long input refused before any work (CW1); banned words after the
   // в окне: 'good word' + 5 'new' (и то, что владелец писал за этот час раньше) — но не 1500 до окна
   const n = +admin("select n from public.sc_quota where user_id = " + q(o) + " and kind = 'msgday'");
   assert.ok(n >= 6 && n < 100, 'open window counter: ' + n);
-  // пустой чат уходит сам: последний участник удалил аккаунт (CW2); поддержка с админами остаётся
+  // чат без участников остаётся (CW2 отменён): последний участник группы без владельца выходит (CY1);
+  // снятый последний админ не уносит переписку поддержки удалённого автора (CY3)
   const a = newUser('Rf a'), b = newUser('Rf b'); befriend(a, b);
-  const dm = ok(a, rpc('sc_open_direct', q(b)));
-  ok(a, "insert into public.messages(chat_id, body) values (" + q(dm) + ", 'hi')");
+  const ga = ok(a, "select public.sc_create_group('Rf left', array[" + q(b) + "]::uuid[])");
+  ok(b, "insert into public.messages(chat_id, body) values (" + q(ga) + ", 'hi')");
   admin("delete from auth.users where id = " + q(a));
-  assert.strictEqual(admin("select count(*) from public.chats where id = " + q(dm)), '1', 'one member left: kept');
-  admin("delete from auth.users where id = " + q(b));
-  assert.strictEqual(admin("select count(*) || '|' || (select count(*) from public.messages where chat_id = " + q(dm) + ") from public.chats where id = " + q(dm)), '0|0', 'no members: chat and messages gone');
+  admin('delete from public.sc_rate');
+  ok(b, rpc('sc_leave', q(ga)));
+  assert.strictEqual(admin("select count(*) || '|' || (select count(*) from public.chat_members where chat_id = " + q(ga) + ") from public.chats where id = " + q(ga)), '1|0', 'left; the empty chat stays');
   const s = newUser('Rf sup'), sid = ok(s, rpc('sc_support_open', ''));
+  ok(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'help')");
   admin("delete from auth.users where id = " + q(s));
-  assert.strictEqual(admin("select count(*) from public.chats where id = " + q(sid)), '1', 'support with admins stays');
+  const admins = admin("select string_agg(id::text, ',') from public.profiles where role = 'admin'").split(',');
+  admin("update public.profiles set role = 'student' where role = 'admin'");
+  try {
+    assert.strictEqual(admin("select count(*) || '|' || (select count(*) from public.messages where chat_id = " + q(sid) + ") from public.chats where id = " + q(sid)), '1|1', 'support history kept');
+  } finally { admin("update public.profiles set role = 'admin' where id in ('" + admins.join("','") + "')"); }
   // группу по-прежнему удаляет владелец
   ok(o, rpc('sc_group_delete', q(g)));
   assert.strictEqual(admin("select count(*) from public.chats where id = " + q(g)), '0');
+});
+step('round 51: light rate limits on every write RPC (CZ4): normal use passes, a flood is refused with sc_err_rate', function () {
+  const o = newUser('Rl own'), f = newUser('Rl fr'); befriend(o, f);
+  admin('delete from public.sc_rate');
+  const dm = ok(o, rpc('sc_open_direct', q(f)));
+  // одним запросом много раз подряд — как поток вызовов
+  const many = (call, n) => as(o, 'do $$ begin for i in 1..' + n + ' loop perform ' + call + '; end loop; end $$');
+  for (const [call, n] of [["public.sc_mark_read(" + q(dm) + ")", 30], ["public.sc_here(" + q(dm) + ", true)", 30], ["public.sc_mute(" + q(dm) + ", true)", 20],
+                           ["public.sc_pin_user(" + q(f) + ", true)", 20]]) {
+    admin('delete from public.sc_rate');
+    assert.ok(many(call, n).ok, 'burst of ' + n + ' passes: ' + call);
+    const r = many(call, 5);
+    assert.ok(!r.ok && /sc_err_rate/.test(r.err), 'then refused: ' + call + ' ' + (r.err || 'ok'));
+  }
+  admin('delete from public.sc_rate');
+  assert.ok(many("public.sc_block(" + q(f) + ", false)", 20).ok);
+  assert.ok(/sc_err_rate/.test(many("public.sc_block(" + q(f) + ", false)", 5).err || ''), 'block flood');
+  admin('delete from public.sc_rate');
+  assert.ok(/sc_err_rate/.test(many("public.sc_friend_cancel(" + q(f) + ")", 25).err || ''), 'friend op flood');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
