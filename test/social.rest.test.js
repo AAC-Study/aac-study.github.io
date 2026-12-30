@@ -96,6 +96,16 @@ async function step(name, fn) {
     assert.strictEqual(e, 'sc_err_blocked', 'other errors are not hidden');
   });
 
+  await step('mediaUrl(): each path part encoded — «?» or «#» in a name does not lead to another file (CX3)', async () => {
+    const r = await page.evaluate(() => {
+      const real = window.fetch; let got = null;
+      window.fetch = (u) => { got = String(u); return Promise.resolve(new Response('x')); };
+      return Social.mediaUrl({ id: 77, media: 'c1/u1/a?b#c d.jpg' }).then((src) => { window.fetch = real; return { got, src }; }, (e) => { window.fetch = real; return { got, err: String(e && e.code || e) }; });
+    });
+    assert.strictEqual(r.got, 'https://fake.supabase.co/storage/v1/object/authenticated/chat/c1/u1/a%3Fb%23c%20d.jpg', JSON.stringify(r));
+    assert.ok(/^blob:/.test(r.src), JSON.stringify(r));
+  });
+
   await step('here(): sc_here on/off, keepalive only when asked', async () => {
     await reset();
     await page.evaluate(() => Promise.all([Social.here('c1', true), Social.here('c1', false), Social.here('c1', false, true)]));

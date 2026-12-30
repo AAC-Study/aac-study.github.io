@@ -83,6 +83,7 @@ begin
     select s.lvl into need from public.sc_style_levels s where s.kind = 'frame' and s.id = new.frame;
     if need is null or need > lvl then raise exception 'sc_err_locked'; end if;
   end if;
+  if new.name is distinct from old.name and char_length(new.name) > 64 then raise exception 'sc_err_bad_name'; end if;   -- до разбора букв (CW1)
   if new.name is distinct from old.name and public.has_bidi(new.name) then raise exception 'sc_err_bidi'; end if;   -- причина словами (CN1)
   if new.name is distinct from old.name and not public.name_chars_ok(new.name) then raise exception 'sc_err_name_letters'; end if;   -- круги 28 (BC3), 44 (K21)
   if new.name is distinct from old.name and (char_length(new.name) > 64 or not public.name_ok(new.name, new.id)) then raise exception 'sc_err_bad_name'; end if;
@@ -602,9 +603,10 @@ end $$;
 -- запрещённые слова (круг 44, CM1): целым словом — по границам букв/цифр (и целым словом без знаков внутри: «пло-хое»);
 -- запись не из букв («п***р», эмодзи) — целым куском между пробелами. Сравниваем «на вид»: NFKD, без надстрочных и невидимых,
 -- строчные, похожие латинские/кириллические/греческие буквы и конечные формы иврита — одни. Тот же код — js/social.js (ban-rule; тест сверяет)
+-- не длиннее 4000 знаков (больше сайт не пишет): длинный ввод не держит процессор (CW1)
 create or replace function public.sc_ban_fold(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
-  select translate(lower(regexp_replace(normalize(coalesce(p, ''), nfkd), '[\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0\u0640\U0001F3FB-\U0001F3FF]', '', 'g')),
+  select translate(lower(regexp_replace(normalize(left(coalesce(p, ''), 4000), nfkd), '[\u0300-\u036f\u0483-\u0489\u0591-\u05c7\u0610-\u061a\u061c\u064b-\u065f\u0670\u06d6-\u06ed\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u1ab0-\u1aff\u1dc0-\u1dff\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20d0-\u20ff\u3164\ufe00-\ufe0f\ufe20-\ufe2f\ufeff\uffa0\u0640\U0001F3FB-\U0001F3FF]', '', 'g')),
     'авекмнопрстухѕіјӏԁԛԝүһгьαβεηικμνορτυχωςϲζךםןףץıłøđħŀɑɡ∗﹡＊✱✲✳⁎', 'abekmhonpctyxsijldqwyhrbabenikuvoptuxwσczכמנפצilodhlag*******');
 $$;
 -- запись списка «на вид» — один раз, когда список сохраняют (CM3): не больше 80 знаков, иначе одна запись из ﷺ — сотни мс на сообщение
@@ -641,7 +643,7 @@ update public.chats set banned_fold = public.sc_ban_entries(banned_words) where 
 -- «example.com» без www — просто текст. Тот же шаблон — в js/social.js (LINK_RE; тест social.db сверяет)
 create or replace function public.sc_has_link(p_text text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
-  select coalesce(p_text ~ '(^|[^A-Za-z0-9_])[wW][wW][wW]\.[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]|[hH][tT][tT][pP][sS]?://[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]', false);
+  select coalesce(left(p_text, 4000) ~ '(^|[^A-Za-z0-9_])[wW][wW][wW]\.[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]|[hH][tT][tT][pP][sS]?://[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"'']*[^\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff<>\"''.,!?;:)\]]', false);
 $$;
 drop function if exists public.sc_link_norm(text);
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
@@ -860,6 +862,9 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members; me uuid := auth.uid(); other uuid; adm boolean; wait int; md jsonb; sent timestamptz; took boolean := false; was public.messages;
 begin
   if public.is_service() then return new; end if;   -- Dashboard/SQL/скрипт: без пользователя (круг 4)
+  -- длина — до строки чата и любой работы над текстом: 3–12 МБ «на вид» держали замок чата секунды и задерживали всю группу (CW1)
+  if char_length(new.body) > (case when new.kind in ('text', 'system') then 4000 else 1000 end) then raise exception 'sc_err_too_long'; end if;
+  if char_length(new.file_name) > 200 or char_length(new.media_path) > 1024 then raise exception 'sc_err_generic'; end if;
   -- порядок блокировок везде один: строка чата → лимиты (sc_rate, sc_quota) → участники, прочтения, отправки (круг 44, CI2/CI3)
   select * into c from public.chats where id = new.chat_id for no key update;
   if c.id is null then raise exception 'sc_err_not_member'; end if;
@@ -888,6 +893,28 @@ begin
     new.sender_id := me;
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
     if m.user_id is null then raise exception 'sc_err_not_member'; end if;
+    -- права в этом чате — до запрещённых слов и счётчиков: без замков, отказ с откатом; ограниченный слышит «ограничен», а не «слово» (CW1)
+    if c.kind = 'direct' then
+      select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
+      if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
+      if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
+    elsif c.kind = 'group' then
+      adm := m.role in ('owner', 'admin');
+      if not adm then
+        if c.only_admins then raise exception 'sc_err_only_admins'; end if;
+        if m.restricted_until is not null and m.restricted_until > now() then raise exception 'sc_err_restricted'; end if;
+        if new.kind = 'text' and not c.p_text then raise exception 'sc_err_no_text'; end if;
+        if new.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
+        if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
+        if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
+        if new.kind <> 'sticker' and not c.p_links and public.sc_has_link(new.body) then raise exception 'sc_err_no_links'; end if;   -- имя файла не кликается — не проверяем (круг 45, CM7)
+        sent := (select x.at from public.chat_sent x where x.chat_id = c.id and x.user_id = me);
+        if c.slow_sec > 0 and sent is not null and sent + make_interval(secs => c.slow_sec) > now() then
+          wait := greatest(1, ceil(extract(epoch from (sent + make_interval(secs => c.slow_sec) - now())))::int);
+          raise exception 'sc_err_slow' using hint = wait::text;
+        end if;
+      end if;
+    end if;
     -- запрещённое слово в группе (и для админов): отказ без отката, поэтому — до счётчиков дня, иначе отказ их тратил (CU2).
     -- Попытка остаётся в лимите сообщений (sc_rate выше). Список слов участникам виден, как правила группы: сайт по нему
     -- предупреждает до отправки; эта проверка — для старых сайтов и обхода сайта (CM1, CT3). Строку не пишем; сайт по пустому
@@ -910,8 +937,10 @@ begin
     -- стикер — только из набора сайта (буквы в кружках и т. п. проходили мимо любого «запрета букв»)
     if new.kind = 'sticker' and not exists(select 1 from public.sc_emoji e where e.kind = 'sticker' and e.id = new.body) then raise exception 'sc_err_generic'; end if;
     if new.kind in ('photo', 'file') then
-      if new.media_path is null or char_length(new.media_path) > 1024   -- как и имя в Storage (круг 5)
-         or new.media_path not like (new.chat_id::text || '/' || me::text || '/%') then raise exception 'sc_err_generic'; end if;
+      -- путь — как пишет сайт: «чат/я/имя», имя только из [A-Za-z0-9._-]: «?», «#», «%» в имени уводили чужой сайт на другой путь (CX3)
+      if new.media_path is null or new.media_path !~ ('^' || new.chat_id::text || '/' || me::text || '/[A-Za-z0-9._-]{1,200}$') then
+        raise exception 'sc_err_generic';
+      end if;
       -- файл должен лежать в бакете; размер берём у Storage, а не у браузера (проверка 28.12)
       select o.metadata into md from storage.objects o where o.bucket_id = 'chat' and o.name = new.media_path;
       if not found then raise exception 'sc_err_generic'; end if;
@@ -931,27 +960,6 @@ begin
       new.reply_to := null;
     end if;
 
-    if c.kind = 'direct' then
-      select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
-      if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
-      if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
-    elsif c.kind = 'group' then
-      adm := m.role in ('owner', 'admin');
-      if not adm then
-        if c.only_admins then raise exception 'sc_err_only_admins'; end if;
-        if m.restricted_until is not null and m.restricted_until > now() then raise exception 'sc_err_restricted'; end if;
-        if new.kind = 'text' and not c.p_text then raise exception 'sc_err_no_text'; end if;
-        if new.kind = 'photo' and not c.p_photos then raise exception 'sc_err_no_photos'; end if;
-        if new.kind = 'file' and not c.p_files then raise exception 'sc_err_no_files'; end if;
-        if new.kind = 'sticker' and not c.p_stickers then raise exception 'sc_err_no_stickers'; end if;
-        if new.kind <> 'sticker' and not c.p_links and public.sc_has_link(new.body) then raise exception 'sc_err_no_links'; end if;   -- имя файла не кликается — не проверяем (круг 45, CM7)
-        sent := (select x.at from public.chat_sent x where x.chat_id = c.id and x.user_id = me);
-        if c.slow_sec > 0 and sent is not null and sent + make_interval(secs => c.slow_sec) > now() then
-          wait := greatest(1, ceil(extract(epoch from (sent + make_interval(secs => c.slow_sec) - now())))::int);
-          raise exception 'sc_err_slow' using hint = wait::text;
-        end if;
-      end if;
-    end if;
     insert into public.chat_reads(chat_id, user_id, last_read_at, last_sent_at) values (c.id, me, now(), now())   -- закрыто (BE3, BH1)
       on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at, last_sent_at = excluded.last_sent_at;
     if c.kind = 'group' then
@@ -969,15 +977,18 @@ end $$;
 drop trigger if exists sc_messages_bi on public.messages;
 create trigger sc_messages_bi before insert on public.messages
   for each row execute function public.sc_msg_before_insert();
--- счётчик дня (CT2) при установке — не меньше сообщений за сутки, как считало прежнее правило: иначе +1500 в день переноса,
--- и после отката и новой установки старая строка оставалась бы низкой (CV1). Окно открыто — берём большее; закрыто — заново.
--- Повторный запуск ничего не меняет
+-- счётчик дня (CT2) при установке — не меньше сообщений своего окна, как считало прежнее правило: иначе +1500 в день переноса,
+-- и после отката и новой установки старая строка оставалась бы низкой (CV1). Закрытое окно — заново; открытое — считаем только
+-- сообщения с его начала (CX2); строки нет — сообщения за сутки. Повторный запуск ничего не меняет
+delete from public.sc_quota where kind = 'msgday' and win <= now() - interval '1 day';
+update public.sc_quota q set n = c.n
+  from (select k.user_id, count(*) n from public.sc_quota k join public.messages x on x.sender_id = k.user_id and x.created_at >= k.win
+         where k.kind = 'msgday' group by k.user_id) c
+ where q.kind = 'msgday' and q.user_id = c.user_id and c.n > q.n;
 insert into public.sc_quota(user_id, kind, n, win)
   select x.sender_id, 'msgday', count(*), min(x.created_at) from public.messages x
    where x.sender_id is not null and x.created_at > now() - interval '1 day' group by x.sender_id
-on conflict (user_id, kind) do update
-  set n = case when sc_quota.win > now() - interval '1 day' then greatest(sc_quota.n, excluded.n) else excluded.n end,
-      win = case when sc_quota.win > now() - interval '1 day' then sc_quota.win else excluded.win end;
+on conflict (user_id, kind) do nothing;
 
 -- правка своего сообщения: те же запрещённые слова; служебные правки (удаление, реакции) — только из sc_*
 create or replace function public.sc_msg_before_update() returns trigger
@@ -985,6 +996,9 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare c public.chats; m public.chat_members;
 begin
   if coalesce(current_setting('sc.internal', true), '') = '1' or public.is_service() then return new; end if;   -- круг 4: и Dashboard/SQL
+  -- длина — до строки чата и разбора текста (CW1)
+  if char_length(new.body) > (case when old.kind = 'text' then 4000 else 1000 end) then raise exception 'sc_err_too_long'; end if;
+  if char_length(new.file_name) > 200 or char_length(new.media_path) > 1024 then raise exception 'sc_err_generic'; end if;
   -- удалили сообщение, на которое отвечали: внешний ключ сам обнуляет reply_to — это пропускаем (иначе падали
   -- автоудаление по расписанию, удаление группы и правки в Dashboard, круг 3)
   if old.reply_to is not null and new.reply_to is null and to_jsonb(new) - 'reply_to' = to_jsonb(old) - 'reply_to' then return new; end if;
@@ -1214,6 +1228,21 @@ delete from public.chat_members k using public.chats c
     and not exists(select 1 from public.profiles p where p.id = k.user_id and p.role = 'admin');
 insert into public.chat_members(chat_id, user_id)
   select c.id, p.id from public.chats c cross join public.profiles p where c.kind = 'support' and p.role = 'admin' on conflict do nothing;
+-- чат, где никого не осталось (аккаунты удалены, все вышли), удаляем с сообщениями; файлы уберёт уборка (sc_orphan_files).
+-- Чат поддержки сюда не попадает, пока в нём есть админы: переписка с удалённым автором остаётся у них, как и раньше.
+-- Раз на запрос, не на строку: удаление аккаунта убирает много строк участников сразу (CW2)
+create or replace function public.sc_chat_empty() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  delete from public.chats c where c.id in (select distinct g.chat_id from gone g)
+    and not exists(select 1 from public.chat_members k where k.chat_id = c.id);
+  return null;
+end $$;
+drop trigger if exists sc_chat_empty on public.chat_members;
+create trigger sc_chat_empty after delete on public.chat_members referencing old table as gone
+  for each statement execute function public.sc_chat_empty();
+-- и один раз для того, что уже есть
+delete from public.chats c where not exists(select 1 from public.chat_members k where k.chat_id = c.id);
 
 -- в названии должен быть хоть один видимый знак: буква, цифра, знак, символ. Убираем всё, что не видно само по себе:
 -- надстрочные и прочие соединяемые значки (Mn, Me — всех письменностей, напр. эфиопские \u135D), форматные (Cf),

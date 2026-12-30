@@ -509,7 +509,7 @@ step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
   admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
   setup();
   assert.strictEqual(dayN(), '1500');
-  admin("update public.sc_quota set n = 3, win = now() where user_id = " + q(P.r) + " and kind = 'msgday'");
+  admin("update public.sc_quota set n = 3, win = now() - interval '1 hour' where user_id = " + q(P.r) + " and kind = 'msgday'");
   setup(); setup();
   assert.strictEqual(dayN(), '1500', 'a stale low counter is raised, twice the same');
   admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
@@ -2327,6 +2327,7 @@ step('round 44: bidi marks — refused with the right reason; setup strips only 
   const g1 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('Math\u200f 101') + ", " + q(o) + ") returning id").split('\n').pop();
   const g2 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('\u200f\u202e\u061c') + ", " + q(o) + ") returning id").split('\n').pop();
   const g3 = admin(R + "insert into public.chats(kind, title, owner_id) values ('group', " + q('\u2067\u2069') + ", " + q(ru) + ") returning id").split('\n').pop();
+  admin(R + "insert into public.chat_members(chat_id, user_id, role) values (" + q(g1) + ", " + q(o) + ", 'owner'), (" + q(g2) + ", " + q(o) + ", 'owner'), (" + q(g3) + ", " + q(ru) + ", 'owner')");   // чат без участников установка уберёт (CW2)
   admin(R + "update public.profiles set name = " + q('Da\u200fna') + " where id = " + q(u));
   const r = setup(); assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(admin("select title from public.chats where id = " + q(g1)), 'Math 101');
@@ -2405,6 +2406,59 @@ step('round 46: tatweel is no letter, full Hebrew pointing allowed (CO3/CO4); un
   admin("insert into public.push_log(key, at) values ('m:r46', now() - interval '31 days'), ('l:r46', now() - interval '400 days'), ('n:r46', now()) on conflict (key) do update set at = excluded.at");
   admin("select public.sc_expired_purge(1)");
   assert.strictEqual(admin("select string_agg(key, ',' order by key) from public.push_log where key like '%:r46'"), 'l:r46,n:r46');
+});
+step('round 50: long input refused before any work (CW1); banned words after the rights checks; safe file paths (CX3); empty chats go (CW2); re-seed counts the open window only (CX2)', function () {
+  const o = newUser('Rf own'), m = newUser('Rf mem'), z = newUser('Rf res');
+  befriend(o, m); befriend(o, z);
+  const g = ok(o, "select public.sc_create_group('Rf group', array[" + q(m) + ", " + q(z) + "]::uuid[])");
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"banned_words\": [\"bad\"]}'"));
+  admin('delete from public.sc_rate');
+  // 3 МБ текста — отказ сразу, без «на вид» и без замка строки чата (CW1)
+  let t0 = Date.now();
+  fails(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", repeat('bad я ', 500000))", 'sc_err_too_long');
+  assert.ok(Date.now() - t0 < 1500, 'long body took ' + (Date.now() - t0) + ' ms');
+  fails(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(g + '/' + m + '/x.pdf') + ", repeat('f', 300))", 'sc_err_generic');
+  const mid = ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'fine') returning id");
+  t0 = Date.now();
+  fails(m, "update public.messages set body = repeat('bad я ', 500000) where id = " + mid, 'sc_err_too_long');
+  assert.ok(Date.now() - t0 < 1500, 'long edit took ' + (Date.now() - t0) + ' ms');
+  // ограниченный слышит «ограничен», а не «запрещённое слово»; владелец со словом — отказ, как и раньше (и как на сайте)
+  admin("update public.chat_members set restricted_until = now() + interval '1 hour' where chat_id = " + q(g) + " and user_id = " + q(z));
+  fails(z, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'bad word')", 'sc_err_restricted');
+  refused(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'bad word')");
+  ok(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'good word')");
+  // путь файла — только как пишет сайт (CX3)
+  admin('delete from public.sc_rate');
+  for (const nm of ['a?b.pdf', 'a#b.pdf', 'a%2fb.pdf', 'x/y.pdf', 'a b.pdf']) {
+    const pth = g + '/' + m + '/' + nm;
+    admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(pth) + ", '{\"size\": 10, \"mimetype\": \"application/pdf\"}') on conflict do nothing");
+    fails(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(pth) + ", 'f.pdf')", 'sc_err_generic');
+  }
+  const okp = g + '/' + m + '/1798653564495-ab12cd.pdf';
+  admin("insert into storage.objects(bucket_id, name, metadata) values ('chat', " + q(okp) + ", '{\"size\": 10, \"mimetype\": \"application/pdf\"}')");
+  ok(m, "insert into public.messages(chat_id, kind, media_path, file_name) values (" + q(g) + ", 'file', " + q(okp) + ", 'f.pdf') returning id");
+  // счётчик дня при установке: в открытом окне — только сообщения с его начала (CX2)
+  admin("insert into public.sc_quota(user_id, kind, n, win) values (" + q(o) + ", 'msgday', 2, now() - interval '1 hour') on conflict (user_id, kind) do update set n = 2, win = now() - interval '1 hour'");
+  admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, body, created_at) select " + q(g) + ", " + q(o) + ", 'old', now() - interval '2 hours' from generate_series(1, 1500)");
+  admin("set session_replication_role = replica; insert into public.messages(chat_id, sender_id, body, created_at) select " + q(g) + ", " + q(o) + ", 'new', now() - interval '30 minutes' from generate_series(1, 5)");
+  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  // в окне: 'good word' + 5 'new' (и то, что владелец писал за этот час раньше) — но не 1500 до окна
+  const n = +admin("select n from public.sc_quota where user_id = " + q(o) + " and kind = 'msgday'");
+  assert.ok(n >= 6 && n < 100, 'open window counter: ' + n);
+  // пустой чат уходит сам: последний участник удалил аккаунт (CW2); поддержка с админами остаётся
+  const a = newUser('Rf a'), b = newUser('Rf b'); befriend(a, b);
+  const dm = ok(a, rpc('sc_open_direct', q(b)));
+  ok(a, "insert into public.messages(chat_id, body) values (" + q(dm) + ", 'hi')");
+  admin("delete from auth.users where id = " + q(a));
+  assert.strictEqual(admin("select count(*) from public.chats where id = " + q(dm)), '1', 'one member left: kept');
+  admin("delete from auth.users where id = " + q(b));
+  assert.strictEqual(admin("select count(*) || '|' || (select count(*) from public.messages where chat_id = " + q(dm) + ") from public.chats where id = " + q(dm)), '0|0', 'no members: chat and messages gone');
+  const s = newUser('Rf sup'), sid = ok(s, rpc('sc_support_open', ''));
+  admin("delete from auth.users where id = " + q(s));
+  assert.strictEqual(admin("select count(*) from public.chats where id = " + q(sid)), '1', 'support with admins stays');
+  // группу по-прежнему удаляет владелец
+  ok(o, rpc('sc_group_delete', q(g)));
+  assert.strictEqual(admin("select count(*) from public.chats where id = " + q(g)), '0');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

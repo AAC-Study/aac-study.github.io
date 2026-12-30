@@ -286,6 +286,20 @@ async function step(name, fn) {
     await h;
     assert.ok(!r.ok && /ERROR:\s+55P03: sc_err_busy\n/.test(r.err) && !/DETAIL|HINT|canceling/.test(r.err), r.err);
   });
+  // 12 МБ текста: отказ сразу, до замка строки чата — сообщение другого участника не ждёт (CW1)
+  await step('a 12 MB message is refused at once and does not hold up the group (CW1)', async () => {
+    const a = user(), b = user(); friends(a, b);
+    admin("delete from public.sc_rate");
+    const g = (await one(a, "select public.sc_create_group('cw1', array[" + q(b) + "]::uuid[])")).out;
+    admin("update public.chats set banned_words = array['bad'] where id = " + q(g));
+    const t1 = Date.now(), big = one(a, "insert into public.messages(chat_id, body) values (" + q(g) + ", repeat('bad я ', 2000000))");
+    await sleep(400);
+    const t0 = Date.now(), r = await one(b, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'hi')"), ms = Date.now() - t0;
+    const x = await big, bigMs = Date.now() - t1;
+    assert.ok(!x.ok && /sc_err_too_long/.test(x.err), x.err);
+    assert.ok(r.ok, r.err); assert.ok(ms < 1000, 'the other member waited ' + ms + ' ms');
+    assert.ok(bigMs < 1500, 'the long send took ' + bigMs + ' ms');
+  });
   // две уборки сразу: вторая сразу уходит (0), первая убирает всё (CO1)
   await step('expired purge: two at once — the second returns 0 at once', async () => {
     const a = user(), b = user(); friends(a, b);

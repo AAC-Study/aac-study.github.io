@@ -248,6 +248,8 @@ begin
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
   -- один ящик — по очереди: две одновременные регистрации «+меток» одного Gmail иначе проходили обе (круг 26, K3/AI1)
+  -- длинное имя — отказ до замка почты и до разбора букв (CW1)
+  if char_length(coalesce(new.raw_user_meta_data->>'name', '')) > 64 then raise exception 'bad_name' using errcode = 'PT400'; end if;
   perform pg_advisory_xact_lock(7002, hashtext(public.email_key(new.email)));
   if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)

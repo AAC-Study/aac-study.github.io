@@ -1054,7 +1054,8 @@
       var ck = (m.id || '') + '|' + path;   // по сообщению и пути: один путь у двух сообщений не покажет чужой файл (BS1)
       if (mediaCache[ck]) return mediaCache[ck];
       mediaCache[ck] = sb().token().then(function (tok) {
-        return fetch(sb().url + '/storage/v1/object/authenticated/chat/' + path, { headers: { apikey: sb().key, Authorization: 'Bearer ' + tok } });
+        // по частям через encodeURIComponent: «?» или «#» в чужом имени не уведёт на другой путь (CX3)
+        return fetch(sb().url + '/storage/v1/object/authenticated/chat/' + path.split('/').map(encodeURIComponent).join('/'), { headers: { apikey: sb().key, Authorization: 'Bearer ' + tok } });
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.blob();

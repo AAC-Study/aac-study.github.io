@@ -398,8 +398,10 @@ Deno.serve(async (req) => {
     }
     // расписание (pg_cron) — без пользователя, но со своим ключом из app_secrets
     if (!uid && body.action === "hw_tick") {
+      // без ключа нужной формы — отказ до базы: чужие вызовы без входа не тратят запросы (CW, известное)
+      if (typeof body.key !== "string" || body.key.length < 32 || body.key.length > 200) return json({ error: "forbidden" }, 403);
       const k = await db("app_secrets?key=eq.cron_key&select=value");
-      if (!k.length || typeof body.key !== "string" || body.key.length < 32 || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
+      if (!k.length || body.key !== k[0].value) return json({ error: "forbidden" }, 403);
       // сначала стираем истёкшие сообщения (старой базе без функции — не мешаем), потом их файлы (BM4)
       const purged = await db("rpc/sc_expired_purge", { method: "POST", body: JSON.stringify({ p_limit: 500 }) }).catch((e) => { console.error("purge", String(e)); return 0; });
       // напоминания — до уборки: медленный Storage не должен их задержать (BU1); сбой напоминаний уборку не отменяет
