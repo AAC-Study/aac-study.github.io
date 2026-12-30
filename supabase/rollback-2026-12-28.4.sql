@@ -1547,7 +1547,8 @@ grant select on public.profiles to authenticated;
 alter role authenticator reset pgrst.db_pre_request;
 alter role authenticated set statement_timeout = '8s';
 alter role anon set statement_timeout = '3s';
-drop function if exists public.api_pre_request();
+-- пустая, а не удалённая: PostgREST до перечитывания настроек ещё зовёт её перед каждым запросом (CO5)
+create or replace function public.api_pre_request() returns void language plpgsql as $$ begin return; end $$;
 notify pgrst, 'reload config';
 notify pgrst, 'reload schema';
 select 'Откат готов: база как в версии 2026-12-28.4' as result;

@@ -154,7 +154,7 @@
     }
   };
 
-  if (sessionEmail && Policy.expired()) { sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); Store.linkNote = 'auth_expired'; }
+  if (sessionEmail && Policy.expired()) { Store.loginEmail = sessionEmail; sessionEmail = null; U.storage.set('mock_session', null); Policy.clear(); Store.linkNote = 'auth_expired'; }
   else if (sessionEmail) Policy.ensure();
   Store.ready = Promise.resolve();
 
@@ -228,6 +228,7 @@
       // localStorage общий для вкладок: если там уже другой вход (вошли заново в другой вкладке) — берём его, не стираем (AF1)
       var st = U.storage.get('sb_session', null);
       if (st && st.access_token && st.access_token !== tok) { sess = st; me = null; loadMe().then(emit, emit); return; }
+      Store.loginEmail = (sess && sess.user && sess.user.email) || null;   // вышли не сами — почта остаётся в поле входа
       saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear();
       Store.linkNote = Object.prototype.hasOwnProperty.call(GONE, why) ? GONE[why] : 'auth_revoked'; emit();   // причина словами (AF3)
       Store.ready.then(function () { document.dispatchEvent(new CustomEvent('authexpired')); }, function () {});
@@ -391,7 +392,7 @@
     function expireAtStart() {
       if (!sess) return Promise.resolve();
       if (!Policy.expired()) { Policy.ensure(); return Promise.resolve(); }
-      Store.linkNote = 'auth_expired';
+      Store.linkNote = 'auth_expired'; Store.loginEmail = (sess.user && sess.user.email) || null;
       var sub = pushSub(), uid = sess.user && sess.user.id;
       // токен за время простоя мог истечь: берём свежий, чтобы функция push успела удалить подписку
       var p = http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: sess.refresh_token }, { auth: false })
@@ -692,8 +693,9 @@
   function watch() {
     if (!Store.auth.current()) return;
     if (Policy.expired()) {
+      var em = (Store.auth.current() || {}).email || null;
       Store.auth.signOut().then(function () {
-        Store.linkNote = 'auth_expired';
+        Store.linkNote = 'auth_expired'; Store.loginEmail = em;
         document.dispatchEvent(new CustomEvent('authexpired'));
       });
       return;

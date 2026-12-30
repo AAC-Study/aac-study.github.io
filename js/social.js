@@ -150,6 +150,8 @@
     });
     return out.slice(0, 200);
   }
+  // запись, от которой после «на вид» ничего не остаётся (۞, одни огласовки), не проверялась бы — не сохраняем (как sc_group_update, CP2)
+  function emptyWord(list) { return cleanWords(list).some(function (w) { return !banEntry(w); }); }
 
   /* Права в группе — то же, что sc_can() в SQL. what: info|settings|delete|ban|add|pin|promote */
   function can(chat, uid, what) {
@@ -659,7 +661,7 @@
         if ('slow_sec' in patch) c.slow_sec = clampInt(patch.slow_sec, 0, 86400);
         if ('autodel_sec' in patch) c.autodel_sec = clampInt(patch.autodel_sec, 0, 31622400);
         if ('autodel_scope' in patch) c.autodel_scope = patch.autodel_scope === 'except_admins' ? 'except_admins' : 'all';
-        if ('banned_words' in patch) c.banned_words = cleanWords(patch.banned_words);
+        if ('banned_words' in patch) { if (emptyWord(patch.banned_words)) throw scErr('sc_err_banned_empty'); c.banned_words = cleanWords(patch.banned_words); }
         W(d); return true;
       });
     },
@@ -1023,6 +1025,7 @@
     mute: function (chatId, on) { return rpc('sc_mute', { p_chat: chatId, p_on: on !== false }).then(function () { return on !== false; }); },
     pinMessage: function (chatId, msgId) { return rpc('sc_pin_message', { p_chat: chatId, p_msg: msgId == null ? null : msgId }); },
     groupUpdate: function (chatId, patch) {
+      if (patch.banned_words && emptyWord(patch.banned_words)) return Promise.reject(scErr('sc_err_banned_empty'));
       var p = {};
       Object.keys(patch).forEach(function (k) {
         if (k === 'perms') Object.keys(patch.perms).forEach(function (pk) { p['p_' + pk] = !!patch.perms[pk]; });
@@ -1499,7 +1502,7 @@
       sc_err_only_admins: 'בקבוצה הזו רק מנהלים כותבים', sc_err_restricted: 'הוגבלת בקבוצה הזו',
       sc_err_no_text: 'אסור לשלוח טקסט בקבוצה הזו', sc_err_no_photos: 'אסור לשלוח תמונות בקבוצה הזו', sc_err_no_files: 'אסור לשלוח קבצים בקבוצה הזו',
       sc_err_no_stickers: 'אסור לשלוח מדבקות בקבוצה הזו', sc_err_no_links: 'אסור לשלוח קישורים בקבוצה הזו', sc_err_no_reactions: 'תגובות כבויות בקבוצה הזו',
-      sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה',
+      sc_err_slow: 'מצב איטי: אפשר לכתוב שוב בעוד {n} שנ׳', sc_err_rate: 'יותר מדי מהר. אפשר שוב בעוד {n} שנ׳', sc_err_banned_word: 'ההודעה מכילה מילה אסורה בקבוצה', sc_err_banned_empty: 'ברשימה יש רשומה שאי אפשר לבדוק (רק סימנים או תווים בלתי נראים) — צריך להסיר אותה',
       sc_err_not_all_added: 'לא כולם נוספו', sc_err_title_taken: 'אי אפשר להשתמש בשם הזה', sc_site_admin: 'מנהל האתר', sc_err_store_full: 'נגמר המקום שלך במסד הנתונים (50 MB): מחקו הודעות או טיוטות ישנות', sc_err_banned: 'החשבון נחסם על ידי מנהל האתר', sc_err_avatar_many: 'שמרת יותר מדי תמונות פרופיל: הישנות יימחקו לבד תוך שעה, ואז נסו שוב', sc_err_name_letters: 'אפשר רק אותיות: לטיניות בלי אותיות מיוחדות (כמו באנגלית, ספרדית, גרמנית), קיריליות (רוסית, אוקראינית, בלארוסית), עבריות, ערביות או אתיופיות; בכל מילה אלפבית אחד. מספרים, סימנים ואימוג׳י מותר', sc_err_write_budget: 'יותר מדי שמירות היום. נסו שוב מחר', sc_err_add_friends: 'אפשר להוסיף רק חברים',
       sc_err_slow_m: 'מצב איטי: אפשר לכתוב שוב בעוד {n} דק׳', sc_err_rate_m: 'יותר מדי מהר. אפשר שוב בעוד {n} דק׳',
       sc_err_group_full: 'בקבוצה יכולים להיות עד 50 משתתפים', sc_err_user_banned: 'המשתמש חסום בקבוצה', sc_err_owner: 'אי אפשר עם יוצר הקבוצה',
@@ -1521,7 +1524,7 @@
       sc_err_only_admins: 'В этой группе пишут только админы', sc_err_restricted: 'Тебя ограничили в этой группе',
       sc_err_no_text: 'В этой группе нельзя отправлять текст', sc_err_no_photos: 'В этой группе нельзя отправлять фото', sc_err_no_files: 'В этой группе нельзя отправлять файлы',
       sc_err_no_stickers: 'В этой группе нельзя отправлять стикеры', sc_err_no_links: 'В этой группе нельзя отправлять ссылки', sc_err_no_reactions: 'Реакции в этой группе выключены',
-      sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово',
+      sc_err_slow: 'Медленный режим: следующее сообщение через {n} с', sc_err_rate: 'Слишком быстро. Можно снова через {n} с', sc_err_banned_word: 'В сообщении запрещённое в группе слово', sc_err_banned_empty: 'В списке есть запись, которую нельзя проверить (только значки или невидимые знаки) — убери её',
       sc_err_not_all_added: 'Не всех удалось добавить', sc_err_title_taken: 'Такое название нельзя использовать', sc_site_admin: 'админ сайта', sc_err_store_full: 'Твоё место в базе закончилось (50 МБ): удали старые сообщения или черновики', sc_err_banned: 'Аккаунт заблокирован администратором сайта', sc_err_avatar_many: 'Сохранено слишком много аватарок: старые удалятся сами в течение часа, потом попробуй снова', sc_err_name_letters: 'Можно только буквы: латиница без особых букв (как в английском, испанском, немецком), кириллица (русская, украинская, белорусская), иврит, арабский или эфиопский; в одном слове — один алфавит. Цифры, знаки и эмодзи можно', sc_err_write_budget: 'Сегодня слишком много сохранений. Попробуй завтра', sc_err_add_friends: 'Добавлять можно только друзей',
       sc_err_slow_m: 'Медленный режим: следующее сообщение через {n} мин', sc_err_rate_m: 'Слишком быстро. Можно снова через {n} мин',
       sc_err_group_full: 'В группе может быть до 50 участников', sc_err_user_banned: 'Пользователь заблокирован в группе', sc_err_owner: 'Нельзя с создателем группы',
@@ -1543,7 +1546,7 @@
       sc_err_only_admins: 'Only admins can write in this group', sc_err_restricted: 'You are restricted in this group',
       sc_err_no_text: 'Text messages are off in this group', sc_err_no_photos: 'Photos are off in this group', sc_err_no_files: 'Files are off in this group',
       sc_err_no_stickers: 'Stickers are off in this group', sc_err_no_links: 'Links are off in this group', sc_err_no_reactions: 'Reactions are off in this group',
-      sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group',
+      sc_err_slow: 'Slow mode: you can write again in {n} s', sc_err_rate: 'Too fast. You can try again in {n} s', sc_err_banned_word: 'The message contains a word banned in this group', sc_err_banned_empty: 'The list has an entry that can’t be checked (only marks or invisible characters) — remove it',
       sc_err_not_all_added: 'Not everyone could be added', sc_err_title_taken: 'This name cannot be used', sc_site_admin: 'site admin', sc_err_store_full: 'Your database space is full (50 MB): delete old messages or drafts', sc_err_banned: 'This account was blocked by the site admin', sc_err_avatar_many: 'Too many saved avatars: the old ones are removed by themselves within an hour, then try again', sc_err_name_letters: 'Only these letters: Latin without special letters (as in English, Spanish, German), Cyrillic (Russian, Ukrainian, Belarusian), Hebrew, Arabic or Ethiopic; one alphabet per word. Digits, signs and emoji are fine', sc_err_write_budget: 'Too many saves today. Try again tomorrow', sc_err_add_friends: 'You can only add friends',
       sc_err_slow_m: 'Slow mode: you can write again in {n} min', sc_err_rate_m: 'Too fast. You can try again in {n} min',
       sc_err_group_full: 'A group can have up to 50 members', sc_err_user_banned: 'This user is banned from the group', sc_err_owner: 'Not possible with the group owner',

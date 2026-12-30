@@ -212,6 +212,75 @@ async function step(name, fn) {
     const r = await Promise.all([a, b, h]); no40P01(r.slice(0, 2));
     assert.ok(r[0].ok && r[1].ok, r[0].err + ' | ' + r[1].err);
   });
+  // уборка истёкших против правки, реакции и удаления: всё заранее в одном порядке — без 40P01 (круг 46, CO1).
+  // Третья сессия держит счётчик места одного из авторов: уборка встаёт посреди своих блокировок
+  const bg = (sql) => new Promise((res) => { const p = execFile('psql', base.concat(['-d', DB]), { env }, (err, out, errOut) => res({ ok: !err, out: String(out).trim(), err: String(errOut) })); p.stdin.end(sql); });
+  // счётчик места против факта (сообщения, реакции, профиль, свои чаты); служебные столбцы — байт-другой не в счёт
+  const driftOf = (us) => admin("select string_agg(q.user_id || '=' || q.n || '/' || f.s, ' ') from public.sc_quota q join (select u, sum(b) s from (select sender_id u, octet_length(to_jsonb(m)::text) b from public.messages m where sender_id is not null union all select user_id, octet_length(to_jsonb(r)::text) from public.reactions r union all select id, octet_length((to_jsonb(p) - 'pub_prefs')::text) from public.profiles p union all select owner_id, octet_length(to_jsonb(c)::text) from public.chats c where owner_id is not null) z group by u) f on f.u = q.user_id where q.kind = 'store' and q.user_id in (" + us.map(q).join(',') + ") and abs(q.n - f.s) > 16");   // служебные столбцы (время) не считаются при смене — байт-другой не в счё;
+  const exp = (g, who, body) => admin("insert into public.messages(chat_id, sender_id, body, expires_at) values (" + q(g) + ", " + q(who) + ", '" + body + "', now() - interval '5 minutes') returning id");
+  for (const kase of ['edit of a reply', 'react on a reply', 'delete of a reply', 'delete elsewhere']) await step('lock order: expired purge vs ' + kase + ' — no deadlock (CO1)', async () => {
+    const a = user(), b = user(), c = user(); friends(a, b); friends(a, c);
+    admin("delete from public.sc_rate; delete from public.messages where expires_at is not null");
+    const cg = await one(a, "select public.sc_create_group('purge', array[" + q(b) + ", " + q(c) + "]::uuid[])"), g = cg.out; assert.ok(g, cg.err);
+    let h, x, rid = null;
+    if (kase !== 'delete elsewhere') {
+      exp(g, a, 'Y'); exp(g, b, 'X'); const m2 = exp(g, a, 'M2');
+      rid = admin("insert into public.messages(chat_id, sender_id, body, reply_to) values (" + q(g) + ", " + q(b) + ", 'R', " + m2 + ") returning id");
+      h = hold("select 1 from public.sc_quota where user_id = " + q(b) + " and kind = 'store'"); await sleep(400);
+      x = bg('select public.sc_expired_purge(600)'); await sleep(600);
+      const act = kase === 'edit of a reply' ? one(b, "update public.messages set body = 'R edited' where id = " + rid)
+        : kase === 'react on a reply' ? one(a, "select public.sc_react(" + rid + ", '👍')") : one(b, "select public.sc_delete_message(" + rid + ")");
+      const r = await Promise.all([x, act, h]); no40P01(r.slice(0, 2));
+      assert.ok(r[0].ok && r[1].ok, r[0].err + ' | ' + r[1].err);
+      assert.strictEqual(r[0].out, '3');
+      assert.strictEqual(admin("select coalesce(reply_to::text, 'null') from public.messages where id = " + rid), 'null');
+    } else {
+      const cg2 = await one(a, "select public.sc_create_group('purge2', array[" + q(b) + "]::uuid[])"), g2 = cg2.out; assert.ok(g2, cg2.err);
+      const mp = (await one(b, "insert into public.messages(chat_id, body) values (" + q(g2) + ", 'Mprime') returning id")).out; assert.ok(mp);
+      assert.ok((await one(a, "select public.sc_react(" + mp + ", '👍')")).ok);
+      exp(g, a, 'Y'); exp(g, c, 'Z'); exp(g, b, 'X');
+      h = hold("select 1 from public.sc_quota where user_id = " + q(c) + " and kind = 'store'"); await sleep(400);
+      x = bg('select public.sc_expired_purge(600)'); await sleep(600);
+      const r = await Promise.all([x, one(b, "select public.sc_delete_message(" + mp + ")"), h]); no40P01(r.slice(0, 2));
+      assert.ok(r[0].ok && r[1].ok, r[0].err + ' | ' + r[1].err);
+      assert.strictEqual(r[0].out, '3');
+    }
+    // счётчик места после всего — как по факту (ничего не уплыло)
+    const drift = driftOf([a, b, c]);
+    assert.strictEqual(drift, '', 'store counter drifted: ' + drift);
+  });
+  // две уборки сразу: вторая сразу уходит (0), первая убирает всё (CO1)
+  await step('expired purge: two at once — the second returns 0 at once', async () => {
+    const a = user(), b = user(); friends(a, b);
+    admin("delete from public.sc_rate; delete from public.messages where expires_at is not null");
+    const g = (await one(a, "select public.sc_create_group('purge3', array[" + q(b) + "]::uuid[])")).out;
+    for (let i = 0; i < 5; i++) exp(g, i % 2 ? a : b, 'E' + i);
+    const h = hold("select 1 from public.sc_quota where user_id = " + q(a) + " and kind = 'store'"); await sleep(400);
+    const x = bg('select public.sc_expired_purge(600)'); await sleep(400);
+    const y = await bg('select public.sc_expired_purge(600)');
+    assert.strictEqual(y.out, '0', y.err);
+    const r = await Promise.all([x, h]); assert.strictEqual(r[0].out, '5', r[0].err);
+  });
+  // индексы под внешние ключи (CO2): группа на 20 тыс. сообщений удаляется в пределе 5 с, уборка 500 — быстро
+  await step('group with 20k messages (replies, reactions) deleted under the 5 s limit; purge of 500 is quick (CO2)', async () => {
+    const a = user(), b = user(); friends(a, b);
+    admin("delete from public.sc_rate; delete from public.messages where expires_at is not null");
+    const g = (await one(a, "select public.sc_create_group('big', array[" + q(b) + "]::uuid[])")).out;
+    admin("insert into public.messages(chat_id, sender_id, body) select " + q(g) + ", case when i % 2 = 0 then " + q(a) + "::uuid else " + q(b) + "::uuid end, 'm' || i from generate_series(1, 20000) i");
+    admin("update public.messages m set reply_to = x.p from (select id, lag(id) over (order by id) p from public.messages where chat_id = " + q(g) + ") x where x.id = m.id and x.p is not null and m.id % 3 = 0");
+    admin("insert into public.reactions(message_id, user_id, emoji) select id, " + q(b) + ", '👍' from public.messages where chat_id = " + q(g) + " and id % 5 = 0");
+    let t = Date.now();
+    const r = await one(a, "set statement_timeout = '5s'; select public.sc_group_delete(" + q(g) + ")");
+    assert.ok(r.ok, r.err); console.log('       group delete: ' + (Date.now() - t) + ' ms');
+    const g2 = (await one(a, "select public.sc_create_group('big2', array[" + q(b) + "]::uuid[])")).out;
+    admin("insert into public.messages(chat_id, sender_id, body) select " + q(g2) + ", " + q(a) + ", 'k' || i from generate_series(1, 20000) i");
+    admin("insert into public.messages(chat_id, sender_id, body, expires_at) select " + q(g2) + ", " + q(b) + ", 'e' || i, now() - interval '5 minutes' from generate_series(1, 500) i");
+    admin("update public.messages m set reply_to = x.e from (select k.id, (select e.id from public.messages e where e.chat_id = " + q(g2) + " and e.expires_at is not null order by e.id offset (k.id % 500) limit 1) e from public.messages k where k.chat_id = " + q(g2) + " and k.expires_at is null and k.id % 7 = 0) x where x.id = m.id");   // ответы на истёкшие
+    t = Date.now();
+    const y = await bg("set statement_timeout = '2s'; select public.sc_expired_purge(500)");
+    assert.strictEqual(y.out, '500', y.err); console.log('       purge of 500: ' + (Date.now() - t) + ' ms');
+    assert.strictEqual(driftOf([a, b]), '', 'store counter drifted');
+  });
   psql(['-d', 'postgres', '-c', 'drop database if exists ' + DB]);
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

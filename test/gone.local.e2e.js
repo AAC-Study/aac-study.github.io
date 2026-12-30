@@ -83,14 +83,14 @@ function group(owner, members) {
       await p.route('**/rest/v1/chats?*', cut);
       await open(g);
       const s = await screen();
-      assert.ok(s.kind === 'net' && s.retry && s.back && !s.composer, JSON.stringify(s));
+      assert.ok(s.kind === 'net' && s.retry && s.back && !s.composer && /связ/.test(s.text) && !/занят/.test(s.text), JSON.stringify(s));
       await p.unroute('**/rest/v1/chats?*', cut);
       await p.click('.sc-chat__err [data-act=retry]');
       await p.waitForSelector('textarea.sc-input', { timeout: 10000 });
       assert.ok(!(await screen()).kind, 'retry opened the chat');
     });
     // «занято» после всех повторов и сбой сервера — тоже временное: «Попробовать снова», а не «чат не открыть» (CN5)
-    for (const [st, body] of [[429, { code: 'PT429', message: 'busy', hint: 'busy' }], [503, { message: 'upstream' }], [500, { code: '57014', message: 'canceling statement due to statement timeout' }]]) {
+    for (const [st, body] of [[429, { code: 'PT429', message: 'busy', hint: 'busy' }], [503, { message: 'upstream' }], [500, { code: '57014', message: 'canceling statement due to statement timeout' }], [520, { message: 'origin error' }]]) {
       await step(st + ' while opening: the «try again» screen', async () => {
         const g = group(O.id, [M.id]);
         const bad = (x) => x.fulfill({ status: st, contentType: 'application/json', body: JSON.stringify(body) });
@@ -99,6 +99,7 @@ function group(owner, members) {
         await p.waitForSelector('.sc-chat__err', { timeout: 20000 });
         const s = await screen();
         assert.ok(s.kind === 'net' && s.retry && s.back, JSON.stringify(s));
+        assert.ok(/Сервер сейчас занят/.test(s.text) && !/связ/.test(s.text), 'server trouble is not «no internet»: ' + s.text);
         await p.unroute('**/rest/v1/chats?*', bad);
         await p.click('.sc-chat__err [data-act=retry]');
         await p.waitForSelector('textarea.sc-input', { timeout: 10000 });

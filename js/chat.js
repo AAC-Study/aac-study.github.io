@@ -670,12 +670,15 @@
       // повтор не проверяем заранее: оно могло уже сохраниться, а медленный режим тогда отсчитан от него (CQ1)
       var pre = !sp.cid && Social.sendCheck(S.chat, S.myId, 'text', txt, null, S.chat.ctx);
       if (pre) { onSendErr(Social.normErr({ code: pre.code, n: pre.n, message: pre.code })); if (pre.code === 'sc_err_slow') startCooldown(pre.n); return; }
-      // ответ (строка над полем) остаётся до «отправлено»: при неудаче повтор — то же сообщение с тем же ответом (CN1)
-      ta.value = ''; autosize(); syncSend();
+      // ответ уходит вместе с этим сообщением (он в sp): следующее, пока это в пути, — уже не ответ (CP1).
+      // Не ушло — текст и строка ответа возвращаются, повтор — то же сообщение с тем же ответом (CN1)
+      var rm = S.reply;
+      ta.value = ''; if (rm) clearCtx(); autosize(); syncSend();
       S.again = null;
-      Social.send(S.id, sp).then(function (m) { if ((S.reply ? S.reply.id : null) === reply && !S.edit) clearCtx(); afterSent(m); }, function (e) {
+      Social.send(S.id, sp).then(afterSent, function (e) {
         S.again = sp;
         if (!ta.value) { ta.value = txt; autosize(); syncSend(); }
+        if (rm && S.id === sp.chat && ta.value === txt && !S.reply && !S.edit) setReply(rm, true);
         onSendErr(e);
       });
       if (!coarse) ta.focus();
@@ -684,13 +687,13 @@
       var a = S.again;
       return a && a.chat === S.id && a.kind === kind && a.body === body && (a.reply_to || null) === reply ? a : null;
     }
-    function setReply(m) {
+    function setReply(m, quiet) {
       S.edit = null; S.reply = m;
       ctxBar.hidden = false; ctxBar.innerHTML = '';
       ctxBar.appendChild(el('span', { class: 'sc-ctxbar__ic', html: ic('reply') }));
       ctxBar.appendChild(el('span', { class: 'sc-ctxbar__t' }, [el('b', null, t('sc_reply_to', { name: (S.users[m.sender_id] || {}).name || '…' })), el('bdi', { dir: 'auto' }, preview(m, S.users, null, false))]));
       ctxBar.appendChild(iconBtn('close', t('sc_cancel'), clearCtx, '', 'ctx-close'));
-      ta.focus();
+      if (!quiet) ta.focus();
     }
     function setEdit(m) {
       S.reply = null; S.edit = m;
@@ -752,8 +755,13 @@
           var reply = S.reply ? S.reply.id : null, sp = again('sticker', s, reply) || { kind: 'sticker', body: s, reply_to: reply, chat: S.id };   // тот же стикер после неудачи — то же сообщение (CQ1)
           var pre = !sp.cid && Social.sendCheck(S.chat, S.myId, 'sticker', s, null, S.chat.ctx);
           if (pre) { if (pre.code === 'sc_err_slow') startCooldown(pre.n); fail(Social.normErr({ code: pre.code, n: pre.n })); return; }
-          mm.close(); S.again = null;
-          Social.send(S.id, sp).then(function (msg) { clearCtx(); afterSent(msg); }, function (e) { S.again = sp; onSendErr(e); });
+          var rm = S.reply;   // как у текста: ответ уходит с этим стикером, при неудаче — возвращается (CP1)
+          mm.close(); S.again = null; if (rm) clearCtx();
+          Social.send(S.id, sp).then(afterSent, function (e) {
+            S.again = sp;
+            if (rm && S.id === sp.chat && !S.reply && !S.edit) setReply(rm, true);
+            onSendErr(e);
+          });
         } }, s);
       })) });
       mm.el.classList.add('sc-sheet-modal');
@@ -811,13 +819,13 @@
       if (!S.alive) return;
       e = Social.normErr(e);
       // временное (сеть, «занято» 429, сбой сервера 5xx) — экран «Попробовать снова», а не «чат не открыть» (CN5)
-      var net = e.code === 'err_network' || e.status === 429 || e.status >= 500 || (e.code === 'sc_err_generic' && !(e.status >= 400 && e.status < 500));
+      var busy = e.status === 429 || e.status >= 500, net = busy || e.code === 'err_network' || (e.code === 'sc_err_generic' && !(e.status >= 400 && e.status < 500));
       S.chat = null; S.ids = []; S.msgs = {}; S.hasMore = false;
       clearInterval(timer); clearTimeout(readTimer); clearTimeout(cdTimer); here(false);
       if (presW) { presW.stop(); presW = null; }
       headSlot.innerHTML = ''; pinSlot.hidden = true; jump.hidden = true; composer.hidden = true;
       list.innerHTML = '';
-      list.appendChild(el('div', { class: 'card empty sc-chat__err', 'data-gone': net ? 'net' : 'closed' }, [net ? t('err_network') : t('sc_chat_closed'),
+      list.appendChild(el('div', { class: 'card empty sc-chat__err', 'data-gone': net ? 'net' : 'closed' }, [busy && e.code !== 'err_network' ? t('sc_err_busy') : net ? t('err_network') : t('sc_chat_closed'),
         el('div', { style: 'margin-top:12px' }, [btn('', 'back', t('sc_back'), function () { App.go('/chats'); }, 'back'),
           net ? btn('', null, t('sc_retry'), function () { App.go(location.hash.slice(1)); }, 'retry') : null])]));
     }
@@ -1144,7 +1152,7 @@
       sc_sample_q: 'מתי המבחן? 🤔', sc_sample_a: 'ביום ראשון! בהצלחה 💪',
       sc_no_chats: 'עוד אין צ׳אטים', sc_no_chats_hint: 'הוסיפו חברים בדף ״אנשים״ ותתחילו לכתוב.', sc_no_messages: 'אין הודעות', sc_no_friends_chat: 'צריך קודם להוסיף חברים',
       sc_you: 'את/ה', sc_photo: 'תמונה', sc_file: 'קובץ', sc_sticker: 'מדבקה', sc_group_name: 'שם הקבוצה', sc_create: 'ליצור', sc_add: 'להוסיף',
-      sc_selected: 'נבחרו {n} (עד {max})', sc_back: 'חזרה', sc_chat_closed: 'אי אפשר לפתוח את הצ׳אט הזה: הקישור שגוי, הצ׳אט נמחק או שאת/ה כבר לא בו.', sc_err_sent: 'ההודעה כבר נשלחה.', sc_retry: 'לנסות שוב', sc_direct: 'צ׳אט אישי', sc_not_friends_now: 'כבר לא חברים', sc_members_n: '{n} משתתפים',
+      sc_selected: 'נבחרו {n} (עד {max})', sc_back: 'חזרה', sc_chat_closed: 'אי אפשר לפתוח את הצ׳אט הזה: הקישור שגוי, הצ׳אט נמחק או שאת/ה כבר לא בו.', sc_err_sent: 'ההודעה כבר נשלחה.', sc_retry: 'לנסות שוב', sc_err_busy: 'השרת עמוס כרגע. אפשר לנסות שוב', sc_direct: 'צ׳אט אישי', sc_not_friends_now: 'כבר לא חברים', sc_members_n: '{n} משתתפים',
       sc_only_admins_short: 'רק מנהלים כותבים', sc_group_settings: 'הגדרות קבוצה', sc_pinned_msg: 'הודעה מוצמדת', sc_to_bottom: 'למטה',
       sc_load_older: 'הודעות קודמות', sc_say_hi: 'עוד אין הודעות. תגידו שלום 👋', sc_new_messages: 'הודעות חדשות', sc_reply: 'להגיב', sc_reply_to: 'תגובה ל{name}',
       sc_deleted: 'ההודעה נמחקה', sc_open_photo: 'לפתוח תמונה', sc_edited: 'נערך', sc_read: 'נקרא', sc_sent: 'נשלח', sc_msg_actions: 'פעולות להודעה',
@@ -1176,7 +1184,7 @@
       sc_sample_q: 'Когда контрольная? 🤔', sc_sample_a: 'В воскресенье! Удачи 💪',
       sc_no_chats: 'Чатов пока нет', sc_no_chats_hint: 'Добавь друзей на странице «Люди» и начни переписку.', sc_no_messages: 'Нет сообщений', sc_no_friends_chat: 'Сначала добавь друзей',
       sc_you: 'Ты', sc_photo: 'Фото', sc_file: 'Файл', sc_sticker: 'Стикер', sc_group_name: 'Название группы', sc_create: 'Создать', sc_add: 'Добавить',
-      sc_selected: 'Выбрано {n} (до {max})', sc_back: 'Назад', sc_chat_closed: 'Этот чат не открыть: ссылка неверная, чат удалён или тебя в нём больше нет.', sc_err_sent: 'Это сообщение уже отправлено.', sc_retry: 'Попробовать снова', sc_direct: 'Личный чат', sc_not_friends_now: 'Больше не друзья', sc_members_n: 'Участников: {n}',
+      sc_selected: 'Выбрано {n} (до {max})', sc_back: 'Назад', sc_chat_closed: 'Этот чат не открыть: ссылка неверная, чат удалён или тебя в нём больше нет.', sc_err_sent: 'Это сообщение уже отправлено.', sc_retry: 'Попробовать снова', sc_err_busy: 'Сервер сейчас занят. Попробуй ещё раз', sc_direct: 'Личный чат', sc_not_friends_now: 'Больше не друзья', sc_members_n: 'Участников: {n}',
       sc_only_admins_short: 'пишут только админы', sc_group_settings: 'Настройки группы', sc_pinned_msg: 'Закреплённое сообщение', sc_to_bottom: 'Вниз',
       sc_load_older: 'Предыдущие сообщения', sc_say_hi: 'Сообщений пока нет. Поздоровайся 👋', sc_new_messages: 'Новые сообщения', sc_reply: 'Ответить', sc_reply_to: 'Ответ для {name}',
       sc_deleted: 'Сообщение удалено', sc_open_photo: 'Открыть фото', sc_edited: 'изм.', sc_read: 'Прочитано', sc_sent: 'Отправлено', sc_msg_actions: 'Действия с сообщением',
@@ -1208,7 +1216,7 @@
       sc_sample_q: 'When is the test? 🤔', sc_sample_a: 'On Sunday! Good luck 💪',
       sc_no_chats: 'No chats yet', sc_no_chats_hint: 'Add friends on the People page and start chatting.', sc_no_messages: 'No messages', sc_no_friends_chat: 'Add some friends first',
       sc_you: 'You', sc_photo: 'Photo', sc_file: 'File', sc_sticker: 'Sticker', sc_group_name: 'Group name', sc_create: 'Create', sc_add: 'Add',
-      sc_selected: '{n} selected (up to {max})', sc_back: 'Back', sc_chat_closed: 'This chat can’t be opened: the link is wrong, the chat was deleted or you are no longer in it.', sc_err_sent: 'This message was already sent.', sc_retry: 'Try again', sc_direct: 'Direct chat', sc_not_friends_now: 'Not friends anymore', sc_members_n: '{n} members',
+      sc_selected: '{n} selected (up to {max})', sc_back: 'Back', sc_chat_closed: 'This chat can’t be opened: the link is wrong, the chat was deleted or you are no longer in it.', sc_err_sent: 'This message was already sent.', sc_retry: 'Try again', sc_err_busy: 'The server is busy right now. Please try again', sc_direct: 'Direct chat', sc_not_friends_now: 'Not friends anymore', sc_members_n: '{n} members',
       sc_only_admins_short: 'only admins write', sc_group_settings: 'Group settings', sc_pinned_msg: 'Pinned message', sc_to_bottom: 'Down',
       sc_load_older: 'Earlier messages', sc_say_hi: 'No messages yet. Say hi 👋', sc_new_messages: 'New messages', sc_reply: 'Reply', sc_reply_to: 'Reply to {name}',
       sc_deleted: 'Message deleted', sc_open_photo: 'Open photo', sc_edited: 'edited', sc_read: 'Read', sc_sent: 'Sent', sc_msg_actions: 'Message actions',

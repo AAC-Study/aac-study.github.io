@@ -295,7 +295,8 @@
   }
   function renderAuth(mode, opts) {
     opts = opts || {};
-    var app = $('#app');
+    var app = $('#app'), was = $('#f-email', app);
+    was = was ? was.value : '';   // экран входа рисуется заново (причина выхода, язык) — введённая почта остаётся
     app.innerHTML = '';
     document.title = t('app_name');
     var errBox = el('div', { class: 'form-error', role: 'alert', style: 'display:none' });
@@ -314,7 +315,8 @@
       return el('label', { class: 'field', for: id }, [el('span', { class: 'field__label' }, label), wrap,
         extra && extra.hint ? el('span', { class: 'field__hint' }, extra.hint) : null]);
     }
-    var okBox = opts.note ? el('div', { class: 'form-ok', role: 'status' }, t(opts.note)) : null;
+    // почему вышли — нейтральной плашкой, как заметки входа; «готово» (регистрация) — зелёной
+    var okBox = opts.note ? el('div', { class: /^auth_(out_|revoked$|expired$)/.test(opts.note) ? 'form-note' : 'form-ok', role: 'status' }, t(opts.note)) : null;
     var form = el('form', { novalidate: true }, [
       okBox,
       errBox,
@@ -336,6 +338,7 @@
       e.preventDefault();
       if (busy) return;
       errBox.style.display = 'none';
+      if (okBox) okBox.style.display = 'none';   // заметка не стоит рядом с красной ошибкой
       if (cfKey() && !cf.token) { showErr(t('err_captcha_wait')); return; }
       var v = function (id) { var n = $('#' + id); return n ? n.value : ''; };
       var cap = cf.token;
@@ -409,7 +412,7 @@
       el('div', { class: 'auth__bg' }, [el('div', { class: 'blob blob--1' }), el('div', { class: 'blob blob--2' }), el('div', { class: 'blob blob--3' })]),
       card
     ]));
-    var pre = opts.email || (!isReg && Store.loginEmail) || '';
+    var pre = opts.email || (!isReg && Store.loginEmail) || was || '';
     if (pre && $('#f-email', card)) { $('#f-email', card).value = pre; Store.loginEmail = null; }
     var first = pre ? $('#f-pass', card) : $('input', card); if (first && window.innerWidth > 860) first.focus();
   }

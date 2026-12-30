@@ -2255,13 +2255,13 @@ step('round 44: a new or changed name — only letters, space, hyphen, apostroph
   as(other, "update public.profiles set name = 'Чужой' where id = " + q(u));
   assert.strictEqual(admin("select name from public.profiles where id = " + q(u)), 'Ева', 'another user cannot rename me');
 });
-step('round 45: names — at least one letter, at most 2 vowel marks per letter, no cantillation (CM6/CN8); the sign-up name comes back once without the rename limit (CN7)', function () {
+step('round 45: names — at least one letter, few vowel marks per letter (Hebrew 3, Arabic 2 — round 46), no cantillation (CM6/CN8); the sign-up name comes back once without the rename limit (CN7)', function () {
   const u = newUser('Signup Nm');
   const set = (n) => as(u, "update public.profiles set name = '" + n.replace(/'/g, "''") + "' where id = auth.uid()");
   admin("delete from public.sc_rate where user_id = " + q(u));
   for (const n of ['Анна Ковалёва', 'דָּנָה', 'מֹשֶׁה', 'مُحَمَّد', 'Jean-Luc O\'Neil', 'ሰላም', 'Zoë'])
     { admin("delete from public.sc_rate where user_id = " + q(u)); const r = set(n); assert.ok(r.ok, 'allowed: ' + n + ' ' + (r.err || '')); }
-  for (const n of ['’', '׳', '’ ’', ' - ', 'ד\u05b8\u05b8\u05b8נה', 'ד\u0591נה', 'א\u05a5', 'م\u064f\u064f\u064fحمد'])
+  for (const n of ['’', '׳', '’ ’', ' - ', 'ד\u05b8\u05b8\u05b8\u05b8נה', 'ד\u0591נה', 'א\u05a5', 'م\u064f\u064f\u064fحمد'])
     { const r = set(n); assert.ok(/sc_err_name_letters/.test(r.err || ''), 'refused: ' + JSON.stringify(n) + ' ' + (r.err || 'allowed')); }
   // имя из регистрации: «вернуть» один раз — без счёта смен; потом — как обычная смена
   admin("update public.profiles set name = 'User abcd' where id = " + q(u));
@@ -2352,6 +2352,38 @@ step('round 44: restore a friend — not after the other declined or blocked; re
   assert.strictEqual(unread(y, x), '1');
   assert.strictEqual(ok(x, rpc('sc_friend_restore', q(y))), 'friend');
   assert.strictEqual(reqs(x, y) + unread(y, x), '00');
+});
+step('round 46: tatweel is no letter, full Hebrew pointing allowed (CO3/CO4); unfoldable banned entries refused (CP2); counters of deleted accounts go (extra)', function () {
+  const u = newUser('Ro u'), set = (n) => { admin("delete from public.sc_rate where user_id = " + q(u)); return as(u, "update public.profiles set name = " + q(n) + " where id = " + q(u)); };
+  // יִשָּׂשכָר: шин + камац + дагеш + син (3); с метегом — 4; арабский — до 2; татвиль — только после буквы
+  for (const n of ['יִשָּׂשכָר', 'שָּֽׂ', 'מֹשֶׁה', 'مـحمد', 'مُحَمَّد']) { const r = set(n); assert.ok(r.ok, n + ': ' + r.err); }
+  for (const n of ['ـــ', 'ـمحمد', 'شَّّ', '\u05e9\u05b8\u05bc\u05b0\u05c2', 'א\u0591', 'ab\u05b0']) { const r = set(n); assert.ok(!r.ok && /sc_err_name_letters/.test(r.err), n + ': ' + (r.err || 'allowed')); }
+  assert.strictEqual(admin("select public.name_key('مـحمد') = public.name_key('محمد') and public.name_look('مـحمد') = public.name_look('محمد')"), 't', 'tatweel folded');
+  // запись, от которой «на вид» ничего не остаётся: не сохраняется, список не меняется
+  const o = newUser('Ro o'), m = newUser('Ro m'); befriend(o, m);
+  admin("delete from public.sc_rate where user_id = " + q(o));
+  const g = ok(o, rpc('sc_create_group', "'Ro bw', array[" + q(m) + "]::uuid[]"));
+  ok(o, rpc('sc_group_update', q(g) + ", " + q(JSON.stringify({ banned_words: ['bad'] }))));
+  for (const w of ['\u06de', '\u0301\u0301', '\ufe0f', 'ok \u06de']) {
+    const r = as(o, "select public.sc_group_update(" + q(g) + ", " + q(JSON.stringify({ banned_words: ['bad', w] })) + ")");
+    if (w === 'ok \u06de') { assert.ok(r.ok, r.err); continue; }   // что-то осталось — запись рабочая
+    assert.ok(!r.ok && /sc_err_banned_empty/.test(r.err), JSON.stringify(w) + ': ' + (r.err || 'saved'));
+    assert.strictEqual(admin("select banned_words::text from public.chats where id = " + q(g)), '{bad}');
+  }
+  // сайт проверяет так же (тот же код, что и в группе на сайте)
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'js', 'social.js'), 'utf8'), e0 = src.indexOf('function emptyWord');
+  const S = { emptyWord: new Function('var LINK_RE = /x^/;\n' + src.slice(src.indexOf('/* ban-rule'), src.indexOf('\n', e0)) + '\nreturn emptyWord;')() };
+  assert.ok(S.emptyWord(['bad', '\u06de']) && S.emptyWord(['\u0301']) && !S.emptyWord(['bad', 'ok \u06de']), 'site pre-check');
+  // удалили аккаунт — его счётчики тоже (в конце транзакции: каскад ещё пишет в sc_quota)
+  const d = newUser('Ro d');
+  admin("insert into public.sc_quota(user_id, kind, n) values (" + q(d) + ", 'msg_bytes', 5) on conflict do nothing");
+  admin("delete from auth.users where id = " + q(d));
+  assert.strictEqual(admin("select count(*) from public.sc_quota where user_id = " + q(d)), '0');
+  assert.strictEqual(admin("select count(*) from public.sc_quota where user_id = '00000000-0000-0000-0000-000000000000'") !== '', true);
+  // старые отметки пушей уходит уборка; «урок» — навсегда
+  admin("insert into public.push_log(key, at) values ('m:r46', now() - interval '31 days'), ('l:r46', now() - interval '400 days'), ('n:r46', now()) on conflict (key) do update set at = excluded.at");
+  admin("select public.sc_expired_purge(1)");
+  assert.strictEqual(admin("select string_agg(key, ',' order by key) from public.push_log where key like '%:r46'"), 'l:r46,n:r46');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");

@@ -42,8 +42,13 @@ const TXT = { pass: 'Вход завершён: пароль сменили. В�
       await p.goto(SITE + '#/people'); await p.reload();
       await p.waitForSelector('#f-email', { timeout: 15000 });
       await p.waitForTimeout(4000);   // не тост на 3 с: строка над входом остаётся
-      const toasts = await p.locator('.form-ok').allInnerTexts();
+      const toasts = await p.locator('.form-note').allInnerTexts();
       assert.ok(toasts.indexOf(TXT[cause]) >= 0, JSON.stringify(toasts));
+      assert.strictEqual(await p.locator('.form-ok').count(), 0, 'reason shown as a green «done» note');
+      assert.strictEqual(await p.inputValue('#f-email'), u.email, 'email not kept after the forced sign-out');
+      // неверный пароль: красная ошибка — без заметки рядом
+      await p.fill('#f-pass', 'wrong-pass-1'); await p.click('form button[type=submit]'); await p.waitForSelector('.form-error:visible', { timeout: 15000 });
+      assert.strictEqual(await p.locator('.form-note:visible').count(), 0, 'note shown together with the red error');
       Object.keys(TXT).filter((k) => k !== cause).forEach((k) => assert.ok(toasts.indexOf(TXT[k]) < 0, 'other reason shown: ' + k));
       await ctx.close();
     });

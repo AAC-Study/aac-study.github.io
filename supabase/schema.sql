@@ -83,6 +83,18 @@ begin
   insert into public.sc_quota(user_id, kind) values (p_user, p_kind) on conflict do nothing;
   perform 1 from public.sc_quota where user_id = p_user and kind = p_kind for update;
 end $$;
+-- аккаунт удалён — его счётчики тоже (оставались от удалённых). В конце транзакции: каскад удаления сам ещё пишет сюда.
+-- Внешний ключ нельзя: у гостей общий нулевой id
+create or replace function public.sc_quota_gone() returns trigger
+language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  delete from public.sc_quota where user_id = old.id;
+  return null;
+end $$;
+revoke execute on function public.sc_quota_gone() from public, anon, authenticated;
+drop trigger if exists sc_quota_gone on auth.users;
+create constraint trigger sc_quota_gone after delete on auth.users deferrable initially deferred for each row execute function public.sc_quota_gone();
+delete from public.sc_quota q where q.user_id <> '00000000-0000-0000-0000-000000000000' and not exists(select 1 from auth.users u where u.id = q.user_id);
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -110,7 +122,7 @@ grant update (name, avatar_url, frame, prefs) on public.profiles to authenticate
 create or replace function public.name_key(p text) returns text
 language sql immutable set search_path = public, pg_temp as $$
   select translate(lower(regexp_replace(normalize(coalesce(p, ''), NFKD),
-    '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u0300-\u036F\u0483-\u0489\u0591-\u05C7\u0600-\u0605\u0610-\u061C\u064B-\u065F\u0670\u06D6-\u06ED\u070F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u1AB0-\u1AFF\u1DC0-\u1DFF\u2000-\u200F\u2028-\u202F\u205F-\u206F\u20D0-\u20FF\u2800\u3000\u3164\uFE00-\uFE0F\uFE20-\uFE2F\uFEFF\uFFA0\uFFF0-\uFFFB\U000110BD\U000110CD\U0001BCA0-\U0001BCA3\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]+', '', 'g')),
+    '[\s\u0001-\u001F\u007F-\u00A0\u00AD\u0300-\u036F\u0483-\u0489\u0591-\u05C7\u0600-\u0605\u0610-\u061C\u0640\u064B-\u065F\u0670\u06D6-\u06ED\u070F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u1AB0-\u1AFF\u1DC0-\u1DFF\u2000-\u200F\u2028-\u202F\u205F-\u206F\u20D0-\u20FF\u2800\u3000\u3164\uFE00-\uFE0F\uFE20-\uFE2F\uFEFF\uFFA0\uFFF0-\uFFFB\U000110BD\U000110CD\U0001BCA0-\U0001BCA3\U0001D173-\U0001D17A\U000E0000-\U000E0FFF]+', '', 'g')),
     'авекмнорстухѕіјԁԛԝүһӏɡοανρτικχυεβսօոհπ', 'abekmhopctyxsijdqwyhlgoavptikxuebuonhп');
 $$;
 -- письмо справа налево «переворачивает» имя на экране («отчёт<RLO>fdp.exe» выглядит как «отчётexe.pdf»): одна проверка для всего,
@@ -150,10 +162,16 @@ $$;
 -- эмодзи и невидимые — нет (круг 44, K21). Сохранённые имена не трогаем, названия групп — по name_script_ok
 create or replace function public.name_chars_ok(p text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
-  -- буква, после неё не больше 2 огласовок (никуд, харакат); знаки кантилляции (U+0591–05AF) — нет; хотя бы одна буква (круг 45, CM6/CN8)
-  with r as (select '[A-Za-zÀ-ÖØ-öø-ÿЁЄІЇЎА-яёєіїўҐґא-תׯ-ײؠ-يٮٯٱ-ۓەሀ-ፚ]'::text l, '[\u05b0-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u064b-\u065f\u0670\u135d-\u135f]'::text mk,
+  -- буква и её огласовки; знаки кантилляции (U+0591–05AF) — нет; хотя бы одна буква (круг 45, CM6/CN8)
+  -- иврит: до 3 огласовок на букву, 4 — если одна из них метег (יִשָּׂשכָר); арабский — до 2; татвиль — только после арабской буквы и не буква (CO3/CO4)
+  with r as (select '\u05D0-\u05EA\u05EF-\u05F2'::text h, '\u05B0-\u05BC\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7'::text hp,
+                    '\u0620-\u063F\u0641-\u064A\u066E\u066F\u0671-\u06D3\u06D5'::text a, '\u064B-\u065F\u0670'::text am,
+                    'A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u00FF\u0401\u0404\u0406\u0407\u040E\u0410-\u044F\u0451\u0454\u0456\u0457\u045E\u0490\u0491\u1200-\u135A'::text o,
                     normalize(coalesce(p, ''), NFC) t)
-  select public.name_script_ok(p) and r.t ~ ('^(' || r.l || r.mk || '{0,2}|[ ''’׳-])*$') and r.t ~ r.l from r;
+  select public.name_script_ok(p)
+     and r.t ~ ('^([' || r.h || '][' || r.hp || '\u05BD]{0,4}|[' || r.a || '][' || r.am || ']{0,2}(\u0640[' || r.am || ']{0,2})*|['
+                || r.o || '][\u135D-\u135F]{0,2}|[ ''’׳-])*$')
+     and r.t !~ ('[' || r.hp || ']{4}') and r.t ~ ('[' || r.h || r.a || r.o || ']') from r;
 $$;
 -- похоже на имя админа сайта (не своё): для ника и для названия группы (круг 28, BC4)
 create or replace function public.name_admin_like(p text, p_self uuid) returns boolean
@@ -411,6 +429,7 @@ create table if not exists public.issues (
   resolved boolean not null default false,
   created_at timestamptz not null default now()
 );
+create index if not exists issues_user on public.issues(user_id) where user_id is not null;   -- удаление аккаунта и «мои сообщения» без полного прохода (CO2)
 alter table public.issues enable row level security;
 drop policy if exists "issues: anyone signed in can report" on public.issues;
 create policy "issues: anyone signed in can report" on public.issues for insert to authenticated with check (user_id = auth.uid());
@@ -595,6 +614,7 @@ create table if not exists public.push_subs (
   ua text,
   created_at timestamptz not null default now()
 );
+create index if not exists push_subs_user on public.push_subs(user_id);   -- CO2
 alter table public.push_subs enable row level security;
 drop policy if exists "push: own insert" on public.push_subs;
 create policy "push: own insert" on public.push_subs for insert to authenticated with check (user_id = auth.uid());

@@ -554,6 +554,16 @@ create table if not exists public.reactions (
   created_at timestamptz not null default now(),
   primary key (message_id, user_id)       -- одна реакция от человека на сообщение
 );
+-- индексы под внешние ключи (CO2): без них удаление сообщения, группы или аккаунта проходило всю таблицу на каждую строку
+-- (группа на 20 тыс. сообщений не укладывалась в 5 с)
+create index if not exists messages_reply_to on public.messages(reply_to) where reply_to is not null;
+create index if not exists reactions_user on public.reactions(user_id);
+create index if not exists chats_owner on public.chats(owner_id) where owner_id is not null;
+create index if not exists chat_bans_user on public.chat_bans(user_id);
+create index if not exists chat_restrictions_user on public.chat_restrictions(user_id);
+create index if not exists chat_sent_user on public.chat_sent(user_id);
+create index if not exists user_marks_target on public.user_marks(target_id);
+create index if not exists sc_notifications_actor on public.sc_notifications(actor_id) where actor_id is not null;
 
 alter table public.chats enable row level security;
 alter table public.chat_members enable row level security;
@@ -1397,7 +1407,18 @@ begin
       where m.chat_id = p_chat and m.user_id = me and m.role = 'owner' and c.kind = 'group') then
     raise exception 'sc_err_no_rights';
   end if;
+  -- место — одним вычитанием на человека (по user_id), а не строкой счётчика на каждое сообщение и реакцию:
+  -- 20 тыс. сообщений правили одну строку 20 тыс. раз и не укладывались в 5 с (CO2)
+  perform 1 from public.chats where id = p_chat for update;
+  perform 1 from public.sc_quota q where q.kind = 'store' and q.user_id in (select sender_id from public.messages where chat_id = p_chat
+      union select r.user_id from public.reactions r join public.messages m on m.id = r.message_id where m.chat_id = p_chat) order by q.user_id for update;
+  update public.sc_quota q set n = greatest(0, q.n - x.b) from (select u, sum(b) b from (
+      select m.sender_id u, octet_length(to_jsonb(m)::text) b from public.messages m where m.chat_id = p_chat and m.sender_id is not null
+      union all select r.user_id, octet_length(to_jsonb(r)::text) from public.reactions r join public.messages m on m.id = r.message_id where m.chat_id = p_chat) z group by u) x
+    where q.user_id = x.u and q.kind = 'store';
+  perform set_config('sc.bulk', '1', true);
   delete from public.chats where id = p_chat;
+  perform set_config('sc.bulk', '', true);
 end $$;
 
 -- изменение группы: название/описание/фон — право «информация», остальное — право «бан/ограничения»
@@ -1464,6 +1485,8 @@ begin
       select left(btrim(x), 40) v, min(o) o
         from jsonb_array_elements_text(case when jsonb_typeof(p_patch->'banned_words') = 'array' then p_patch->'banned_words' else '[]' end) with ordinality t(x, o)
        where btrim(x) <> '' group by 1 order by 2 limit 200) a;
+    -- запись, от которой после «на вид» ничего не остаётся (۞, одни огласовки), никогда не сработала бы — не сохраняем (CP2)
+    if exists(select 1 from unnest(w) x where public.sc_ban_entries(array[x]) = '{}') then raise exception 'sc_err_banned_empty'; end if;
   end if;
   update public.chats set
     title = case when p_patch ? 'title' then btrim(p_patch->>'title') else title end,
@@ -1521,6 +1544,12 @@ begin
   perform 1 from public.chats where id = mm.chat_id for no key update;
   if mm.kind = 'system' and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
   if mm.sender_id is distinct from me and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
+  -- лимиты — по user_id, как у уборки (CO1): автор, поставившие реакции, владелец чата (снимется закреп), свой дневной
+  perform 1 from public.sc_quota q where (q.kind = 'store' and q.user_id in (select mm.sender_id
+      union select user_id from public.reactions where message_id = p_msg
+      union select owner_id from public.chats where id = mm.chat_id and pinned_msg_id = p_msg))
+      or (q.kind = 'write_day' and q.user_id = me)
+    order by q.user_id, q.kind for update;
   perform set_config('sc.internal', '1', true);
   update public.messages set deleted = true, body = null, media_path = null, file_name = null, file_size = null, updated_at = now()
     where id = p_msg;
@@ -1688,17 +1717,39 @@ grant execute on function public.sc_orphan_files(int) to service_role;
 -- Реакции уходят каскадом, закреп с такого сообщения снимаем; файлы потом уберёт sc_orphan_files
 create or replace function public.sc_expired_purge(p_limit int default 500) returns int
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare n int; ids bigint[];
+declare n int; ids bigint[]; rs bigint[];
 begin
-  -- порядок как везде: строки сообщений → строки чатов → лимиты (CM2); занятые сейчас — в следующий раз
+  -- две уборки сразу не идут: ответы на истёкшие запирались бы накрест
+  if not pg_try_advisory_xact_lock(hashtext('sc_expired_purge')) then return 0; end if;
+  -- отметки пушей старше 30 дней больше ничего не решают (окна — минуты, часы, день); «урок» — навсегда
+  delete from public.push_log where at < now() - interval '30 days' and key !~ '^l:';
+  -- порядок как везде (CM2), всё заранее, до удаления (CO1): истёкшие сообщения (занятые — в следующий раз) → ответы
+  -- на них по id → чаты по id → лимиты по user_id. Иначе удаление запирало ответы и sc_quota многих людей в порядке данных
   select array_agg(id) into ids from (select m.id from public.messages m
       where m.expires_at is not null and m.expires_at < now() - interval '1 minute'
-      order by m.expires_at limit least(greatest(coalesce(p_limit, 500), 1), 2000) for no key update skip locked) s;
+      order by m.expires_at limit least(greatest(coalesce(p_limit, 500), 1), 2000) for update skip locked) s;
   if ids is null then return 0; end if;
-  perform 1 from public.chats where id in (select chat_id from public.messages where id = any(ids)) order by id for no key update;
+  select coalesce(array_agg(id), '{}') into rs from (select r.id from public.messages r
+      where r.reply_to = any(ids) and r.id <> all(ids) order by r.id for no key update) s;
+  perform 1 from public.chats where id in (select chat_id from public.messages where id = any(ids) or id = any(rs)) order by id for no key update;
+  perform 1 from public.sc_quota q where q.kind = 'store' and q.user_id in (
+      select sender_id from public.messages where id = any(ids) or id = any(rs)
+      union select user_id from public.reactions where message_id = any(ids)
+      union select owner_id from public.chats where pinned_msg_id = any(ids))
+    order by q.user_id for update;
+  -- место — одним вычитанием на человека, как у удаления группы (CO2); у ответов — только разница от reply_to = null
+  update public.sc_quota q set n = greatest(0, q.n - x.b) from (select u, sum(b) b from (
+      select m.sender_id u, octet_length(to_jsonb(m)::text) b from public.messages m where m.id = any(ids) and m.sender_id is not null
+      union all select r.user_id, octet_length(to_jsonb(r)::text) from public.reactions r where r.message_id = any(ids)
+      union all select r.sender_id, octet_length(to_jsonb(r)::text) - octet_length(jsonb_set(to_jsonb(r), '{reply_to}', 'null')::text)
+        from public.messages r where r.id = any(rs) and r.sender_id is not null) z group by u) x
+    where q.user_id = x.u and q.kind = 'store';
+  perform set_config('sc.bulk', '1', true);
+  update public.messages set reply_to = null where id = any(rs);
   with d as (delete from public.messages where id = any(ids) returning id, chat_id),
     u as (update public.chats c set pinned_msg_id = null from d where c.id = d.chat_id and c.pinned_msg_id = d.id returning 1)
   select count(*) into n from d;
+  perform set_config('sc.bulk', '', true);
   return n;
 end $$;
 revoke execute on function public.sc_expired_purge(int) from public, anon, authenticated;
@@ -2036,6 +2087,8 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare col text := tg_argv[0]; un uuid; uo uuid; bn bigint := 0; bo bigint := 0; me uuid := auth.uid(); sup boolean;
   sys text[] := array['pub_prefs', 'last_msg_at', 'last_seen', 'xp', 'banned', 'confirmed', 'role'];
 begin
+  -- удаление группы и уборка истёкших уже вычли место сообщений и реакций разом (sc_group_delete, sc_expired_purge, CO2)
+  if tg_op <> 'INSERT' and tg_table_name in ('messages', 'reactions') and current_setting('sc.bulk', true) = '1' then return null; end if;
   if tg_op = 'UPDATE' and (to_jsonb(new) - sys) = (to_jsonb(old) - sys) then return null; end if;   -- только служебное
   if tg_op <> 'DELETE' then un := public.sc_try_uuid(to_jsonb(new)->>col); bn := octet_length((to_jsonb(new) - 'pub_prefs')::text); end if;
   if tg_op <> 'INSERT' then uo := public.sc_try_uuid(to_jsonb(old)->>col); bo := octet_length((to_jsonb(old) - 'pub_prefs')::text); end if;

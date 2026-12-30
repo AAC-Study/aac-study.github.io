@@ -64,6 +64,8 @@ const R = 'set session_replication_role = replica; ';
       assert.ok(codes.every((c) => c === 200), JSON.stringify(codes));
       const to = sql("select string_agg(r.rolname || '=' || array_to_string(s.setconfig, ';'), ',' order by r.rolname) from pg_db_role_setting s join pg_roles r on r.oid = s.setrole where r.rolname in ('anon', 'authenticated')");
       assert.ok(/anon=[^,]*statement_timeout=3s/.test(to) && /authenticated=[^,]*statement_timeout=8s/.test(to), to);
+      // проверка не удалена, а пустая: PostgREST до перечитывания настроек ещё зовёт её (круг 46, CO5)
+      assert.strictEqual(sql("select count(*) from pg_proc where oid = 'public.api_pre_request()'::regprocedure and prosrc ~ '^ *begin return; end *$'"), '1');
     });
     else console.log('  (new database: the request guard is on — 429 check skipped)');
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));

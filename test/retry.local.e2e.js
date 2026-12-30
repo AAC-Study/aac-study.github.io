@@ -35,10 +35,11 @@ async function mk(tag) {
     await ctx.route(/^(?!http:\/\/127\.0\.0\.1)/, (x) => x.abort());
     await ctx.route('**/js/config.js*', async (x) => { const res = await x.fetch(); return x.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
     // «потерять ответ»: следующую отправку сервер выполняет, а ответ до сайта не доходит; проверка «сохранилось ли» тоже обрывается
-    const L = { post: false, get: false };
+    const L = { post: false, get: false, slow: 0 };
     await ctx.route('**/rest/v1/messages*', async (x) => {
       const r = x.request();
       if (r.method() === 'POST' && L.post) { L.post = false; await x.fetch(); L.get = true; return x.abort('connectionreset'); }
+      if (r.method() === 'POST' && L.slow) { L.slow--; await new Promise((ok) => setTimeout(ok, 3000)); }
       if (r.method() === 'GET' && L.get && /client_id=eq\./.test(r.url())) { L.get = false; return x.abort('connectionreset'); }
       return x.continue();
     });
@@ -77,6 +78,15 @@ async function mk(tag) {
       assert.strictEqual(mine("body = 'kept reply'"), '1', 'one message');
       assert.strictEqual(mine("body = 'kept reply' and reply_to = " + A), '1', 'with the reply');
       assert.strictEqual(await bar(), false, 'bar gone after «sent»');
+    });
+    await step('slow send of a reply: the bar goes at once, the next message is not a reply (CP1)', async () => {
+      await p.click('.sc-msg[data-id="' + A + '"] .sc-bub'); await p.click('.sc-sheet [data-act=reply]'); await p.waitForSelector('.sc-ctxbar:not([hidden])');
+      await p.fill('textarea.sc-input', 'slow reply'); L.slow = 1; await p.keyboard.press('Enter'); await p.waitForTimeout(500);
+      assert.strictEqual(await p.evaluate(() => !!document.querySelector('.sc-ctxbar:not([hidden])')), false, 'reply bar still shown while sending');
+      await p.fill('textarea.sc-input', 'plain next'); await p.keyboard.press('Enter');
+      await noBad(); await p.waitForTimeout(3000);
+      assert.strictEqual(mine("body = 'slow reply' and reply_to = " + A), '1', 'the slow one is the reply');
+      assert.strictEqual(mine("body = 'plain next' and reply_to is null"), '1', 'the next one is not: ' + sql("select string_agg(body || ':' || coalesce(reply_to::text, '-'), ', ' order by id) from public.messages where chat_id = '" + g + "'"));
     });
     let one, two;
     await step('photo with caption «one», reply lost; caption changed to «two»: «two» is sent, with its own file', async () => {
