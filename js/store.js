@@ -175,11 +175,23 @@
     var refreshing = null;
 
     // вход ссылкой под другим аккаунтом: со старым — то же, что при выходе (вход отозвать, пуши сюда снять, ответы убрать, CA2)
+    // Ждём (не дольше 5 с): пока подписка браузера числится за старым, новому её не записать — «endpoint taken» (CD2)
     function leaveOld(x) {
-      if (!sess || !sess.user || !x || !x.user || sess.user.id === x.user.id) return;
-      var tok = sess.access_token;
+      if (!sess || !sess.user || !x || !x.user || sess.user.id === x.user.id) return Promise.resolve();
+      var old = sess;
       forgetAnswers(sess.user.id); done = {}; U.storage.set('sb_me_cache', null);
-      if (tok) dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); }).catch(function () {});
+      return Promise.race([revoke(old), new Promise(function (r) { setTimeout(r, 5000); })]);
+    }
+    // снять пуши этого браузера и отозвать вход s на сервере. Токен старше часа сначала обновляем (как expireAtStart),
+    // иначе push «remove» — 401, logout — 403, и вход со строкой push_subs оставались (CC1). Не обновился — пробуем как есть
+    function revoke(s) {
+      if (!s || !s.access_token) return Promise.resolve();
+      var fresh = s.expires_at * 1000 > Date.now() + 60000 ? Promise.resolve(s.access_token)
+        : http('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: s.refresh_token }, { auth: false })
+            .then(function (r) { return (r && r.access_token) || s.access_token; }, function () { return s.access_token; });
+      return fresh.then(function (tok) {
+        return dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); });
+      }).catch(function () {});
     }
     function saveSess(x) { if (!x && sess && sess.user) forgetAnswers(sess.user.id); sess = x; U.storage.set('sb_session', x); }
     function sessFrom(r) {
@@ -333,8 +345,9 @@
           if (setPass && asked.su && asked.name) Store.signupName = asked.name;   // имя, введённое здесь при регистрации (W4)
           else if (asked.sn) Store.signupNameIf = asked.sn;   // ссылку подтверждения открыл сканер почты: имя — после «Забыл пароль» (BD7)
           U.storage.set('rec_req', null);
-          leaveOld(linkSess); saveSess(linkSess);
+          var left = leaveOld(linkSess); saveSess(linkSess);
           Store.pendingReset = true; Policy.start(false);   // ссылка «сменить пароль»: короткий вход
+          return left;
         })
         .catch(function () { Store.linkNote = 'auth_link_bad'; Store.linkForgot = 'pw_link_dead'; });
     }
@@ -397,8 +410,8 @@
     /* ссылка «сменить пароль» открыта не там, где просили: человек сам подтверждает аккаунт */
     Store.linkAccept = function () {
       var l = Store.pendingLink; if (!l) return Promise.resolve();
-      Store.pendingLink = null; leaveOld(l); saveSess(l); Policy.start(false); me = null;
-      return loadMe();
+      Store.pendingLink = null; var left = leaveOld(l); saveSess(l); Policy.start(false); me = null;
+      return left.then(loadMe).then(function (x) { emit(); return x; });   // как вход: push.js и значки — уже для нового аккаунта (CD2)
     };
     Store.linkReject = function () {
       var l = Store.pendingLink; Store.pendingLink = null; Store.pendingReset = false;
@@ -514,8 +527,7 @@
         });
       },
       signOut: function () {
-        var tok = sess && sess.access_token;
-        var p = tok ? dropPush(tok).then(function () { return http('POST', '/auth/v1/logout?scope=local', {}, { headers: { Authorization: 'Bearer ' + tok } }); }).catch(function () {}) : Promise.resolve();
+        var p = revoke(sess);
         saveSess(null); me = null; done = {}; U.storage.set('sb_me_cache', null); Policy.clear(); emit(); return p;
       }
     };
