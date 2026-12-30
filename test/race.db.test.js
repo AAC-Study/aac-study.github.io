@@ -154,6 +154,26 @@ async function step(name, fn) {
     assert.strictEqual(oks(r), 1);
     assert.strictEqual(admin("select count(*) from auth.users where email like 'race.box+%@gmail.com'"), '1');
   });
+  // назначенный повышает своего «назначенного» в то же время, когда владелец снимает или выгоняет его самого (CH1)
+  for (const act of ['demote', 'kick']) await step('roles: promote loop vs ' + act + ' of the promoter — no appointee left behind (CH1)', async () => {
+    const o = user(), a = user(), b = user(); friends(o, a); friends(o, b); friends(a, b);
+    admin("delete from public.sc_rate");
+    const g = (await one(o, "select public.sc_create_group('roles', array[" + q(a) + ", " + q(b) + "]::uuid[])")).out;
+    const MA = (who, t, what, r) => [who, "select public.sc_member_action(" + q(g) + ", " + q(t) + ", '" + what + "', null, '" + (r || '{}') + "'::jsonb)"];
+    const left = [];
+    for (let round = 0; round < 6; round++) {
+      admin("delete from public.sc_rate");
+      if (!(await one(o, "select 1 from public.chat_members where chat_id = " + q(g) + " and user_id = " + q(a))).out) await one.apply(null, [o, "select public.sc_group_add(" + q(g) + ", array[" + q(a) + "]::uuid[])"]);
+      await one.apply(null, MA(o, a, 'promote', '{"ban":true,"promote":true}'));
+      await one.apply(null, MA(a, b, 'promote', '{"ban":true}'));
+      await Promise.all(Array.from({ length: N }, (_, i) => i === N / 2 ? one.apply(null, MA(o, a, act)) : one.apply(null, MA(a, b, 'promote', '{"ban":true}'))));
+      // админ, чей назначивший уже не админ и не владелец, — ошибка
+      const bad = admin("select count(*) from public.chat_members k where k.chat_id = " + q(g) + " and k.role = 'admin' and not exists(select 1 from public.chat_members p where p.chat_id = k.chat_id and p.user_id = k.promoted_by and p.role in ('admin', 'owner'))");
+      if (bad !== '0') left.push(round);
+      await one.apply(null, MA(o, b, 'demote'));
+    }
+    assert.deepStrictEqual(left, [], 'rounds with an orphan admin');
+  });
   psql(['-d', 'postgres', '-c', 'drop database if exists ' + DB]);
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

@@ -581,9 +581,13 @@ language sql immutable set search_path = public, pg_temp as $$
     select 1 from (select public.sc_text_key(p_text) t) x, unnest(coalesce(p_words, '{}')) w, public.sc_text_key(w) k
     where k <> '' and position(k in x.t) > 0);
 $$;
+-- ссылка: http(s)://, www. или что-то в виде домена «слово.зона» (youtu.be/x, vk.cc, shop.de, сайт.рф): зона — из списка
+-- (все двухбуквенные страны, частые общие, кириллические и ивритская). Перед точкой нужна буква: 1.5, 3.14 — не ссылка;
+-- «т.е.», «e.g.», «и т.д.» — однобуквенные, не зона. Зоны, похожие на расширения файлов и короткие слова (main.py, README.md,
+-- «done.so»), — ссылка только с путём: youtu.be/x, t.me/x. Тот же список — в js/social.js LINK_RE (тест social.db сверяет, CG2)
 create or replace function public.sc_has_link(p_text text) returns boolean
 language sql immutable as $$
-  select coalesce(p_text ~* '(https?://|www\.)\S+|\m[a-z0-9-]+\.(com|net|org|io|ru|il|co|me|app|dev|info|ly|gg|tv|xyz|link)\M', false);
+  select coalesce(p_text ~* '(https?://|www\.)\S+|(^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.((agency|app|art|biz|blog|center|cloud|club|com|design|dev|digital|edu|email|fun|games|gov|help|icu|info|ink|int|life|link|live|lol|media|mil|mobi|moe|name|net|news|one|online|org|page|plus|pro|run|shop|site|space|store|studio|tech|today|top|vip|website|wiki|win|world|xyz|ac|ad|ae|af|ag|al|ao|aq|ar|au|aw|ax|az|ba|bb|bd|bf|bg|bh|bi|bj|bm|bn|bo|br|bs|bt|bw|bz|ca|cd|cf|cg|ch|ci|ck|cl|cm|cn|co|cr|cu|cv|cw|cx|cy|cz|de|dj|dk|dm|dz|ec|ee|eg|er|es|et|eu|fi|fj|fk|fm|fo|fr|ga|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|io|iq|ir|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|mg|mh|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|mz|na|nc|ne|nf|ng|ni|nl|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pm|pn|pr|pt|pw|qa|re|ro|ru|rw|sa|sb|sd|se|sg|si|sk|sl|sm|sn|sr|ss|st|su|sv|sx|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|tr|tt|tv|tw|tz|ua|ug|uk|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ws|ye|yt|za|zm|zw|рф|рус|укр|бел|қаз|срб|мкд|мон|орг|ком|онлайн|сайт|ישראל)($|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(py|md|rs|sh|pl|so|cc|ps|ai|cs|in|it|is|to|at|as|by|no|do|me|us|go|my|am|be|ml|sc|mk|ts)/)', false);
 $$;
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
 -- Быстрая проверка. Storage проверяет права в отдельной транзакции, которую откатывает, поэтому очередь здесь
@@ -1225,6 +1229,9 @@ begin
     begin until_at := p_until::timestamptz; exception when others then raise exception 'sc_err_generic'; end;
   end if;
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
+  -- роли и права в группе меняем по очереди, и свою строку и цель читаем уже после очереди: иначе «повысить» шло мимо
+  -- одновременного «снять/выгнать» его назначившего — назначенный оставался админом и повышал того обратно (CH1)
+  perform 1 from public.chats where id = p_chat for update;
   select * into a from public.chat_members where chat_id = p_chat and user_id = me;
   if a.user_id is null then raise exception 'sc_err_not_member'; end if;
   perform public.sc_need_user(p_user);
@@ -1332,6 +1339,7 @@ begin
   perform public.sc_need_member(p_chat);   -- BN3: до лимита частоты и прав
   if not exists(select 1 from public.chats where id = p_chat and kind = 'group') then raise exception 'sc_err_not_member'; end if;
   perform public.sc_rate_take('gupd', 20, 2);   -- правки группы по кругу (круг 27, BA1)
+  perform 1 from public.chats where id = p_chat for update;   -- p_add/p_pin/p_info — тоже права: по очереди с sc_member_action (CH1)
   if not public.sc_json_ok(p_patch, '{"title":["string"],"about":["string"],"bg":["string"],"autodel_scope":["string"],"slow_sec":["int",0,86400],"autodel_sec":["int",0,31622400],
       "banned_words":["array"],"only_admins":["boolean"],"p_text":["boolean"],"p_photos":["boolean"],"p_files":["boolean"],"p_stickers":["boolean"],
       "p_links":["boolean"],"p_reactions":["boolean"],"p_add":["boolean"],"p_pin":["boolean"],"p_info":["boolean"]}') then raise exception 'sc_err_generic'; end if;
@@ -1340,6 +1348,14 @@ begin
       if not public.sc_can(p_chat, me, 'info') then raise exception 'sc_err_no_rights'; end if;
     elsif k = any(set_keys) then
       if not public.sc_can(p_chat, me, 'settings') then raise exception 'sc_err_no_rights'; end if;
+      -- «участники могут добавлять / закреплять / менять информацию» — дать или снять может только тот, у кого это право есть
+      -- самого (владелец или r_add / r_pin / r_info): нельзя дать право, которого нет у себя (CH2). Не меняется — не проверяем (AP2)
+      if k in ('p_add', 'p_pin', 'p_info') and p_patch->>k is not null
+         and (p_patch->>k)::boolean is distinct from (select case k when 'p_add' then c.p_add when 'p_pin' then c.p_pin else c.p_info end from public.chats c where c.id = p_chat)
+         and not exists(select 1 from public.chat_members m where m.chat_id = p_chat and m.user_id = me
+                          and (m.role = 'owner' or case k when 'p_add' then m.r_add when 'p_pin' then m.r_pin else m.r_info end)) then
+        raise exception 'sc_err_no_rights';
+      end if;
     else
       raise exception 'sc_err_generic';
     end if;
@@ -1873,9 +1889,11 @@ begin
   if tg_op = 'UPDATE' and (to_jsonb(new) - sys) = (to_jsonb(old) - sys) then return null; end if;   -- только служебное
   if tg_op <> 'DELETE' then un := public.sc_try_uuid(to_jsonb(new)->>col); bn := octet_length((to_jsonb(new) - 'pub_prefs')::text); end if;
   if tg_op <> 'INSERT' then uo := public.sc_try_uuid(to_jsonb(old)->>col); bo := octet_length((to_jsonb(old) - 'pub_prefs')::text); end if;
-  -- чат поддержки и сообщения в нём — без предела: написать о проблеме можно и при полном месте (BC6)
+  -- чат поддержки и сообщения в нём — без предела: написать о проблеме можно и при полном месте (BC6).
+  -- Служебные строки («вышел», «выгнал», «добавил») — тоже: иначе при полном месте нельзя выйти из группы или выгнать (CG1)
   if tg_op <> 'DELETE' then
     sup := (tg_table_name = 'chats' and to_jsonb(new)->>'kind' = 'support')
+        or (tg_table_name = 'messages' and to_jsonb(new)->>'kind' = 'system')
         or (tg_table_name = 'messages' and exists(select 1 from public.chats c where c.id = public.sc_try_uuid(to_jsonb(new)->>'chat_id') and c.kind = 'support'));
   end if;
   if uo is not null and (un is distinct from uo or bn < bo) then

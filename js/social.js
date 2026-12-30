@@ -61,7 +61,8 @@
 
   var STICKERS = ['🦊', '🐼', '🐸', '🐙', '🦄', '🐝', '🌵', '🍩', '☕', '📚', '🧠', '💡', '🚀', '🎉', '🔥', '💯', '👏', '😴', '🤯', '🫡'];
   var REACTIONS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '🙏', '👀'];
-  var LINK_RE = /(https?:\/\/|www\.)\S+|\b[a-z0-9-]+\.(com|net|org|io|ru|il|co|me|app|dev|info|ly|gg|tv|xyz|link)\b/i;
+  // как public.sc_has_link в social.sql (тот же список зон): shop.de, сайт.рф, youtu.be/x — ссылки; 1.5, т.е., main.py — нет (CG2)
+  var LINK_RE = /(https?:\/\/|www\.)\S+|(?:^|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])[a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*[a-z\u0400-\u04ff\u05d0-\u05ea][a-z0-9\u0400-\u04ff\u05d0-\u05ea-]*\.(?:(?:agency|app|art|biz|blog|center|cloud|club|com|design|dev|digital|edu|email|fun|games|gov|help|icu|info|ink|int|life|link|live|lol|media|mil|mobi|moe|name|net|news|one|online|org|page|plus|pro|run|shop|site|space|store|studio|tech|today|top|vip|website|wiki|win|world|xyz|ac|ad|ae|af|ag|al|ao|aq|ar|au|aw|ax|az|ba|bb|bd|bf|bg|bh|bi|bj|bm|bn|bo|br|bs|bt|bw|bz|ca|cd|cf|cg|ch|ci|ck|cl|cm|cn|co|cr|cu|cv|cw|cx|cy|cz|de|dj|dk|dm|dz|ec|ee|eg|er|es|et|eu|fi|fj|fk|fm|fo|fr|ga|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|io|iq|ir|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|mg|mh|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|mz|na|nc|ne|nf|ng|ni|nl|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pm|pn|pr|pt|pw|qa|re|ro|ru|rw|sa|sb|sd|se|sg|si|sk|sl|sm|sn|sr|ss|st|su|sv|sx|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|tr|tt|tv|tw|tz|ua|ug|uk|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ws|ye|yt|za|zm|zw|рф|рус|укр|бел|қаз|срб|мкд|мон|орг|ком|онлайн|сайт|ישראל)(?:$|[^a-z0-9\u0400-\u04ff\u05d0-\u05ea_-])|(?:py|md|rs|sh|pl|so|cc|ps|ai|cs|in|it|is|to|at|as|by|no|do|me|us|go|my|am|be|ml|sc|mk|ts)\/)/i;
   var MAX_GROUP = 50;
 
   /* =====================================================================

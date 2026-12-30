@@ -2009,6 +2009,68 @@ step('round 37: drafts — 1000 keys (more than the site has) still save, 3000 i
   ok(u, "update public.drafts set data = '{\"t\":1}' where user_id = " + q(u) + " and key = 'more'");
   admin("delete from public.drafts where user_id = " + q(u));
 });
+step('round 42: links — domain shapes refused, honest text passes; SQL and site use the same rule (CG2)', function () {
+  const honest = ['Привет, как дела?', 'т.е. нужно решить задачу 3.14', 'и т.д. и т.п.', 'Ответ: 1.5 литра', 'Встреча в 12.30, ул. Ленина 5',
+    'e.g. this one, i.e. the second', 'Version 2.0 is out', 'Price is 3.99 USD', 'Open index.js and style.css', 'See App.java line 10',
+    'Загрузи отчёт.pdf и фото.jpg', 'שלום, מה שלומך?', 'המבחן ב-29.12.2026 בשעה 10.00', 'ת.ז. שלי לא כאן', 'Mr. Smith and Dr. Brown',
+    'Задача №5... подумай', 'Well...so what', '5.5кг и 2.5kg', 'a.m. or p.m.?', 'Ph.D. student in U.S.A.', 'x = a.b + c.d', 'г. Москва, т.к. рядом',
+    'Open main.py and README.md', 'cargo run main.rs', 'run.sh then lib.so', 'logo file.ai', 'compile a.cc', 'It is done.so what', 'hi.my friend', 'ok.it works', 'so.in the end', 'запусти test.ts и app.go'];
+  const links = ['youtu.be/x', 'vk.cc/abc', 'смотри shop.de/x', 'example.ua', 'сайт.рф', 'site.su', 'best.online', 'cool.top', 'my.site', 'abc.xyz',
+    't.me/channel', 'bit.ly/3ab', 'goo.gl/x', 'amazon.com', 'mail.ru', 'google.co.il', 'http://x', 'www.x', 'visit EXAMPLE.COM now', 'Смотри ТУТ.РФ',
+    'сайт.рус', 'bar.dev/page?x=1', 'site.ישראל', '(aac.io)', 'youtu.be/x', 't.me/x', 'bit.do/x', 'vk.cc/abc', 'cool.ai/tool', 'x.so/a', 'me@mail.ru'];
+  const sqlHas = (t) => admin('select public.sc_has_link(' + q(t) + ')') === 't';
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'js', 'social.js'), 'utf8');
+  const RE = eval(src.match(/var LINK_RE = (\/.*\/i);/)[1]);
+  honest.forEach((t) => { assert.ok(!sqlHas(t), 'SQL: honest text refused: ' + t); assert.ok(!RE.test(t), 'site: honest text refused: ' + t); });
+  links.forEach((t) => { assert.ok(sqlHas(t), 'SQL: link passed: ' + t); assert.ok(RE.test(t), 'site: link passed: ' + t); });
+  // тот же список зон в двух местах
+  const lists = (x) => (x.match(/\((?:\?:)?((?:[^()|\\]+\|){20,}[^()|\\]+)\)/g) || []).map((y) => y.replace(/^\((\?:)?|\)$/g, ''));
+  const zs = lists(admin("select prosrc from pg_proc where proname = 'sc_has_link'"));
+  assert.ok(zs.length === 2, 'two zone lists (plain, path-only): ' + zs.length);
+  assert.deepStrictEqual(lists(src.match(/var LINK_RE = (\/.*\/i);/)[1]), zs, 'same zone lists');
+  // в группе без ссылок: и новое сообщение, и правка
+  const o = newUser('R42 l'), m = newUser('R42 lm'); befriend(o, m); admin("delete from public.sc_rate where kind in ('group', 'msg')");
+  const g = ok(o, rpc('sc_create_group', "'R42l', array[" + q(m) + "]::uuid[]"));
+  ok(o, rpc('sc_group_update', q(g) + ", '{\"p_links\": false}'"));
+  fails(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'go youtu.be/x')", 'sc_err_no_links');
+  const id = ok(m, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'т.е. 3.14') returning id");
+  fails(m, "update public.messages set body = 'vk.cc/abc' where id = " + id, 'sc_err_no_links');
+});
+step('round 42: full 50 MB store — leave, kick, ban, add still work (their system lines are free); a new group of his own does not (CG1)', function () {
+  const o = newUser('R42 so'), m = newUser('R42 sm'), x = newUser('R42 sx'); befriend(o, m); befriend(o, x);
+  admin("delete from public.sc_rate where user_id in (" + [o, m, x].map(q).join(',') + ")");
+  const g = ok(o, rpc('sc_create_group', "'R42s', array[" + q(m) + "," + q(x) + "]::uuid[]"));
+  const full = (u) => admin("update public.sc_quota set n = 50000000 where user_id = " + q(u) + " and kind = 'store'");
+  [o, m].forEach(full);
+  ok(m, rpc('sc_leave', q(g)));
+  ok(o, rpc('sc_group_add', q(g) + ", array[" + q(m) + "]::uuid[]"));
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(m) + ", 'kick', null, '{}')");
+  ok(o, rpc('sc_group_add', q(g) + ", array[" + q(m) + "]::uuid[]"));
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(x) + ", 'ban', null, '{}')");
+  assert.strictEqual(admin("select count(*) from public.messages where chat_id = " + q(g) + " and kind = 'system' and body like '%left%'"), '1', 'system line written');
+  fails(o, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'text')", 'sc_err_store_full');   // свои сообщения — по-прежнему в пределе
+  admin("delete from public.sc_rate where user_id = " + q(o));
+  fails(o, rpc('sc_create_group', "'R42s2', array[" + q(m) + "]::uuid[]"), 'sc_err_store_full');   // группа — его данные
+});
+step('round 42: an admin with only «ban» cannot hand out add/pin/info to everyone (CH2)', function () {
+  const o = newUser('R42 ro'), a = newUser('R42 ra'), m = newUser('R42 rm'); befriend(o, a); befriend(o, m);
+  admin("delete from public.sc_rate where user_id in (" + [o, a, m].map(q).join(',') + ")");
+  const g = ok(o, rpc('sc_create_group', "'R42r', array[" + q(a) + "," + q(m) + "]::uuid[]"));
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(a) + ", 'promote', null, '{\"ban\":true}')");
+  const upd = (u, k, v) => as(u, rpc('sc_group_update', q(g) + ", '{\"" + k + "\": " + v + "}'"));
+  assert.ok(upd(o, 'p_add', 'false').ok && upd(o, 'p_pin', 'false').ok);   // по умолчанию add/pin включены, info — нет
+  ['p_add', 'p_pin', 'p_info'].forEach((k) => {
+    const r = upd(a, k, 'true'); assert.ok(!r.ok && /sc_err_no_rights/.test(r.err), k + ': ' + (r.err || r.out));
+  });
+  assert.ok(upd(a, 'slow_sec', '30').ok, 'other settings: still his');
+  assert.ok(upd(a, 'p_links', 'false').ok, 'other member permissions: still his');
+  assert.ok(upd(a, 'p_add', 'false').ok, 'unchanged value: not checked');
+  ok(o, "select public.sc_member_action(" + q(g) + ", " + q(a) + ", 'promote', null, '{\"ban\":true,\"pin\":true}')");
+  assert.ok(upd(a, 'p_pin', 'true').ok, 'with his own pin right: can');
+  assert.ok(!upd(a, 'p_info', 'true').ok, 'still not info');
+  assert.ok(upd(o, 'p_info', 'true').ok && upd(o, 'p_add', 'true').ok, 'owner: can');
+  assert.strictEqual(admin("select p_add::text || p_pin::text || p_info::text from public.chats where id = " + q(g)), 'truetruetrue');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);
