@@ -888,6 +888,14 @@ begin
     new.sender_id := me;
     select * into m from public.chat_members where chat_id = new.chat_id and user_id = me;
     if m.user_id is null then raise exception 'sc_err_not_member'; end if;
+    -- запрещённое слово в группе (и для админов): отказ без отката, поэтому — до счётчиков дня, иначе отказ их тратил (CU2).
+    -- Попытка остаётся в лимите сообщений (sc_rate выше). Список слов участникам виден, как правила группы: сайт по нему
+    -- предупреждает до отправки; эта проверка — для старых сайтов и обхода сайта (CM1, CT3). Строку не пишем; сайт по пустому
+    -- ответу пишет «запрещённое слово». Имя — только у файла (у фото и текста его ниже стирают)
+    if c.kind = 'group' and (public.sc_has_banned_f(c.banned_fold, new.body)
+                             or (new.kind = 'file' and public.sc_has_banned_f(c.banned_fold, new.file_name))) then
+      return null;
+    end if;
     -- за сутки от одного человека не больше 1500 сообщений и ~3 МБ текста: иначе один аккаунт забьёт базу (проверка 28.12).
     -- Тоже счётчиком, не подсчётом строк: в группе с автоудалением уборка стирала бы сообщения из подсчёта (CT2)
     if not public.quota_take(me, 'msgday', 1, 1500, interval '1 day') then raise exception 'sc_err_day_limit'; end if;
@@ -943,13 +951,6 @@ begin
           raise exception 'sc_err_slow' using hint = wait::text;
         end if;
       end if;
-      -- отказ без отката: попытка остаётся в лимите сообщений (sc_rate выше). Список слов участникам виден, как правила группы:
-      -- сайт по нему предупреждает до отправки; эта проверка — для старых сайтов и обхода сайта (CM1, CT3).
-      -- Строку не пишем, файл снова свободен; сайт по пустому ответу пишет «запрещённое слово»
-      if public.sc_has_banned_f(c.banned_fold, new.body) or public.sc_has_banned_f(c.banned_fold, new.file_name) then
-        if took then delete from public.chat_paths where h = md5(new.media_path)::uuid; end if;
-        return null;
-      end if;
     end if;
     insert into public.chat_reads(chat_id, user_id, last_read_at, last_sent_at) values (c.id, me, now(), now())   -- закрыто (BE3, BH1)
       on conflict (chat_id, user_id) do update set last_read_at = excluded.last_read_at, last_sent_at = excluded.last_sent_at;
@@ -968,12 +969,15 @@ end $$;
 drop trigger if exists sc_messages_bi on public.messages;
 create trigger sc_messages_bi before insert on public.messages
   for each row execute function public.sc_msg_before_insert();
--- счётчик дня (CT2) при первой установке — из сообщений за сутки, как считало прежнее правило: иначе +1500 в день переноса.
--- Уже есть — не трогаем (повторный запуск)
+-- счётчик дня (CT2) при установке — не меньше сообщений за сутки, как считало прежнее правило: иначе +1500 в день переноса,
+-- и после отката и новой установки старая строка оставалась бы низкой (CV1). Окно открыто — берём большее; закрыто — заново.
+-- Повторный запуск ничего не меняет
 insert into public.sc_quota(user_id, kind, n, win)
   select x.sender_id, 'msgday', count(*), min(x.created_at) from public.messages x
    where x.sender_id is not null and x.created_at > now() - interval '1 day' group by x.sender_id
-on conflict (user_id, kind) do nothing;
+on conflict (user_id, kind) do update
+  set n = case when sc_quota.win > now() - interval '1 day' then greatest(sc_quota.n, excluded.n) else excluded.n end,
+      win = case when sc_quota.win > now() - interval '1 day' then sc_quota.win else excluded.win end;
 
 -- правка своего сообщения: те же запрещённые слова; служебные правки (удаление, реакции) — только из sc_*
 create or replace function public.sc_msg_before_update() returns trigger
@@ -1681,6 +1685,7 @@ language sql stable security definer set search_path = public, pg_temp as $$
 $$;
 create policy "chat files: upload own" on storage.objects for insert to authenticated
   with check (bucket_id = 'chat' and (storage.foldername(name))[2] = auth.uid()::text
+    and (storage.foldername(name))[1] = public.sc_try_uuid((storage.foldername(name))[1])::text   -- только как пишет база: «5C6B…» потом не открыть (CU3)
     and public.sc_can_upload(public.sc_try_uuid((storage.foldername(name))[1])) and public.sc_chat_path_free(name));
 -- удалить файл может автор, а также админ чата с правом «удалять» (вместе с чужим сообщением, проверка 28.12).
 -- Файл живого сообщения — только с правами sc_delete_message: участник чата и своё сообщение, или админ с правом «удалять»;
@@ -1700,10 +1705,13 @@ grant execute on function public.sc_file_del_ok(text) to authenticated;
 drop policy if exists "chat files: members read" on storage.objects;
 -- без подписанных ссылок (/object/sign): они работают без входа и после исключения из чата; сайт их не делает (круг 13, AA4)
 -- удаление (Storage: DELETE … RETURNING) проверяет и чтение: удалить файл чужого удалённого сообщения админ с правом «удалять» может
--- список бакета (/object/list, list-v2) сайту не нужен: пусто сразу, без работы на каждый файл. Иначе сначала дешёвая проверка папки
--- по списку моих чатов (раз на запрос), дорогая sc_chat_file_ok — только для файлов моих чатов (CT1)
+-- список бакета (/object/list, list-v2, и по S3: GET /s3/chat?list-type=2) сайту не нужен: пусто сразу, без работы на каждый файл —
+-- по операции Storage и, для старых версий без неё, по пути. Иначе сначала дешёвая проверка папки по списку моих чатов
+-- (раз на запрос), дорогая sc_chat_file_ok — только для файлов моих чатов (CT1, CU1)
 create policy "chat files: members read" on storage.objects for select to authenticated
-  using (bucket_id = 'chat' and (select coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/object/(sign|list[a-z0-9-]*)(/|$)')
+  using (bucket_id = 'chat'
+         and (select coalesce(current_setting('request.path', true), '') !~ '^(/storage/v1)?/(object/(sign|list[a-z0-9-]*)(/|$)|s3/[^/?]*/?(\?|$))'
+                 and coalesce(current_setting('storage.operation', true), '') !~* '(^|\.)list')
          and (((storage.foldername(name))[1] in (select c::text from public.sc_my_chat_ids() c) and public.sc_chat_file_ok(name))
               or ((select coalesce(current_setting('request.method', true), '') = 'DELETE') and public.sc_file_del_ok(name))));   -- null and … звал бы её на каждую строку
 drop policy if exists "chat files: delete own" on storage.objects;

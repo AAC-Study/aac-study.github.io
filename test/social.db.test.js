@@ -148,8 +148,11 @@ step('group: only admins can write', function () {
 });
 step('group: banned words (any case, any language) on send and edit', function () {
   ok(A, rpc('sc_group_update', q(G) + ", '{\"banned_words\": [\"Spoiler\", \"קללה\"]}'"));
+  const day = () => admin("select coalesce((select n || '/' || (select n from public.sc_quota where user_id = " + q(B) + " and kind = 'msg_bytes') from public.sc_quota where user_id = " + q(B) + " and kind = 'msgday'), '-')");
+  const d0 = day();
   refused(B, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'big SPOILER here')");
   refused(B, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'זו קללה')");
+  assert.strictEqual(day(), d0, 'a refused send does not spend the day counters (CU2)');
   const mid = ok(C, "insert into public.messages(chat_id, body) values (" + q(G) + ", 'clean') returning id");
   fails(C, "update public.messages set body = 'spoiler!' where id = " + mid, 'sc_err_banned_word');
   ok(A, rpc('sc_group_update', q(G) + ", '{\"banned_words\": []}'"));
@@ -498,11 +501,17 @@ step('P5 daily cap per sender: 1500 messages / ~3 MB of text', function () {
   // CT2: стёртые сообщения (уборка автоудаления, удаление) лимит не возвращают
   admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
   fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'after the purge')", 'sc_err_day_limit');
-  // установка заводит счётчик из сообщений за сутки (первый перенос не даёт +1500), а заведённый не сбрасывает
+  // установка заводит счётчик из сообщений за сутки (первый перенос не даёт +1500), низкий старый поднимает (откат и снова
+  // установка, CV1), а заведённый не сбрасывает
+  const setup = () => execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
+  const dayN = () => admin("select n from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'");
   admin("delete from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'");
   admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) select " + q(g) + ", " + q(P.r) + ", 'system', 'x' from generate_series(1, 1500)");
-  execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
-  assert.strictEqual(admin("select n from public.sc_quota where user_id = " + q(P.r) + " and kind = 'msgday'"), '1500');
+  setup();
+  assert.strictEqual(dayN(), '1500');
+  admin("update public.sc_quota set n = 3, win = now() where user_id = " + q(P.r) + " and kind = 'msgday'");
+  setup(); setup();
+  assert.strictEqual(dayN(), '1500', 'a stale low counter is raised, twice the same');
   admin("delete from public.messages where chat_id = " + q(g) + " and sender_id = " + q(P.r));
   execFileSync('psql', base.concat(['-d', DB, '-f', path.join(ROOT, 'supabase/social.sql')]), { env: Object.assign({}, process.env, { PGOPTIONS: '-c client_min_messages=warning' }) });
   fails(P.r, "insert into public.messages(chat_id, body) values (" + q(g) + ", 'after setup')", 'sc_err_day_limit');

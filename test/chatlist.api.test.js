@@ -14,6 +14,23 @@ async function call(method, path, body, tok, extra) {
   const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { j = t; }
   return { s: r.status, j };
 }
+// S3-протокол Storage со своим входом: подпись SigV4, токен сайта — в x-amz-security-token (CU1)
+const crypto = require('crypto');
+async function s3(tok, method, pth, query, body) {
+  const H = (k, d) => crypto.createHmac('sha256', k).update(d).digest(), sha = (d) => crypto.createHash('sha256').update(d).digest('hex');
+  const host = new globalThis.URL(URL).host, region = 'local', amz = new Date().toISOString().replace(/[:-]|\.\d{3}/g, ''), day = amz.slice(0, 8);
+  body = body || ''; query = query || '';
+  const hd = { host, 'x-amz-content-sha256': sha(body), 'x-amz-date': amz, 'x-amz-security-token': tok };
+  if (body) hd['content-type'] = 'image/jpeg';
+  const keys = Object.keys(hd).sort();
+  const cq = query.split('&').filter(Boolean).map((kv) => kv.split('=').map((x) => encodeURIComponent(decodeURIComponent(x || '')))).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((x) => x[0] + '=' + (x[1] || '')).join('&');
+  const canon = [method, pth, cq, keys.map((k) => k + ':' + hd[k] + '\n').join(''), keys.join(';'), hd['x-amz-content-sha256']].join('\n');
+  const scope = day + '/' + region + '/s3/aws4_request';
+  const sig = crypto.createHmac('sha256', H(H(H(H('AWS4stub', day), region), 's3'), 'aws4_request')).update(['AWS4-HMAC-SHA256', amz, scope, sha(canon)].join('\n')).digest('hex');
+  hd.authorization = 'AWS4-HMAC-SHA256 Credential=stub/' + scope + ', SignedHeaders=' + keys.join(';') + ', Signature=' + sig; delete hd.host;
+  const r = await fetch(URL + pth + (query ? '?' + query : ''), { method, headers: hd, body: body || undefined });
+  return { s: r.status, t: await r.text() };
+}
 const JPG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
 let passed = 0, failed = 0;
 async function step(name, fn) {
@@ -66,6 +83,28 @@ async function step(name, fn) {
       assert.strictEqual(f.s, 200, JSON.stringify(f.j).slice(0, 200));
       const e = await call('GET', '/storage/v1/object/authenticated/chat/' + name, null, E.tok);
       assert.ok(e.s >= 400, 'non-member got ' + e.s);
+    });
+    await step('over S3 too: the bucket list is empty; a member gets the file, others do not; writes refused (CU1)', async () => {
+      for (const [who, q] of [[F, 'list-type=2&prefix=' + grp + '/'], [U, 'list-type=2'], [E, 'list-type=2'], [F, '']]) {
+        const t0 = Date.now(), r = await s3(who.tok, 'GET', '/storage/v1/s3/chat', q), ms = Date.now() - t0;
+        assert.ok(r.s === 200 && !/<Key>/.test(r.t), r.s + ' ' + r.t.slice(0, 300));
+        assert.ok(ms < 300, 's3 list took ' + ms + ' ms');
+      }
+      assert.strictEqual((await s3(F.tok, 'GET', '/storage/v1/s3/chat/' + name)).s, 200);
+      assert.strictEqual((await s3(F.tok, 'HEAD', '/storage/v1/s3/chat/' + name)).s, 200);
+      assert.ok((await s3(E.tok, 'GET', '/storage/v1/s3/chat/' + name)).s >= 400, 'non-member S3 get');
+      await s3(E.tok, 'DELETE', '/storage/v1/s3/chat/' + name); await s3(F.tok, 'DELETE', '/storage/v1/s3/chat/' + name);   // чужой файл живого сообщения
+      assert.strictEqual(sql("select count(*) from storage.objects where bucket_id = 'chat' and name = '" + name + "'"), '1', 'S3 delete by others');
+      const put = await s3(F.tok, 'PUT', '/storage/v1/s3/chat/' + grp + '/' + F.id + '/' + TAG + '-s3.jpg', '', Buffer.from(JPG));
+      assert.ok(put.s >= 400, 'S3 put: ' + put.s + ' ' + put.t.slice(0, 200));
+      const av = await s3(F.tok, 'PUT', '/storage/v1/s3/avatars/' + F.id + '/' + TAG + '-s3.jpg', '', Buffer.from(JPG));
+      assert.ok(av.s >= 400, 'S3 avatar put: ' + av.s);
+      assert.strictEqual(sql("select count(*) from storage.objects where name like '%" + TAG + "-s3.jpg'"), '0');
+    });
+    await step('upload into a folder spelled not as the database writes it (uppercase chat id) is refused (CU3)', async () => {
+      const r = await call('POST', '/storage/v1/object/chat/' + grp.toUpperCase() + '/' + U.id + '/' + TAG + '-up.jpg', JPG, U.tok, { 'Content-Type': 'image/jpeg' });
+      assert.ok(r.s >= 400, 'got ' + r.s);
+      assert.strictEqual((await call('POST', '/storage/v1/object/chat/' + grp + '/' + U.id + '/' + TAG + '-lo.jpg', JPG, U.tok, { 'Content-Type': 'image/jpeg' })).s, 200);
     });
     await step('the author deletes the own file; members list still visible over REST, not to others', async () => {
       const own = grp + '/' + F.id + '/' + TAG + '-1';
