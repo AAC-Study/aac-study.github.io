@@ -17,11 +17,15 @@ begin
   if ts is null then return; end if;   -- новая база: менять ещё нечего
   -- сначала «ворота»: каждый запрос сайта берёт их на входе (api_pre_request), до любой таблицы. Ждём, пока идущие
   -- закончатся, новые встают в очередь у ворот — таблицы освобождаются, и LOCK ниже не спорит с запросами сайта (круг 47)
+  -- Ключи замков — парой (класс, номер): у каждого вида свой класс, ключ из ввода людей (почта, адрес) с воротами не совпадёт
+  -- (CR1): 7001 — ворота, 7002 — почта, 7011–7014 — места запросов (api_pre_request).
   begin
     set local lock_timeout = '10s';
+    -- shortcut: старые ворота (одно число) — для api_pre_request до этой версии; убрать после первой установки версии с CR1
     perform pg_advisory_xact_lock(hashtext('aac_setup'));
+    perform pg_advisory_xact_lock(7001, 0);
   exception when lock_not_available then
-    raise exception 'setup: the site is busy, tables stayed locked by requests for 15 s. Nothing was changed: press Run again in a minute';
+    raise exception 'setup: the site is busy, requests kept running for 10 s. Nothing was changed: press Run again in a minute';
   end;
   loop
     k := k + 1;
@@ -245,7 +249,7 @@ begin
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
   -- один ящик — по очереди: две одновременные регистрации «+меток» одного Gmail иначе проходили обе (круг 26, K3/AI1)
-  perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));
+  perform pg_advisory_xact_lock(7002, hashtext(public.email_key(new.email)));
   if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
   -- имя из регистрации — по тем же правилам, что и в профиле: без проверки в письмо и в профиль шло что угодно (круг 11, W5)
   if public.has_bidi(new.raw_user_meta_data->>'name') then raise exception 'bad_name_bidi' using errcode = 'PT400'; end if;   -- причина словами (сайт их и так убирает, CN1)
@@ -318,7 +322,7 @@ begin
   -- сразу подтверждённым, пароль сохраняет (круг 13, AA3)
   if old.email_confirmed_at is null and new.email_confirmed_at is not null and (old.confirmation_sent_at is not null or old.invited_at is not null) then
     -- несколько «+меток» одного Gmail зарегистрировали до подтверждения: подтвердить можно только одну (AE3)
-    perform pg_advisory_xact_lock(hashtext(public.email_key(new.email)));   -- одновременные подтверждения — по очереди (K3/AI1)
+    perform pg_advisory_xact_lock(7002, hashtext(public.email_key(new.email)));   -- одновременные подтверждения — по очереди (K3/AI1)
     if public.gmail_taken(new.email, new.id) then raise exception 'email_already_registered' using errcode = 'PT400'; end if;
     new.encrypted_password := '';
     new.raw_app_meta_data := coalesce(new.raw_app_meta_data, '{}'::jsonb) || '{"aac_set_pass": true}';
@@ -366,7 +370,7 @@ begin
   if new.email is distinct from old.email and not public.email_domain_ok(new.email) then
     raise exception 'bad_email_domain' using errcode = 'PT400';
   end if;
-  if new.email is distinct from old.email then perform pg_advisory_xact_lock(hashtext(public.email_key(new.email))); end if;   -- K3/AI1
+  if new.email is distinct from old.email then perform pg_advisory_xact_lock(7002, hashtext(public.email_key(new.email))); end if;   -- K3/AI1
   if new.email is distinct from old.email and public.gmail_taken(new.email, new.id) then
     raise exception 'email_already_registered' using errcode = 'PT400';
   end if;

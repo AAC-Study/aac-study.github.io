@@ -1986,7 +1986,7 @@ create or replace function public.api_pre_request() returns void
 language plpgsql volatile security definer set search_path = public, pg_temp as $$
 declare ok boolean := true; who text; n int; got boolean := false; h json;
 begin
-  perform pg_advisory_xact_lock_shared(hashtext('aac_setup'));   -- ворота установки: первым, до любой таблицы (schema.sql, начало)
+  perform pg_advisory_xact_lock_shared(7001, 0);   -- ворота установки: первым, до любой таблицы (schema.sql, начало; классы ключей — там же)
   begin ok := coalesce(public.sess_ok(), true); exception when others then ok := true; end;
   if not ok then raise exception 'session_revoked' using errcode = 'PT401', hint = public.sess_why(); end if;
   begin
@@ -1998,7 +1998,7 @@ begin
         who := 'ip:' || coalesce(nullif(btrim(h->>'cf-connecting-ip'), ''), btrim(substring(coalesce(h->>'x-forwarded-for', '') from '[^,]*$')), ''); n := 2;   -- как report_issue_guest: первое в XFF пишет сам браузер (CM1)
       end if;
       for i in 1..n loop
-        got := pg_try_advisory_xact_lock(hashtext('aac_req:' || who), i);   -- до конца запроса
+        got := pg_try_advisory_xact_lock(7010 + i, hashtext('aac_req:' || who));   -- до конца запроса; класс 7011–7014 (CR1)
         exit when got;
       end loop;
     else got := true;
@@ -2213,7 +2213,11 @@ begin
     head := substring(r.prosrc from '^((\s*#[^\n]*\n)*)');   -- #variable_conflict и т. п. — только в самом начале
     body := regexp_replace(substr(r.prosrc, coalesce(length(head), 0) + 1), ';?\s*$', '');
     src := coalesce(head, '') || E'\n<<aac_k4_guard>>\nbegin\n' || body || E';\nexception when others then\n'
-      || E'  if sqlstate ~ ''^2[23]'' and sqlerrm !~ ''^[a-z][a-z0-9_]*$'' then raise exception ''sc_err_generic''; end if;\n  raise;\nend\n';
+      || E'  if sqlstate ~ ''^2[23]'' and sqlerrm !~ ''^[a-z][a-z0-9_]*$'' then raise exception ''sc_err_generic''; end if;\n'
+      -- CR4 (отдельно, можно убрать одной строкой): занято/конфликт/ресурсы (классы 40, 53, 55, 57) — «сервер занят», без номеров
+      -- процессов и транзакций в details; код ошибки тот же (статус ответа не меняется)
+      || E'  if sqlstate ~ ''^(40|53|55|57)'' and sqlerrm !~ ''^[a-z][a-z0-9_]*$'' then raise exception ''sc_err_busy'' using errcode = sqlstate; end if;\n'
+      || E'  raise;\nend\n';
     src := replace(pg_get_functiondef(r.oid), '$function$' || r.prosrc || '$function$', '$function$' || src || '$function$');
     if position('aac_k4_guard' in src) = 0 then raise notice 'K4 guard: % not wrapped', r.oid::regprocedure; continue; end if;
     begin execute src; exception when others then raise notice 'K4 guard: % kept as is (%)', r.oid::regprocedure, sqlerrm; end;   -- setup не останавливаем

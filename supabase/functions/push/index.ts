@@ -35,19 +35,25 @@ async function db(path: string, init: RequestInit = {}) {
   if (!res.ok) throw new Error(`db ${res.status}: ${txt}`);
   return txt ? JSON.parse(txt) : null;
 }
-// База отдаёт не больше 1000 строк за раз (max_rows): длинные списки читаем по страницам. В path должен быть order.
-async function dbAll(path: string) {
-  const out = [];
-  for (let off = 0; ; off += 1000) {
-    const rows = await db(`${path}&limit=1000&offset=${off}`);
+// Всё целиком страницами по 1000 «после последней строки» по уникальному ключу keys (1–2 столбца), а не сдвигом:
+// строка, добавленная или удалённая между страницами, не повторяет и не теряет другие (CQ4; так же — Store.sb.all на сайте)
+async function dbAll(path: string, keys: string[]) {
+  const out = [], q = (v: unknown) => `"${String(v).replace(/(["\\])/g, "\\$1")}"`;
+  let last: Record<string, unknown> | null = null;
+  for (;;) {
+    let p = `${path}&order=${keys.join(",")}&limit=1000`;
+    if (last) p += keys.length === 1 ? `&${keys[0]}=gt.${encodeURIComponent(String(last[keys[0]]))}`
+      : `&or=${encodeURIComponent(`(${keys[0]}.gt.${q(last[keys[0]])},and(${keys[0]}.eq.${q(last[keys[0]])},${keys[1]}.gt.${q(last[keys[1]])}))`)}`;
+    const rows = await db(p);
     out.push(...rows);
     if (rows.length < 1000) return out;
+    last = rows[rows.length - 1];
   }
 }
 // Список id в адресе (in.(…)) — по 100: длиннее ~220 человек сервер отвечает 414 (круг 3)
-async function dbAllIn(ids: string[], path: (list: string) => string) {
+async function dbAllIn(ids: string[], path: (list: string) => string, keys: string[]) {
   const out = [];
-  for (let i = 0; i < ids.length; i += 100) out.push(...await dbAll(path(ids.slice(i, i + 100).join(","))));
+  for (let i = 0; i < ids.length; i += 100) out.push(...await dbAll(path(ids.slice(i, i + 100).join(",")), keys));
   return out;
 }
 // Бюджет на человека (жетоны, см. push_budget в social.sql): true = можно
@@ -238,9 +244,9 @@ async function deliver(subs: Sub[], kind: string, x: X): Promise<number> {
 async function sendTo(userIds: string[], kind: string, x: X = {}, onlyEndpoint?: string) {
   if (!userIds.length) return 0;
   // забаненным не шлём (проверка 28.12)
-  const q = (list: string) => `push_subs?user_id=in.(${list})&select=user_id,endpoint,p256dh,auth,lang,origin,profiles!inner(banned)&profiles.banned=is.false&order=endpoint` +
+  const q = (list: string) => `push_subs?user_id=in.(${list})&select=user_id,endpoint,p256dh,auth,lang,origin,profiles!inner(banned)&profiles.banned=is.false` +
     (onlyEndpoint ? `&endpoint=eq.${encodeURIComponent(onlyEndpoint)}` : "");
-  const [all] = await Promise.all([dbAllIn(userIds, q) as Promise<Sub[]>, appServer()]);
+  const [all] = await Promise.all([dbAllIn(userIds, q, ["endpoint"]) as Promise<Sub[]>, appServer()]);
   const subs: Sub[] = [];
   for (const s of all) {
     if (!s.origin || SITES.includes(s.origin)) { subs.push(s); continue; }
@@ -295,11 +301,11 @@ async function hwTick() {
   const items: { id: string; due: string | null; title: Record<string, string> }[] = await db("hw_items?select=id,due,title");
   const open = items.filter((i) => !i.due || new Date(i.due).getTime() > Date.now());
   if (!open.length) return { sent: 0, open: 0 };
-  const subs: { user_id: string }[] = await dbAll("push_subs?select=user_id&order=endpoint");
+  const subs: { user_id: string }[] = await dbAll("push_subs?select=user_id,endpoint", ["endpoint"]);
   const withPush = [...new Set(subs.map((x) => x.user_id))];
   if (!withPush.length) return { sent: 0, open: open.length };
-  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAllIn(withPush, (l) => `profiles?banned=is.false&id=in.(${l})&select=id,prefs&order=id`);
-  const done: { user_id: string; hw_id: string }[] = await dbAllIn(withPush, (l) => `hw_done?user_id=in.(${l})&select=user_id,hw_id&order=user_id,hw_id`);
+  const people: { id: string; prefs?: { hwRemind?: HwCfg } }[] = await dbAllIn(withPush, (l) => `profiles?banned=is.false&id=in.(${l})&select=id,prefs`, ["id"]);
+  const done: { user_id: string; hw_id: string }[] = await dbAllIn(withPush, (l) => `hw_done?user_id=in.(${l})&select=user_id,hw_id`, ["user_id", "hw_id"]);
   let sent = 0;
   for (const p of people) try {   // один странный профиль пропускаем, остальным напоминание всё равно уходит (круг 26, K4/AE1)
     const c: HwCfg = (p.prefs && typeof p.prefs.hwRemind === "object" && p.prefs.hwRemind) || {};
@@ -486,7 +492,7 @@ Deno.serve(async (req) => {
       const lid = String(body.id || ""), subject = String(body.subject || "");
       if (!/^[a-z0-9-]{1,80}$/i.test(lid) || !/^[a-z0-9-]{1,40}$/i.test(subject)) return json({ error: "bad lesson" }, 400);
       if (!(await claim([`l:${lid}`])).size) return json({ sent: 0, again: true });
-      const people = await dbAll(`profiles?banned=is.false&select=id,prefs&order=id`);
+      const people = await dbAll(`profiles?banned=is.false&select=id,prefs`, ["id"]);
       const ids = people.filter((p: { prefs?: { pushTopics?: Record<string, boolean> } }) => !(p.prefs?.pushTopics && p.prefs.pushTopics[subject] === false))
         .map((p: { id: string }) => p.id);
       const sent = await sendTo(ids, "lesson", { ls: pickLangs(body.title, 120), sjn: pickLangs(body.subjectName, 40), url: `#/lesson/${lid}` });

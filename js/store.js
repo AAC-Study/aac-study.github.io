@@ -284,7 +284,7 @@
       if (!sess) { me = null; return Promise.resolve(null); }
       return Promise.all([
         meRow(),
-        apiAll('/rest/v1/progress?select=key&order=key')
+        apiAll('/rest/v1/progress?select=key', ['key'])
       ]).then(function (r) {
         me = r[0] && r[0].id ? r[0] : null;
         done = {}; (r[1] || []).forEach(function (x) { done[x.key] = true; });
@@ -321,12 +321,18 @@
       return er;
     }
 
-    // список целиком: PostgREST отдаёт не больше 1000 строк за раз — дальше страницами. В path нужен order (страницы стыкуются).
-    // shortcut: страница = 1000 (max-rows Supabase по умолчанию); если его уменьшить — поднять здесь тоже
-    function apiAll(path) {
-      var out = [];
-      function page(off) { return api('GET', path + '&limit=1000&offset=' + off).then(function (rows) { rows = rows || []; out = out.concat(rows); return rows.length < 1000 ? out : page(off + 1000); }); }
-      return page(0);
+    // список целиком: PostgREST отдаёт не больше 1000 строк за раз — дальше страницами. Страница — «после последней строки»
+    // по уникальному ключу keys (1–2 столбца), а не сдвигом: строка, добавленная или удалённая между страницами,
+    // не повторяет и не теряет другие (CQ4). shortcut: страница = 1000 (max-rows Supabase); его уменьшат — поднять здесь тоже
+    function apiAll(path, keys) {
+      var out = [], q = function (v) { return '"' + String(v).replace(/(["\\])/g, '\\$1') + '"'; };
+      function page(last) {
+        var p = path + '&order=' + keys.join(',') + '&limit=1000';
+        if (last) p += keys.length === 1 ? '&' + keys[0] + '=gt.' + encodeURIComponent(last[keys[0]])
+          : '&or=' + encodeURIComponent('(' + keys[0] + '.gt.' + q(last[keys[0]]) + ',and(' + keys[0] + '.eq.' + q(last[keys[0]]) + ',' + keys[1] + '.gt.' + q(last[keys[1]]) + '))');
+        return api('GET', p).then(function (rows) { rows = rows || []; out = out.concat(rows); return rows.length < 1000 ? out : page(rows[rows.length - 1]); });
+      }
+      return page(null);
     }
     Store.sb = { url: URL, key: KEY, api: api, all: apiAll, uid: function () { return sess && sess.user.id; },
       token: function () { return fresh().then(function (x) { return x && x.access_token; }); },

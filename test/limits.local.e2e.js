@@ -1,4 +1,5 @@
-/* Больше 1000 строк (предел PostgREST за один ответ): новые люди видны в «Люди» и в выборе друзей, отметки уроков — все (круг 47).
+/* Больше 1000 строк (предел PostgREST за один ответ): новые люди видны в «Люди» и в выборе друзей, отметки уроков — все (круг 47);
+   человек, ушедший между страницами, не прячет других (CQ4).
    Если людей меньше 1100, тест добавляет выдуманных (и убирает их в конце).
    Только ЛОКАЛЬНЫЙ стек: SITE=http://127.0.0.1:8800/index.html SB_SECRET=... SB_ANON=... PGHOST=127.0.0.1 PGPORT=54322 PGUSER=supabase_admin PGPASSWORD=... node test/limits.local.e2e.js */
 'use strict';
@@ -11,7 +12,7 @@ if (!SK || !PK || !/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(SITE) || !/^htt
 const sql = (s) => execFileSync('psql', ['-U', process.env.PGUSER || 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-qtAX', '-c', s], { encoding: 'utf8' }).trim();
 const H = { apikey: SK, Authorization: 'Bearer ' + SK, 'Content-Type': 'application/json' };
 const L = (x) => String(x).replace(/\d/g, (d) => 'abcdefghij'[d]);
-const PASS = 'Lim-pass-12', N = Date.now() % 1e6;
+const PASS = 'Lim-pass-12', N = Date.now() % 1e6, V = '00000000-0000-4000-8000-0000000000aa';
 let passed = 0, failed = 0;
 async function step(name, fn) {
   try { await fn(); passed++; console.log('  ok   ' + name); }
@@ -51,11 +52,30 @@ async function mk(tag) {
       const n = await p.evaluate(() => Object.keys(Store.auth.current().done).filter((k) => /^lim:/.test(k)).length);
       assert.strictEqual(n, 1100);
     });
+    await step('a person removed between pages does not hide anyone else (CQ4)', async () => {
+      // самый первый в любом порядке (id и дата); уходит, пока сайт читает людей страницами
+      sql(R + "insert into auth.users(id, email, aud, role) values ('" + V + "', 'limvictim" + N + "@test.local', 'authenticated', 'authenticated'); " +
+        "insert into public.profiles(id, name, created_at) values ('" + V + "', 'Lim victim', '2000-01-01')");
+      const p2 = await ctx.newPage(); p2.on('pageerror', (e) => errs.push(e.message));
+      let cut = false;
+      await p2.route(/\/rest\/v1\/profiles\?select=id,name,avatar_url/, async (x) => {
+        const res = await x.fetch();
+        if (!cut && !/[?&](id=gt|or=)|offset=[1-9]/.test(x.request().url())) { cut = true; sql("delete from auth.users where id = '" + V + "'"); }
+        return x.fulfill({ response: res });
+      });
+      await p2.goto(SITE + '#/chats'); await p2.waitForSelector('.side', { timeout: 15000 });
+      const got = await p2.evaluate(() => Social.users().then((m) => Object.keys(m)));
+      const all = sql('select id from public.profiles where confirmed').split('\n'), seen = new Set(got);
+      const lost = all.filter((id) => !seen.has(id));
+      assert.ok(cut && !lost.length, JSON.stringify({ cut, lost: lost.length, n: got.length }));
+      await p2.close();
+    });
     await step('no page errors', async () => assert.deepStrictEqual(errs, []));
   } catch (e) { failed++; console.log('  FAIL ' + (e && e.message || e)); }
   finally {
     await b.close();
     if (fill) sql("delete from auth.users where email like 'limfill%x" + N + "@test.local'");
+    sql("delete from auth.users where id = '" + V + "'");
   }
   console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

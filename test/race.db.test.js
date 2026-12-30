@@ -266,6 +266,25 @@ async function step(name, fn) {
     assert.ok(r[0].ok, r[0].err);
     assert.strictEqual(admin("select count(*) from public.chats where id = " + q(g)), '0');
   });
+  // ворота установки не делят ключ с замком почты: почта с тем же hashtext при регистрации не морозит запросы сайта (CR1)
+  await step('a sign-up whose email hashes like the setup gate does not hold up site requests (CR1)', async () => {
+    const em = 'cr0q8wc6@test.local';
+    assert.strictEqual(admin("select hashtext(public.email_key('" + em + "')) = hashtext('aac_setup')"), 't', 'the email still collides with the old key');
+    const u1 = user(), u2 = user();
+    const h = one(u1, "begin; select public.api_pre_request(); select pg_sleep(3); commit;"); await sleep(300);   // идущий запрос сайта
+    const su = bg("begin; insert into auth.users(email, raw_user_meta_data) values ('" + em + "', '{\"name\":\"Cr\",\"invite\":\"TEST\"}'); select pg_sleep(2); commit;"); await sleep(300);
+    const t0 = Date.now(), r = await one(u2, 'select public.api_pre_request()'), ms = Date.now() - t0;
+    await Promise.all([h, su]);
+    assert.ok(r.ok, r.err); assert.ok(ms < 1000, 'a site request waited ' + ms + ' ms');
+  });
+  // «занято» внутри функции сайта (тут — lock_timeout, класс 55) уходит в браузер как sc_err_busy с тем же кодом, без подробностей (CR4)
+  await step('a lock timeout inside a site function reaches the client as sc_err_busy, same code, no details (CR4)', async () => {
+    const a = user(), b = user();
+    const h = bg('begin; lock table public.friend_requests in share mode; select pg_sleep(2); commit;'); await sleep(300);
+    const r = await one(a, "\\set VERBOSITY verbose\nset lock_timeout = '200ms';\nselect public.sc_friend_request(" + q(b) + ')');
+    await h;
+    assert.ok(!r.ok && /ERROR:\s+55P03: sc_err_busy\n/.test(r.err) && !/DETAIL|HINT|canceling/.test(r.err), r.err);
+  });
   // две уборки сразу: вторая сразу уходит (0), первая убирает всё (CO1)
   await step('expired purge: two at once — the second returns 0 at once', async () => {
     const a = user(), b = user(); friends(a, b);

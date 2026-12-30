@@ -83,7 +83,8 @@
     var data = (e && e.data) || {};
     var msg = String(data.message || (e && e.message) || '');
     var m = msg.match(/sc_err_[a-z_]+/);
-    var code = m ? m[0] : (/row-level security|permission denied/i.test(msg) ? 'sc_err_no_rights'
+    // deadlock и конфликт записи (40P01/40001), которые база не перехватила, — «сервер занят» (CR4)
+    var code = m ? m[0] : /^40(P01|001)$/.test(String(data.code || '')) ? 'sc_err_busy' : (/row-level security|permission denied/i.test(msg) ? 'sc_err_no_rights'
       : (/failed to fetch|networkerror|load failed/i.test(msg) ? 'err_network' : 'sc_err_generic'));
     var hint = data.hint != null ? parseInt(data.hint, 10) : null;
     var x = scErr(code, isNaN(hint) ? null : hint);
@@ -781,18 +782,18 @@
   function profiles(force) {
     if (!force && profCache && Date.now() - profAt < 30000) return Promise.resolve(profCache);
     // pub_prefs — та часть prefs, что видна всем (титул, стиль ника и сообщений)
-    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}&order=created_at.asc,id.asc';   // все, не первые 1000
-    return sb().compat(function () { return sb().all(q.replace('{p}', 'pub_prefs')); },
-      function () { return sb().all(q.replace('{p}', 'prefs')); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
+    var q = '/rest/v1/profiles?select=id,name,avatar_url,frame,xp,role,{p}';   // все, не первые 1000 (порядок — не важен: карта по id)
+    return sb().compat(function () { return sb().all(q.replace('{p}', 'pub_prefs'), ['id']); },
+      function () { return sb().all(q.replace('{p}', 'prefs'), ['id']); }).then(function (rows) {   // старая база: столбца pub_prefs ещё нет
       var m = Object.create(null); (rows || []).forEach(function (p) { m[p.id] = sbUser(p); });
       profCache = m; profAt = Date.now(); return m;
     });
   }
   function sbFacts(me) {
     return Promise.all([
-      sb().all('/rest/v1/friend_requests?select=from_id,to_id,created_at&order=from_id,to_id'),
-      sb().all('/rest/v1/friendships?select=user_a,user_b,created_at&order=user_a,user_b'),
-      sb().all('/rest/v1/user_marks?select=target_id,pinned,blocked,removed&order=target_id')
+      sb().all('/rest/v1/friend_requests?select=from_id,to_id,created_at', ['from_id', 'to_id']),
+      sb().all('/rest/v1/friendships?select=user_a,user_b,created_at', ['user_a', 'user_b']),
+      sb().all('/rest/v1/user_marks?select=target_id,pinned,blocked,removed', ['target_id'])
     ]).then(function (r) {
       var f = { friends: {}, incoming: {}, outgoing: {}, marks: {} };
       (r[0] || []).forEach(function (x) { if (x.to_id === me) f.incoming[x.from_id] = x.created_at; else if (x.from_id === me) f.outgoing[x.to_id] = x.created_at; });
@@ -826,7 +827,7 @@
     rows = rows || [];
     var ids = rows.filter(function (m) { return !m.deleted && m.kind !== 'system'; }).map(function (m) { return m.id; });
     if (!ids.length) return Promise.resolve(rows.map(function (m) { return sbMsg(m, []); }));
-    return sb().all('/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')&order=message_id,user_id').then(function (rs) {   // 60 сообщений × 50 человек > 1000
+    return sb().all('/rest/v1/reactions?select=message_id,user_id,emoji&message_id=in.(' + ids.join(',') + ')', ['message_id', 'user_id']).then(function (rs) {   // 60 сообщений × 50 человек > 1000
       return rows.map(function (m) { return sbMsg(m, rs); });
     });
   }
@@ -914,7 +915,7 @@
       return Promise.all([
         api('GET', '/rest/v1/chats?select=*&id=eq.' + enc(id)),
         api('GET', '/rest/v1/chat_members?select=*&chat_id=eq.' + enc(id)),
-        sb().all('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id) + '&order=user_id'),
+        sb().all('/rest/v1/chat_bans?select=user_id,until&chat_id=eq.' + enc(id), ['user_id']),
         profiles(),
         rpc('sc_read_state', { p_chat: id }).catch(function () { return null; }),   // старая база — время из строки участника
         rpc('sc_muted', { p_chat: id }).catch(function () { return null; }),   // «без звука» — только своё и только отсюда (BH1)
@@ -1496,7 +1497,7 @@
       sc_n_message: '{name}: הודעות חדשות ({n})', sc_n_request: '{name} רוצה להיות חבר שלך', sc_n_accepted: '{name} אישר/ה את בקשת החברות',
       sc_n_added: '{name} הוסיף/ה אותך לקבוצה', sc_n_all: 'כל ההתראות',
       sc_today: 'היום', sc_yesterday: 'אתמול', sc_just_now: 'עכשיו', sc_min_ago: 'לפני {n} דק׳', sc_h_ago: 'לפני {n} שע׳',
-      sc_err_generic: 'משהו השתבש, נסו שוב', sc_err_auth: 'צריך להתחבר מחדש', sc_err_self: 'זה אתה 🙂',
+      sc_err_generic: 'משהו השתבש, נסו שוב', sc_err_busy: 'השרת עמוס כרגע. אפשר לנסות שוב', sc_err_auth: 'צריך להתחבר מחדש', sc_err_self: 'זה אתה 🙂',
       sc_err_no_user: 'המשתמש לא נמצא', sc_err_blocked: 'אי אפשר: יש חסימה בין המשתמשים', sc_err_not_friends: 'אפשר לכתוב רק לחברים',
       sc_err_no_request: 'הבקשה כבר לא בתוקף', sc_err_not_member: 'אתה לא בצ׳אט הזה', sc_err_no_rights: 'אין לך הרשאה לזה',
       sc_err_only_admins: 'בקבוצה הזו רק מנהלים כותבים', sc_err_restricted: 'הוגבלת בקבוצה הזו',
@@ -1518,7 +1519,7 @@
       sc_n_message: '{name}: новые сообщения ({n})', sc_n_request: '{name} хочет добавить тебя в друзья', sc_n_accepted: '{name} принял(а) заявку в друзья',
       sc_n_added: '{name} добавил(а) тебя в группу', sc_n_all: 'Все уведомления',
       sc_today: 'Сегодня', sc_yesterday: 'Вчера', sc_just_now: 'только что', sc_min_ago: '{n} мин назад', sc_h_ago: '{n} ч назад',
-      sc_err_generic: 'Что-то пошло не так, попробуй ещё раз', sc_err_auth: 'Нужно войти заново', sc_err_self: 'Это ты 🙂',
+      sc_err_busy: 'Сервер сейчас занят. Попробуй ещё раз', sc_err_generic: 'Что-то пошло не так, попробуй ещё раз', sc_err_auth: 'Нужно войти заново', sc_err_self: 'Это ты 🙂',
       sc_err_no_user: 'Пользователь не найден', sc_err_blocked: 'Нельзя: между вами блокировка', sc_err_not_friends: 'Писать можно только друзьям',
       sc_err_no_request: 'Заявка уже недействительна', sc_err_not_member: 'Тебя нет в этом чате', sc_err_no_rights: 'Нет прав на это действие',
       sc_err_only_admins: 'В этой группе пишут только админы', sc_err_restricted: 'Тебя ограничили в этой группе',
@@ -1540,7 +1541,7 @@
       sc_n_message: '{name}: new messages ({n})', sc_n_request: '{name} wants to be your friend', sc_n_accepted: '{name} accepted your friend request',
       sc_n_added: '{name} added you to a group', sc_n_all: 'All notifications',
       sc_today: 'Today', sc_yesterday: 'Yesterday', sc_just_now: 'just now', sc_min_ago: '{n} min ago', sc_h_ago: '{n} h ago',
-      sc_err_generic: 'Something went wrong, please try again', sc_err_auth: 'Please log in again', sc_err_self: 'That is you 🙂',
+      sc_err_generic: 'Something went wrong, please try again', sc_err_busy: 'The server is busy right now. Please try again', sc_err_auth: 'Please log in again', sc_err_self: 'That is you 🙂',
       sc_err_no_user: 'User not found', sc_err_blocked: 'Not possible: one of you blocked the other', sc_err_not_friends: 'You can only message friends',
       sc_err_no_request: 'This request is no longer valid', sc_err_not_member: 'You are not in this chat', sc_err_no_rights: 'You don’t have permission for this',
       sc_err_only_admins: 'Only admins can write in this group', sc_err_restricted: 'You are restricted in this group',

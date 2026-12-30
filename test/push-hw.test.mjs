@@ -25,8 +25,17 @@ globalThis.__webpush = {
 let handler = null;
 globalThis.Deno = { env: { get: (k) => ({ SUPABASE_URL: 'https://x.supabase.co', SUPABASE_SECRET_KEYS: '{"default":"sb_secret_x"}' })[k] }, serve: (fn) => { handler = fn; } };
 const J = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'Content-Type': 'application/json' } });
-// как PostgREST: не больше 1000 строк за запрос (max_rows), limit/offset для страниц
-const page = (rows, q) => { const off = Number(q.get('offset')) || 0; return rows.slice(off, off + Math.min(Number(q.get('limit')) || 1000, 1000)); };
+// как PostgREST: order, «после последней» (col=gt.v или or=(a.gt."v",and(a.eq."v",b.gt."w"))), offset, не больше 1000 строк (max_rows)
+const unq = (v) => v.replace(/^"|"$/g, '').replace(/\\(.)/g, '$1');
+const page = (rows, q) => {
+  const ks = (q.get('order') || '').split(',').filter(Boolean);
+  let r = rows.slice().sort((a, b) => { for (const k of ks) { if (a[k] < b[k]) return -1; if (a[k] > b[k]) return 1; } return 0; });
+  for (const k of ks) q.getAll(k).filter((g) => g.startsWith('gt.')).forEach((g) => { r = r.filter((x) => x[k] > g.slice(3)); });
+  const m = /^\((\w+)\.gt\.("(?:[^"\\]|\\.)*"),and\(\1\.eq\.\2,(\w+)\.gt\.("(?:[^"\\]|\\.)*")\)\)$/.exec(q.get('or') || '');
+  if (m) { const a = unq(m[2]), b = unq(m[4]); r = r.filter((x) => x[m[1]] > a || (x[m[1]] === a && x[m[3]] > b)); }
+  const off = Number(q.get('offset')) || 0;
+  return r.slice(off, off + Math.min(Number(q.get('limit')) || 1000, 1000));
+};
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url), m = init.method || 'GET', q = u.searchParams;
   const p = u.pathname.replace('/rest/v1/', '');
@@ -41,14 +50,18 @@ globalThis.fetch = async (url, init = {}) => {
   }
   if (p === 'push_subs') {
     const ids = (q.get('user_id') || '').replace(/^in\.\(|\)$/g, '').split(',').filter(Boolean);
-    const eps = q.get('endpoint') ? q.get('endpoint').replace(/^in\.\(|^eq\.|\)$/g, '').split(',').map((e) => e.replace(/^"|"$/g, '')) : null;
+    const epf = q.getAll('endpoint').find((v) => !v.startsWith('gt.'));
+    const eps = epf ? epf.replace(/^in\.\(|^eq\.|\)$/g, '').split(',').map((e) => e.replace(/^"|"$/g, '')) : null;
     const kn = q.get('key_norm') ? q.get('key_norm').replace(/^eq\./, '') : null;   // ключ устройства (BK3/BK4)
-    return J(page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))
-      && (!kn || s.p256dh.replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_') === kn)), q));
+    const res = page(W.subs.filter((s) => (!ids.length || ids.includes(s.user_id)) && (!eps || eps.includes(s.endpoint))
+      && (!kn || s.p256dh.replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_') === kn)), q);
+    if (W.between) { const f = W.between; W.between = null; f(); }   // строку меняют, пока читаются страницы (CQ4)
+    return J(res);
   }
   if (p === 'profiles' && q.get('role')) return J(W.profiles.filter((x) => x.role === 'admin'));
-  if (p === 'profiles' && !q.get('id')) return J(page(W.profiles, q));
-  if (p === 'profiles') { const ids = q.get('id').replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
+  const idf = q.getAll('id').find((v) => !v.startsWith('gt.'));
+  if (p === 'profiles' && !idf) return J(page(W.profiles, q));
+  if (p === 'profiles') { const ids = idf.replace(/^in\.\(|^eq\.|\)$/g, '').split(','); return J(page(W.profiles.filter((x) => ids.includes(x.id)), q)); }
   if (p === 'hw_done') return J(page(W.done, q));
   if (p === 'push_log' && m === 'POST') { const rows = JSON.parse(init.body).filter((r) => !W.log.has(r.key)); rows.forEach((r) => { W.log.add(r.key); W.logAt[r.key] = Date.now(); }); return J(rows); }
   if (p === 'push_log' && m === 'DELETE') {
@@ -148,6 +161,15 @@ await step('28.12: more than 1000 people with push — everyone is reached (list
   W.now = new RealDate('2026-11-04T09:05:00Z');
   const r = await tick();
   assert.strictEqual(r.body.sent, 1500);
+});
+await step('CQ4: a device removed while the list is read page by page does not hide anyone else', async () => {
+  reset(); W.subs = []; W.profiles = [];
+  for (let i = 0; i < 1500; i++) { W.subs.push(sub('u' + String(i).padStart(4, '0'), 'ru')); W.profiles.push({ id: 'u' + String(i).padStart(4, '0'), prefs: {} }); }
+  W.between = () => { W.subs.shift(); };   // после первой страницы общего списка уходит самое первое устройство
+  W.now = new RealDate('2026-11-04T09:05:00Z');
+  const r = await tick();
+  assert.strictEqual(r.body.sent, 1499);
+  assert.strictEqual(new Set(W.sent.map((x) => x.endpoint)).size, 1499);
 });
 await step('round 4: bad input (null body, id not a number) → 400, not 500', async () => {
   const call = async (body, tok) => (await handler(new Request('https://f/push', { method: 'POST', body, headers: tok ? { Authorization: 'Bearer ' + tok } : {} }))).status;

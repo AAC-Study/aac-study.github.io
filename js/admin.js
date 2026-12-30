@@ -37,7 +37,10 @@
     inviteSet: function (code) { return sb().rpc('admin_invite_set', { p_code: code }); },
     people: function () {   // бан и т. п. видит только админ; на старой базе — прежнее чтение
       return sb().compat(function () { return sb().rpc('admin_people'); },
-        function () { return sb().all('/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at&order=created_at.asc,id.asc'); });
+        function () {   // страницы — по id (CQ4), показ — как раньше, по дате
+          return sb().all('/rest/v1/profiles?select=id,name,role,banned,xp,avatar_url,frame,created_at', ['id'])
+            .then(function (r) { return r.sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1; }); });
+        });
     },
     ban: function (id, on) { return sb().rpc('admin_ban', { p_user: id, p_on: on }); }
   } : {
