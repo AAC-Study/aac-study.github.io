@@ -166,6 +166,8 @@
     var URL = String(cfg.SUPABASE_URL).replace(/\/+$/, '');
     var KEY = cfg.SUPABASE_ANON_KEY;
     var sess = U.storage.get('sb_session', null);   // {access_token, refresh_token, expires_at, user:{id,email}}
+    // часы сервера минус часы устройства — из заголовка Date каждого ответа (до первого — от черновиков): «раз в сутки» по серверу (DG2)
+    var skew = Number(U.storage.get('srv_off', 0)) || 0;
     var me = null;            // профиль
     var done = {};            // ключи полученных очков
     var refreshing = null;
@@ -205,6 +207,8 @@
       var b = body == null ? undefined : (opts.raw ? body : JSON.stringify(body));
       var tries = 0;
       function go() { return fetch(URL + path, { method: method, headers: h, body: b, keepalive: !!opts.keepalive }).then(function (res) {
+        var srv = Date.parse((res.headers && res.headers.get('date')) || '');
+        if (srv) skew = srv - Date.now();
         return res.text().then(function (txt) {
           var data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = txt; }
           // база занята моими же запросами (не больше 4 сразу, CP1) — повторяем чуть позже, человек этого не видит
@@ -544,7 +548,7 @@
       passChangedAt: function () {
         if (!sess) return Promise.resolve(null);
         return api('GET', '/rest/v1/pass_changes?select=changed_at&user_id=eq.' + sess.user.id)
-          .then(function (r) { return r && r[0] ? new Date(r[0].changed_at) : null; }, function () { return null; });
+          .then(function (r) { return r && r[0] ? new Date(Date.parse(r[0].changed_at) - skew) : null; }, function () { return null; });   // по часам устройства
       },
       setPassword: function (pw) {
         if (!sess) return err('no_session');

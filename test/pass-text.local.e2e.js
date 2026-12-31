@@ -35,6 +35,24 @@ async function step(name, fn) {
       assert.strictEqual(await set('Ptx-new-2222'), 'ok');
       assert.strictEqual(await set('Ptx-new-3333'), 'err_pass_cooldown');
     });
+    // часы устройства на 30 ч вперёд: смена «давно» по ним, но по серверу — только что (DG2)
+    await step('device clock 30 h ahead: the change counts as just now (server time), the 24 h text stays', async () => {
+      const c2 = await b.newContext({ serviceWorkers: 'block' });
+      await c2.addInitScript(() => {
+        const D = Date, off = 30 * 3600 * 1000;
+        class FD extends D { constructor(...a) { if (a.length) super(...a); else super(D.now() + off); } static now() { return D.now() + off; } }
+        window.Date = FD;
+      });
+      await c2.route(/^(?!http:\/\/127\.0\.0\.1)/, (r) => r.abort());
+      await c2.route('**/js/config.js*', async (r) => { const res = await r.fetch(); return r.fulfill({ response: res, body: (await res.text()) + "\nwindow.APP_CONFIG.EMAIL_DOMAINS = ['test.local'];\n" }); });
+      const q = await c2.newPage();
+      await q.goto(SITE); await q.evaluate(() => { localStorage.clear(); localStorage.setItem('lang', '"ru"'); }); await q.reload();
+      await q.fill('#f-email', email); await q.fill('#f-pass', 'Ptx-new-2222'); await q.click('form button[type=submit]'); await q.waitForSelector('.side', { timeout: 15000 });
+      const age = await q.evaluate(() => Store.auth.passChangedAt().then((d) => Date.now() - d.getTime()));
+      assert.ok(age >= -5000 && age < 120000, 'age by device clock after the server offset: ' + age);
+      assert.strictEqual(await q.evaluate(() => Store.auth.setPassword('Ptx-new-4444').then(() => 'ok', (e) => e.code)), 'err_pass_cooldown');
+      await c2.close();
+    });
   } finally {
     await b.close();
     await fetch(URL + '/auth/v1/admin/users/' + u.id, { method: 'DELETE', headers: { apikey: SK, Authorization: 'Bearer ' + SK } });

@@ -2625,6 +2625,18 @@ step('round 53/54: Auth journal rows of one person beyond 60 are not written, th
   for (let i = 0; i < 3; i++) ok(st, rpc('sc_create_group', q('Mine ' + 'abc'[i]) + ", '{}'"));
   assert.ok(/sc_err_rate/.test(fails(st, rpc('sc_create_group', "'Mine d', '{}'"))), 'student: 3 groups then wait');
 });
+step('round 55: own file data (user_metadata) over 512 bytes and Storage data over 2 KB are refused; long User-Agent is cut (DH1, DH3)', function () {
+  const o = newUser('Dh own'), R = "insert into storage.objects(bucket_id, name, owner, metadata, user_metadata) values ('avatars', ";
+  admin(R + q(o + '/ok.jpg') + ", " + q(o) + ", '{\"size\": 10, \"mimetype\": \"image/jpeg\", \"eTag\": \"x\"}', null)");
+  admin(R + q(o + '/ok2.jpg') + ", " + q(o) + ", '{\"size\": 10, \"mimetype\": \"image/jpeg\"}', '{\"a\": 1}')");
+  for (const [what, md, um, nm] of [['user_metadata', "'{}'", "jsonb_build_object('pad', repeat('x', 600))", 'b1.jpg'],
+                                     ['metadata', "jsonb_build_object('cacheControl', repeat('x', 3000))", 'null', 'b2.jpg']]) {
+    assert.throws(() => admin(R + q(o + '/' + nm) + ', ' + q(o) + ', ' + md + ', ' + um + ')'), /file_meta_too_big/, what);
+  }
+  assert.throws(() => admin("update storage.objects set user_metadata = jsonb_build_object('pad', repeat('y', 900)) where name = " + q(o + '/ok.jpg')), /file_meta_too_big/, 'update too');
+  admin("update storage.objects set last_accessed_at = now() where name = " + q(o + '/ok.jpg'));   // другие правки строки — как раньше
+  assert.strictEqual(admin("insert into auth.sessions(user_id, user_agent) values (" + q(o) + ", repeat('M', 7000)) returning char_length(user_agent)"), '512');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

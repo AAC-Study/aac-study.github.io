@@ -1906,6 +1906,37 @@ do $t$ begin
   create trigger aac_storage_quota before insert or update of bucket_id, name, metadata on storage.objects for each row execute function public.storage_quota();
 exception when others then raise notice 'storage trigger: %', sqlerrm;
 end $t$;
+-- свои данные файла (поле metadata формы / заголовок x-metadata) Storage кладёт в user_metadata без проверки — до ~1 МБ на файл.
+-- Сайт их не шлёт; данные самого Storage (eTag, size, mimetype…) — ~250 байт. Тот же код — в hotfix-storage-meta.sql (круг 55, DH1)
+create or replace function public.aac_storage_meta() returns trigger
+language plpgsql set search_path = '' as $$
+declare n jsonb := to_jsonb(new); o jsonb := case when tg_op = 'UPDATE' then to_jsonb(old) end;   -- jsonb: в старом Storage нет user_metadata
+begin
+  if (o is null or n->'user_metadata' is distinct from o->'user_metadata' or n->'metadata' is distinct from o->'metadata')
+     and (octet_length(coalesce((n->'user_metadata')::text, '')) > 512 or octet_length(coalesce((n->'metadata')::text, '')) > 2048) then
+    raise exception 'file_meta_too_big' using errcode = '42501';
+  end if;
+  return new;
+end $$;
+revoke execute on function public.aac_storage_meta() from public, anon, authenticated;
+do $t$ begin
+  drop trigger if exists aac_storage_meta on storage.objects;
+  create trigger aac_storage_meta before insert or update on storage.objects for each row execute function public.aac_storage_meta();
+exception when others then raise notice 'storage meta trigger: %', sqlerrm;
+end $t$;
+-- браузер при входе пишет в auth.sessions свой User-Agent — до ~7 КБ на вход; режем до 512 знаков и никогда не отказываем (DH3)
+create or replace function public.aac_session_ua() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if char_length(new.user_agent) > 512 then new.user_agent := left(new.user_agent, 512); end if;
+  return new;
+end $$;
+revoke execute on function public.aac_session_ua() from public, anon, authenticated;
+do $t$ begin
+  drop trigger if exists aac_session_ua on auth.sessions;
+  create trigger aac_session_ua before insert or update of user_agent on auth.sessions for each row execute function public.aac_session_ua();
+exception when others then raise notice 'sessions trigger: %', sqlerrm;
+end $t$;
 
 -- аватарки, которые уже не стоят ни у кого в профиле (сменили, убрали, аккаунт удалён), старше часа.
 -- Удаляет их функция push (hw_tick) через Storage API, как и файлы чата.

@@ -26,6 +26,7 @@ const OTHER = {
   report_too_big: 'отчёт режется в браузере раньше', not_found: 'нет такого (данные сайта)', bad_invite: 'admin.js → adm_invite_bad',
   ban_admin: 'админка не даёт кнопку бана админу', ban_self: 'админка не даёт кнопку бана себе', not_admin: 'админские RPC сайт зовёт только у админа',
   bad_name_bidi: 'store.js mapAuthErr → err_name_bidi (i18n.js)', busy: 'PT429: store.js http() молча повторяет запрос',
+  file_meta_too_big: 'свои данные файла (user_metadata) больше 512 байт — сайт их не шлёт (DH1)',
 };
 const missing = [];
 for (const c of raised) {
