@@ -2650,7 +2650,7 @@ step('round 56: support messages have their own 10 MB, site admins delete there,
   admin("update public.sc_quota set n = 50000000 where user_id = " + q(s) + " and kind = 'store'");
   ok(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'store full, support still works')");
   admin("update public.sc_quota set n = 10000000 where user_id = " + q(s) + " and kind = 'sup_store'");
-  fails(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'too much')", 'sc_err_store_full');
+  fails(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'too much')", 'sc_err_sup_full');
   admin("update public.sc_quota set n = 1000 where user_id = " + q(s) + " and kind = 'sup_store'");
   const am = ok(adm, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'admin answer') returning id");
   admin("insert into public.sc_quota(user_id, kind, n, win) values (" + q(adm) + ", 'sup_store', 10000000, now()) on conflict (user_id, kind) do update set n = 10000000");
@@ -2658,7 +2658,7 @@ step('round 56: support messages have their own 10 MB, site admins delete there,
   // снятый админ уходит из чужой поддержки; в своей — с пределом, как все (прошлые ответы в счётчике остаются)
   admin("update public.profiles set role = 'student' where id = " + q(adm));
   const own = ok(adm, rpc('sc_support_open', ''));
-  fails(adm, "insert into public.messages(chat_id, body) values (" + q(own) + ", 'ex-admin over the cap')", 'sc_err_store_full');
+  fails(adm, "insert into public.messages(chat_id, body) values (" + q(own) + ", 'ex-admin over the cap')", 'sc_err_sup_full');
   admin("update public.profiles set role = 'admin' where id = " + q(adm));
   fails(s, rpc('sc_delete_message', am), 'sc_err_no_rights');   // автор поддержки чужое не удаляет
   ok(adm, rpc('sc_delete_message', m1));   // админ сайта — может
@@ -2667,6 +2667,8 @@ step('round 56: support messages have their own 10 MB, site admins delete there,
   admin("delete from auth.users where id = " + q(s));
   assert.ok(Number(admin("select count(*) from public.messages where chat_id = " + q(sid))) >= 3, 'history kept');
   fails(adm, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'anyone there?')", 'sc_err_no_user');
+  fails(adm, "update public.messages set body = 'edited later' where id = " + am, 'sc_err_no_user');   // только чтение (DK2)
+  fails(adm, rpc('sc_react', am + ", " + q(admin("select id from public.sc_emoji where kind = 'reaction' limit 1"))), 'sc_err_no_user');
   ok(adm, rpc('sc_delete_message', am));   // убрать — можно
   const s2 = newUser('Dj sup two'), sid2 = ok(s2, rpc('sc_support_open', ''));
   ok(adm, "insert into public.messages(chat_id, body) values (" + q(sid2) + ", 'live thread works')");

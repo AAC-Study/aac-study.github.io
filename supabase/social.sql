@@ -1045,6 +1045,7 @@ begin
   if m.user_id is null or not public.me_ok() then raise exception 'sc_err_not_member'; end if;
   if c.kind = 'direct' and not exists(select 1 from public.chat_members k where k.chat_id = c.id and k.user_id <> old.sender_id
                                       and public.sc_are_friends(old.sender_id, k.user_id)) then raise exception 'sc_err_not_friends'; end if;
+  if c.kind = 'support' and not public.sc_support_alive(c) then raise exception 'sc_err_no_user'; end if;   -- тред удалённого — только чтение (DK2)
   if c.kind = 'group' and m.role = 'member' then
     if c.only_admins then raise exception 'sc_err_only_admins'; end if;
     if m.restricted_until is not null and m.restricted_until > now() then raise exception 'sc_err_restricted'; end if;
@@ -1664,6 +1665,7 @@ begin
     delete from public.reactions where message_id = p_msg and user_id = me; res := 'removed';
   else
     if not exists(select 1 from public.sc_emoji e where e.kind = 'reaction' and e.id = p_emoji) then raise exception 'sc_err_generic'; end if;   -- только из набора сайта
+    if c.kind = 'support' and not public.sc_support_alive(c) then raise exception 'sc_err_no_user'; end if;   -- DK2
     perform public.sc_rate_take('react', 20, 1);
     if c.kind = 'direct' then
       -- в личке — только пока друзья (как и писать), и без блокировки
@@ -2317,6 +2319,7 @@ begin
   if un is not null and (un is distinct from uo or bn > bo) then
     if not public.quota_take(un, k, case when un is distinct from uo then bn else bn - bo end,
                              case when me is distinct from un or sup or (sm and public.is_admin()) then 9000000000000000000 when sm then 10000000 else 50000000 end, interval '1000 years') then
+      if sm then raise exception 'sc_err_sup_full'; end if;   -- своё место у поддержки — свой текст (DL3)
       raise exception 'sc_err_store_full';
     end if;
   end if;

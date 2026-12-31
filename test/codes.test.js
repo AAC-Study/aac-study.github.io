@@ -28,6 +28,7 @@ const OTHER = {
   bad_name_bidi: 'store.js mapAuthErr → err_name_bidi (i18n.js)', busy: 'PT429: store.js http() молча повторяет запрос',
   file_meta_too_big: 'свои данные файла (user_metadata) больше 512 байт — сайт их не шлёт (DH1)',
 };
+assert.ok(raised.has('sc_err_sup_full'), 'full support space has its own code (DL3)');
 const missing = [];
 for (const c of raised) {
   if (/^(sc_)?err_/.test(c)) { for (const l of ['he', 'ru', 'en']) if (!keys[l].has(c)) missing.push(c + ' (' + l + ')'); }
