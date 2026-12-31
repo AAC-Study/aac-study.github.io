@@ -214,7 +214,7 @@ await step('round 6: every body field that is read must have its type → 400', 
   assert.strictEqual(await call({ action: 'lesson', id: 'x', subject: 'db', title: 'str' }), 400);
   assert.strictEqual(await call({ action: 'lesson', id: 'x', subject: 'db', subjectName: [1] }), 400);
 });
-await step('round 6: "added to group" push — at most once per hour for the same adder, person and group', async () => {
+await step('round 6/56: "added to group" push — at most once per hour for the same adder and person, whatever the group (DJ3)', async () => {
   reset(); W.subs = [sub('f1', 'ru')]; W.now = new RealDate('2026-11-04T09:00:00Z');
   const social = () => handler(new Request('https://f/push', { method: 'POST', headers: { Authorization: 'Bearer u1' }, body: JSON.stringify({ action: 'social' }) }));
   W.notes = [{ id: 1, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
@@ -222,9 +222,9 @@ await step('round 6: "added to group" push — at most once per hour for the sam
   W.now = new RealDate('2026-11-04T09:10:00Z'); W.notes = [{ id: 2, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
   assert.strictEqual(W.sent.length, 1, 'kicked and added again within the hour: no second push');
   W.notes = [{ id: 3, user_id: 'f1', kind: 'added', chat_id: 'g2' }]; await social();
-  assert.strictEqual(W.sent.length, 2, 'another group is a new push');
-  W.now = new RealDate('2026-11-04T10:20:00Z'); W.notes = [{ id: 4, user_id: 'f1', kind: 'added', chat_id: 'g1' }]; await social();
-  assert.strictEqual(W.sent.length, 3, 'after an hour it may come again');
+  assert.strictEqual(W.sent.length, 1, 'a new group from the same person within the hour: no new push');
+  W.now = new RealDate('2026-11-04T10:20:00Z'); W.notes = [{ id: 4, user_id: 'f1', kind: 'added', chat_id: 'g1' }, { id: 5, user_id: 'f1', kind: 'added', chat_id: 'g3' }]; await social();
+  assert.strictEqual(W.sent.length, 2, 'after an hour it may come again, once for two groups at a time');
   W.notes = null; W.now = null;
 });
 await step('round 9: friend request push — at most once per hour per sender and person; "accepted" is not limited', async () => {

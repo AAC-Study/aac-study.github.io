@@ -236,6 +236,7 @@ begin
   -- дружба снимает и «отклонил»: иначе после будущего удаления из друзей настоящая заявка пришла бы тихо (круг 22, AS1)
   update public.user_marks set removed = false, declined_at = null where (owner_id = me and target_id = p_from) or (owner_id = p_from and target_id = me);
   update public.sc_notifications set seen = true where user_id = me and actor_id = p_from and kind = 'request';
+  delete from public.sc_notifications where user_id = p_from and actor_id = me and kind = 'accepted';   -- одно на пару (DJ3)
   insert into public.sc_notifications(user_id, kind, actor_id) values (p_from, 'accepted', me);
   return 'friend';
 end $$;
@@ -570,6 +571,18 @@ create index if not exists chat_restrictions_user on public.chat_restrictions(us
 create index if not exists chat_sent_user on public.chat_sent(user_id);
 create index if not exists user_marks_target on public.user_marks(target_id);
 create index if not exists sc_notifications_actor on public.sc_notifications(actor_id) where actor_id is not null;
+-- «добавил в группу» уходит вместе с группой (DJ3): один раз убираем оставшиеся от удалённых групп, дальше — каскад
+create index if not exists sc_notifications_chat on public.sc_notifications(chat_id) where chat_id is not null;
+do $t$ begin
+  if not exists(select 1 from pg_constraint where conname = 'sc_notifications_chat_fk') then
+    alter table public.sc_notifications add constraint sc_notifications_chat_fk foreign key (chat_id) references public.chats(id) on delete cascade not valid;
+    delete from public.sc_notifications n where n.chat_id is not null and not exists(select 1 from public.chats c where c.id = n.chat_id);
+    alter table public.sc_notifications validate constraint sc_notifications_chat_fk;
+  end if;
+end $t$;
+-- «принял заявку» — одно на пару: после каждого «удалить — снова дружить» копилось ещё одно (DJ3)
+delete from public.sc_notifications a using public.sc_notifications b
+  where a.kind = 'accepted' and b.kind = 'accepted' and a.user_id = b.user_id and a.actor_id = b.actor_id and a.id < b.id;
 
 alter table public.chats enable row level security;
 alter table public.chat_members enable row level security;
@@ -654,6 +667,12 @@ drop function if exists public.sc_link_norm(text);
 -- может ли пользователь загружать фото/файлы в этот чат (политика бакета)
 -- Быстрая проверка. Storage проверяет права в отдельной транзакции, которую откатывает, поэтому очередь здесь
 -- не помогает: точный подсчёт одновременных загрузок — в триггере storage_quota ниже (проверка 28.12, круг 2).
+-- автор чата поддержки ещё есть (он в участниках; в старых строках owner_id пуст — сверяем по direct_key)
+create or replace function public.sc_support_alive(c public.chats) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists(select 1 from public.chat_members k where k.chat_id = c.id and c.direct_key = 'support:' || k.user_id::text);
+$$;
+revoke execute on function public.sc_support_alive(public.chats) from public, anon, authenticated;
 -- права на файл в чате у p_user — и для проверки браузера, и для самой записи Storage (она без пользователя, круг 30, BG1)
 create or replace function public.sc_upload_rights(p_chat uuid, p_user uuid) returns void
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -668,6 +687,8 @@ begin
     select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
     if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends' using errcode = '42501'; end if;
     if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked' using errcode = '42501'; end if;
+  elsif c.kind = 'support' and not public.sc_support_alive(c) then
+    raise exception 'sc_err_no_user' using errcode = '42501';   -- DJ1
   elsif c.kind = 'group' and m.role not in ('owner', 'admin') then
     if c.only_admins then raise exception 'sc_err_only_admins' using errcode = '42501'; end if;
     if m.restricted_until is not null and m.restricted_until > now() then raise exception 'sc_err_restricted' using errcode = '42501'; end if;
@@ -711,7 +732,8 @@ begin
   select * into m from public.chat_members where chat_id = p_chat and user_id = p_user;
   if c.id is null or m.user_id is null then return false; end if;
   if c.kind = 'direct' then return p_what = 'pin'; end if;
-  if c.kind = 'support' then return false; end if;
+  -- поддержка: удалять (сообщения и их файлы) может админ сайта — иначе спам туда не убрать (DJ1); замков не берёт
+  if c.kind = 'support' then return p_what = 'delete' and exists(select 1 from public.profiles where id = p_user and role = 'admin'); end if;
   if m.role = 'owner' then return true; end if;
   if m.role = 'admin' then
     -- админ может всё, что могут обычные участники, плюс свои права
@@ -903,6 +925,8 @@ begin
       select user_id into other from public.chat_members where chat_id = c.id and user_id <> me limit 1;
       if other is null or not public.sc_are_friends(me, other) then raise exception 'sc_err_not_friends'; end if;
       if public.sc_blocked_either(me, other) then raise exception 'sc_err_blocked'; end if;
+    elsif c.kind = 'support' and not public.sc_support_alive(c) then
+      raise exception 'sc_err_no_user';   -- автор удалил аккаунт: история остаётся админам, но больше не растёт (DJ1)
     elsif c.kind = 'group' then
       adm := m.role in ('owner', 'admin');
       if not adm then
@@ -1609,7 +1633,7 @@ begin
   if mm.kind = 'system' and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
   if mm.sender_id is distinct from me and not public.sc_can(mm.chat_id, me, 'delete') then raise exception 'sc_err_no_rights'; end if;
   -- лимиты — по user_id, как у уборки (CO1): автор, поставившие реакции, владелец чата (снимется закреп), свой дневной
-  perform 1 from public.sc_quota q where (q.kind = 'store' and q.user_id in (select mm.sender_id
+  perform 1 from public.sc_quota q where (q.kind in ('store', 'sup_store') and q.user_id in (select mm.sender_id
       union select user_id from public.reactions where message_id = p_msg
       union select owner_id from public.chats where id = mm.chat_id and pinned_msg_id = p_msg))
       or (q.kind = 'write_day' and q.user_id = me)
@@ -1794,6 +1818,8 @@ begin
   if not pg_try_advisory_xact_lock(7020, 0) then return 0; end if;
   -- отметки пушей старше 30 дней больше ничего не решают (окна — минуты, часы, день); «урок» — навсегда
   delete from public.push_log where at < now() - interval '30 days' and key !~ '^l:';
+  -- уведомления старше 60 дней не нужны (заявка сама живёт в friend_requests); за раз — не больше 10 тыс. (DJ3)
+  delete from public.sc_notifications where id in (select id from public.sc_notifications where created_at < now() - interval '60 days' limit 10000);
   -- журнал Supabase Auth в базе: старше суток не нужен ничему нашему (DD1); за раз — не больше 100 тыс. строк
   begin
     delete from auth.audit_log_entries where id in (select a.id from auth.audit_log_entries a where a.created_at < now() - interval '1 day' limit 100000);
@@ -1907,11 +1933,15 @@ do $t$ begin
 exception when others then raise notice 'storage trigger: %', sqlerrm;
 end $t$;
 -- свои данные файла (поле metadata формы / заголовок x-metadata) Storage кладёт в user_metadata без проверки — до ~1 МБ на файл.
--- Сайт их не шлёт; данные самого Storage (eTag, size, mimetype…) — ~250 байт. Тот же код — в hotfix-storage-meta.sql (круг 55, DH1)
+-- Сайт их не шлёт; данные самого Storage (eTag, size, mimetype…) — ~250 байт. Имя — до 1024 байт в любом бакете: в старой базе
+-- его не проверяло ничто (2,5 КБ имени — ~65 КБ с индексами, DI1). Тот же код — в hotfix-storage-meta.sql (круги 55–56, DH1)
 create or replace function public.aac_storage_meta() returns trigger
 language plpgsql set search_path = '' as $$
 declare n jsonb := to_jsonb(new); o jsonb := case when tg_op = 'UPDATE' then to_jsonb(old) end;   -- jsonb: в старом Storage нет user_metadata
 begin
+  if (o is null or n->>'name' is distinct from o->>'name') and octet_length(n->>'name') > 1024 then
+    raise exception 'sc_err_generic' using errcode = '42501';   -- тот же ответ, что у правил бакетов (BT1)
+  end if;
   if (o is null or n->'user_metadata' is distinct from o->'user_metadata' or n->'metadata' is distinct from o->'metadata')
      and (octet_length(coalesce((n->'user_metadata')::text, '')) > 512 or octet_length(coalesce((n->'metadata')::text, '')) > 2048) then
     raise exception 'file_meta_too_big' using errcode = '42501';
@@ -1924,18 +1954,63 @@ do $t$ begin
   create trigger aac_storage_meta before insert or update on storage.objects for each row execute function public.aac_storage_meta();
 exception when others then raise notice 'storage meta trigger: %', sqlerrm;
 end $t$;
--- браузер при входе пишет в auth.sessions свой User-Agent — до ~7 КБ на вход; режем до 512 знаков и никогда не отказываем (DH3)
+-- браузер при входе пишет в auth.sessions свой User-Agent — до ~7 КБ на вход; режем до 512 байт (по границе знака)
+-- и никогда не отказываем (DH3, DI2)
 create or replace function public.aac_session_ua() returns trigger
 language plpgsql set search_path = '' as $$
 begin
-  if char_length(new.user_agent) > 512 then new.user_agent := left(new.user_agent, 512); end if;
+  new.user_agent := left(new.user_agent, 512);
+  while octet_length(new.user_agent) > 512 loop   -- знак — до 4 байт: за шаг лишнее не больше чем вчетверо
+    new.user_agent := left(new.user_agent, char_length(new.user_agent) - (octet_length(new.user_agent) - 509) / 4 - 1);
+  end loop;
   return new;
 end $$;
 revoke execute on function public.aac_session_ua() from public, anon, authenticated;
+-- каждый вход паролем оставлял строки в auth.sessions, refresh_tokens и mfa_amr_claims навсегда (на бесплатном плане
+-- срока входа нет). Оставляем 20 последних входов человека (по последнему использованию), остальное уходит каскадом.
+-- Вход никогда не отказывает: любая ошибка — молча, вход идёт (DJ2)
+-- Занятые прямо сейчас (обновление входа) не трогаем и не ждём дольше 0,2 с: вход не задерживается и не встаёт накрест
+create or replace function public.aac_session_cap() returns trigger
+language plpgsql set search_path = '' as $$
+declare lt text := current_setting('lock_timeout');
+begin
+  begin
+    perform set_config('lock_timeout', '200ms', true);
+    delete from auth.sessions where id in (select s.id from auth.sessions s where s.id in (select x.id from auth.sessions x
+      where x.user_id = new.user_id order by coalesce(x.updated_at, x.created_at) desc nulls last, x.id desc offset 20) for update skip locked);
+  exception when others then null;
+  end;
+  perform set_config('lock_timeout', lt, true);
+  return null;
+end $$;
+revoke execute on function public.aac_session_cap() from public, anon, authenticated;
+-- каждое обновление входа (~раз в час) — новая строка refresh_tokens; Supabase Auth сам убирает отозванные старше суток
+-- только с включённой уборкой (локально выключена). Делаем то же самое для этого входа, тем же правилом (DI2)
+create or replace function public.aac_token_cap() returns trigger
+language plpgsql set search_path = '' as $$
+declare lt text := current_setting('lock_timeout');
+begin
+  begin
+    perform set_config('lock_timeout', '200ms', true);
+    delete from auth.refresh_tokens where id in (select t.id from auth.refresh_tokens t where t.session_id = new.session_id
+      and t.revoked is true and t.updated_at < now() - interval '24 hours' limit 100 for update skip locked);
+  exception when others then null;
+  end;
+  perform set_config('lock_timeout', lt, true);
+  return null;
+end $$;
+revoke execute on function public.aac_token_cap() from public, anon, authenticated;
 do $t$ begin
   drop trigger if exists aac_session_ua on auth.sessions;
   create trigger aac_session_ua before insert or update of user_agent on auth.sessions for each row execute function public.aac_session_ua();
+  drop trigger if exists aac_session_cap on auth.sessions;
+  create trigger aac_session_cap after insert on auth.sessions for each row execute function public.aac_session_cap();
 exception when others then raise notice 'sessions trigger: %', sqlerrm;
+end $t$;
+do $t$ begin
+  drop trigger if exists aac_token_cap on auth.refresh_tokens;
+  create trigger aac_token_cap after insert on auth.refresh_tokens for each row execute function public.aac_token_cap();
+exception when others then raise notice 'refresh tokens trigger: %', sqlerrm;
 end $t$;
 
 -- аватарки, которые уже не стоят ни у кого в профиле (сменили, убрали, аккаунт удалён), старше часа.
@@ -2213,7 +2288,7 @@ begin
 end $$;
 create or replace function public.zz_store_acct() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
-declare col text := tg_argv[0]; un uuid; uo uuid; bn bigint := 0; bo bigint := 0; me uuid := auth.uid(); sup boolean;
+declare col text := tg_argv[0]; un uuid; uo uuid; bn bigint := 0; bo bigint := 0; me uuid := auth.uid(); sup boolean; sm boolean; k text := 'store';
   sys text[] := array['pub_prefs', 'last_msg_at', 'last_seen', 'xp', 'banned', 'confirmed', 'role'];
 begin
   -- удаление группы и уборка истёкших уже вычли место сообщений и реакций разом (sc_group_delete, sc_expired_purge, CO2)
@@ -2221,23 +2296,27 @@ begin
   if tg_op = 'UPDATE' and (to_jsonb(new) - sys) = (to_jsonb(old) - sys) then return null; end if;   -- только служебное
   if tg_op <> 'DELETE' then un := public.sc_try_uuid(to_jsonb(new)->>col); bn := octet_length((to_jsonb(new) - 'pub_prefs')::text); end if;
   if tg_op <> 'INSERT' then uo := public.sc_try_uuid(to_jsonb(old)->>col); bo := octet_length((to_jsonb(old) - 'pub_prefs')::text); end if;
-  -- чат поддержки и сообщения в нём — без предела: написать о проблеме можно и при полном месте (BC6).
+  -- сообщения в поддержке — своим счётчиком 'sup_store', до 10 МБ: написать о проблеме можно и при полном месте (BC6),
+  -- но и туда без конца не пишут (DJ1). Удалил — место вернулось. Сам чат поддержки — без предела. Ответы админов сайта
+  -- считаются (чтобы удаление вернуло точно), но без предела: они отвечают всем; снятый админ — с пределом со следующей записи
   -- Из служебных строк — только выход («вышел», «выгнал», «забанил»): иначе при полном месте не выйти и не выгнать (CG1).
   -- «Добавил», «создал» — как обычные; бесплатных выходов не больше 200 в сутки, дальше — тоже как обычные (CI1/CJ2)
+  sm := tg_table_name = 'messages' and exists(select 1 from public.chats c
+          where c.id = public.sc_try_uuid(coalesce(to_jsonb(new), to_jsonb(old))->>'chat_id') and c.kind = 'support');
+  if sm then k := 'sup_store'; end if;
   if tg_op <> 'DELETE' then
-    sup := (tg_table_name = 'chats' and to_jsonb(new)->>'kind' = 'support')
-        or (tg_table_name = 'messages' and exists(select 1 from public.chats c where c.id = public.sc_try_uuid(to_jsonb(new)->>'chat_id') and c.kind = 'support'));
+    sup := tg_table_name = 'chats' and to_jsonb(new)->>'kind' = 'support';
     if not sup and tg_op = 'INSERT' and tg_table_name = 'messages' and to_jsonb(new)->>'kind' = 'system' and un is not null
        and coalesce(substring(to_jsonb(new)->>'body' from '"e" *: *"([a-z]+)"'), '') in ('left', 'kicked', 'banned') then
       sup := public.quota_take(un, 'sys_free', 1, 200, interval '1 day');
     end if;
   end if;
   if uo is not null and (un is distinct from uo or bn < bo) then
-    update public.sc_quota set n = greatest(0, n - case when un is distinct from uo then bo else bo - bn end) where user_id = uo and kind = 'store';
+    update public.sc_quota set n = greatest(0, n - case when un is distinct from uo then bo else bo - bn end) where user_id = uo and kind = k;
   end if;
   if un is not null and (un is distinct from uo or bn > bo) then
-    if not public.quota_take(un, 'store', case when un is distinct from uo then bn else bn - bo end,
-                             case when me is distinct from un or sup then 9000000000000000000 else 50000000 end, interval '1000 years') then
+    if not public.quota_take(un, k, case when un is distinct from uo then bn else bn - bo end,
+                             case when me is distinct from un or sup or (sm and public.is_admin()) then 9000000000000000000 when sm then 10000000 else 50000000 end, interval '1000 years') then
       raise exception 'sc_err_store_full';
     end if;
   end if;
@@ -2288,12 +2367,17 @@ end $t$;
 insert into public.sc_quota(user_id, kind, n, win)
   select u, 'store', sum(b), now() from (
     select sender_id u, octet_length(to_jsonb(m)::text) b from public.messages m where sender_id is not null
+      and not exists(select 1 from public.chats c where c.id = m.chat_id and c.kind = 'support')   -- у них свой 'sup_store' (DJ1)
     union all select user_id, octet_length(to_jsonb(d)::text) from public.drafts d
     union all select user_id, octet_length(to_jsonb(r)::text) from public.reactions r
     union all select id, octet_length((to_jsonb(p) - 'pub_prefs')::text) from public.profiles p
     union all select owner_id, octet_length(to_jsonb(c)::text) from public.chats c where owner_id is not null
     union all select user_id, octet_length(to_jsonb(s)::text) from public.push_subs s) x
   group by u
+  on conflict (user_id, kind) do update set n = excluded.n;
+insert into public.sc_quota(user_id, kind, n, win)
+  select m.sender_id, 'sup_store', sum(octet_length(to_jsonb(m)::text)), now() from public.messages m join public.chats c on c.id = m.chat_id
+    where c.kind = 'support' and m.sender_id is not null group by m.sender_id
   on conflict (user_id, kind) do update set n = excluded.n;
 -- админу: сколько занимает вся база (бесплатно — 500 МБ; страница админа предупреждает с 80 %)
 create or replace function public.admin_db_size() returns bigint

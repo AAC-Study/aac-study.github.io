@@ -429,11 +429,12 @@ step('account can be deleted even with messages (text, system, deleted); message
   const m1 = ok(E, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'hi') returning id");
   ok(E, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'bye')");
   admin("select set_config('sc.internal', '1', false); insert into public.messages(chat_id, sender_id, kind, body) values (" + q(sid) + ", " + q(E) + ", 'system', 'x'); update public.messages set deleted = true where id = " + m1);
+  const ma = ok(A, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'admin here') returning id");
   admin("delete from auth.users where id = " + q(E));
   assert.strictEqual(admin("select count(*) from public.profiles where id = " + q(E)), '0', 'profile gone');
-  assert.strictEqual(admin("select count(*) || '|' || count(sender_id) from public.messages where chat_id = " + q(sid)), '3|0', 'messages kept, author cleared');
+  assert.strictEqual(admin("select count(*) || '|' || count(sender_id) from public.messages where chat_id = " + q(sid)), '4|1', 'messages kept, author cleared (the admin answer keeps its author)');
+  fails(A, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'anyone?')", 'sc_err_no_user');   // тред удалённого больше не растёт (DJ1)
   // a normal user still cannot clear the author of a message
-  const ma = ok(A, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'admin here') returning id");
   fails(A, "update public.messages set sender_id = null where id = " + ma, 'permission denied');
   assert.strictEqual(admin("select sender_id from public.messages where id = " + ma), A, 'author unchanged');
   // the one-off script given to the admin for 04.11 works too (sc.internal path)
@@ -2636,6 +2637,63 @@ step('round 55: own file data (user_metadata) over 512 bytes and Storage data ov
   assert.throws(() => admin("update storage.objects set user_metadata = jsonb_build_object('pad', repeat('y', 900)) where name = " + q(o + '/ok.jpg')), /file_meta_too_big/, 'update too');
   admin("update storage.objects set last_accessed_at = now() where name = " + q(o + '/ok.jpg'));   // другие правки строки — как раньше
   assert.strictEqual(admin("insert into auth.sessions(user_id, user_agent) values (" + q(o) + ", repeat('M', 7000)) returning char_length(user_agent)"), '512');
+});
+step('round 56: support messages have their own 10 MB, site admins delete there, a deleted author\'s thread stops growing (DJ1)', function () {
+  const s = newUser('Dj sup'), adm = newUser('Dj adm');
+  admin("update public.profiles set role = 'admin' where id = " + q(adm));
+  const sid = ok(s, rpc('sc_support_open', ''));
+  const st0 = admin("select coalesce((select n from public.sc_quota where user_id = " + q(s) + " and kind = 'store'), 0)");
+  const m1 = ok(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'help please') returning id");
+  const sup = () => Number(admin("select coalesce((select n from public.sc_quota where user_id = " + q(s) + " and kind = 'sup_store'), 0)"));
+  assert.ok(sup() > 0, 'counted in sup_store');
+  assert.strictEqual(admin("select coalesce((select n from public.sc_quota where user_id = " + q(s) + " and kind = 'store'), 0)"), st0, 'not in store');
+  admin("update public.sc_quota set n = 50000000 where user_id = " + q(s) + " and kind = 'store'");
+  ok(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'store full, support still works')");
+  admin("update public.sc_quota set n = 10000000 where user_id = " + q(s) + " and kind = 'sup_store'");
+  fails(s, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'too much')", 'sc_err_store_full');
+  admin("update public.sc_quota set n = 1000 where user_id = " + q(s) + " and kind = 'sup_store'");
+  const am = ok(adm, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'admin answer') returning id");
+  admin("insert into public.sc_quota(user_id, kind, n, win) values (" + q(adm) + ", 'sup_store', 10000000, now()) on conflict (user_id, kind) do update set n = 10000000");
+  ok(adm, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'admins answer everyone: no cap')");
+  // снятый админ уходит из чужой поддержки; в своей — с пределом, как все (прошлые ответы в счётчике остаются)
+  admin("update public.profiles set role = 'student' where id = " + q(adm));
+  const own = ok(adm, rpc('sc_support_open', ''));
+  fails(adm, "insert into public.messages(chat_id, body) values (" + q(own) + ", 'ex-admin over the cap')", 'sc_err_store_full');
+  admin("update public.profiles set role = 'admin' where id = " + q(adm));
+  fails(s, rpc('sc_delete_message', am), 'sc_err_no_rights');   // автор поддержки чужое не удаляет
+  ok(adm, rpc('sc_delete_message', m1));   // админ сайта — может
+  assert.ok(sup() < 1000, 'refunded: ' + sup());
+  assert.strictEqual(admin("select deleted from public.messages where id = " + m1), 't');
+  admin("delete from auth.users where id = " + q(s));
+  assert.ok(Number(admin("select count(*) from public.messages where chat_id = " + q(sid))) >= 3, 'history kept');
+  fails(adm, "insert into public.messages(chat_id, body) values (" + q(sid) + ", 'anyone there?')", 'sc_err_no_user');
+  ok(adm, rpc('sc_delete_message', am));   // убрать — можно
+  const s2 = newUser('Dj sup two'), sid2 = ok(s2, rpc('sc_support_open', ''));
+  ok(adm, "insert into public.messages(chat_id, body) values (" + q(sid2) + ", 'live thread works')");
+});
+step('round 56: group notifications go with the group, one "accepted" per pair, older than 60 days age out (DJ3)', function () {
+  const x = newUser('Dj nx'), y = newUser('Dj ny');
+  befriend(x, y);
+  ok(x, rpc('sc_friend_remove', q(y)));
+  befriend(x, y);
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(x) + " and actor_id = " + q(y) + " and kind = 'accepted'"), '1');
+  admin("delete from public.sc_rate where user_id = " + q(x));
+  const g = ok(x, rpc('sc_create_group', "'Dj grp', array[" + q(y) + "]::uuid[]"));
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where chat_id = " + q(g)), '1');
+  ok(x, rpc('sc_group_delete', q(g)));
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where chat_id = " + q(g)), '0', 'gone with the group');
+  admin("insert into public.sc_notifications(user_id, kind, actor_id, created_at) values (" + q(y) + ", 'request', " + q(x) + ", now() - interval '61 days'), (" + q(y) + ", 'request', " + q(x) + ", now() - interval '59 days')");
+  admin("select public.sc_expired_purge(1)");
+  assert.strictEqual(admin("select count(*) from public.sc_notifications where user_id = " + q(y) + " and created_at < now() - interval '50 days'"), '1', 'only the 61-day one went');
+});
+step('round 56: file names over 1024 bytes refused in any bucket; User-Agent cut by bytes; 20 sign-ins per person (DI1, DI2, DJ2)', function () {
+  const o = newUser('Di own'), R = "insert into storage.objects(bucket_id, name, owner, metadata) values ";
+  assert.throws(() => admin(R + "('other', " + q(o + '/' + 'n'.repeat(1100)) + ", " + q(o) + ", '{}')"), /sc_err_generic/);
+  admin(R + "('other', " + q((o + '/' + 'n'.repeat(1100)).slice(0, 1024)) + ", " + q(o) + ", '{}')");
+  assert.strictEqual(admin("insert into auth.sessions(user_id, user_agent) values (" + q(o) + ", repeat('Я', 400) || 'x') returning octet_length(user_agent) || '/' || char_length(user_agent)"), '512/256');
+  admin("insert into auth.sessions(user_id, updated_at) select " + q(o) + ", now() - make_interval(mins => i) from generate_series(1, 30) i");
+  assert.strictEqual(admin("select count(*) from auth.sessions where user_id = " + q(o)), '20');
+  assert.strictEqual(admin("select count(*) from auth.sessions where user_id = " + q(o) + " and user_agent is not null"), '1', 'the newest (just used) stays');
 });
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
