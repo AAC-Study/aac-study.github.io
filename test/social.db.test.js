@@ -2697,6 +2697,30 @@ step('round 56: file names over 1024 bytes refused in any bucket; User-Agent cut
   assert.strictEqual(admin("select count(*) from auth.sessions where user_id = " + q(o)), '20');
   assert.strictEqual(admin("select count(*) from auth.sessions where user_id = " + q(o) + " and user_agent is not null"), '1', 'the newest (just used) stays');
 });
+step('round 58: at a full space a shortening first edit passes, a growing one is refused; deleting a support chat refunds sup_store (DM1, DN2)', function () {
+  const x = newUser('Dm ex'), y = newUser('Dm ey');
+  befriend(x, y);
+  admin("delete from public.sc_rate where user_id = " + q(x));
+  const g = ok(x, rpc('sc_create_group', "'Dm grp', array[" + q(y) + "]::uuid[]"));
+  const sid = ok(x, rpc('sc_support_open', ''));
+  const cap = { store: 50000000, sup_store: 10000000 };
+  for (const [chat, kind, code] of [[g, 'store', 'sc_err_store_full'], [sid, 'sup_store', 'sc_err_sup_full']]) {
+    admin("delete from public.sc_rate where user_id = " + q(x));
+    const m = ok(x, "insert into public.messages(chat_id, body) values (" + q(chat) + ", 'a fairly long first text here') returning id");
+    const m2 = ok(x, "insert into public.messages(chat_id, body) values (" + q(chat) + ", 'short') returning id");
+    admin("update public.sc_quota set n = " + cap[kind] + " where user_id = " + q(x) + " and kind = " + q(kind));
+    admin("delete from public.sc_rate where user_id = " + q(x));
+    ok(x, "update public.messages set body = 'shorter now' where id = " + m);   // первая правка: +отметка «изменено», текст короче
+    fails(x, "update public.messages set body = 'a much longer text than it was before' where id = " + m2, code);
+    assert.ok(Number(admin("select n from public.sc_quota where user_id = " + q(x) + " and kind = " + q(kind))) >= cap[kind] - 20, kind + ' still counted exactly');
+  }
+  admin("update public.sc_quota set n = 1000 where user_id = " + q(x) + " and kind in ('store', 'sup_store')");
+  const supB = admin("select sum(octet_length(to_jsonb(m)::text)) from public.messages m where chat_id = " + q(sid));
+  const row = admin("select octet_length(to_jsonb(c)::text) from public.chats c where id = " + q(sid));   // сама строка чата — в 'store'
+  admin("delete from public.chats where id = " + q(sid));   // как из Dashboard: каскад
+  assert.strictEqual(admin("select n from public.sc_quota where user_id = " + q(x) + " and kind = 'sup_store'"), String(Math.max(0, 1000 - supB)), 'messages refunded from sup_store');
+  assert.strictEqual(admin("select n from public.sc_quota where user_id = " + q(x) + " and kind = 'store'"), String(1000 - row), 'store: only the chat row');
+});
 step('anon gets nothing', function () {
   const r = as('', "set role anon; select count(*) from public.messages");
   assert.ok(!r.ok && /permission denied/.test(r.err), r.err || r.out);

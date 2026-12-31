@@ -2291,6 +2291,7 @@ end $$;
 create or replace function public.zz_store_acct() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare col text := tg_argv[0]; un uuid; uo uuid; bn bigint := 0; bo bigint := 0; me uuid := auth.uid(); sup boolean; sm boolean; k text := 'store';
+  grow boolean := true;
   sys text[] := array['pub_prefs', 'last_msg_at', 'last_seen', 'xp', 'banned', 'confirmed', 'role'];
 begin
   -- удаление группы и уборка истёкших уже вычли место сообщений и реакций разом (sc_group_delete, sc_expired_purge, CO2)
@@ -2303,8 +2304,10 @@ begin
   -- считаются (чтобы удаление вернуло точно), но без предела: они отвечают всем; снятый админ — с пределом со следующей записи
   -- Из служебных строк — только выход («вышел», «выгнал», «забанил»): иначе при полном месте не выйти и не выгнать (CG1).
   -- «Добавил», «создал» — как обычные; бесплатных выходов не больше 200 в сутки, дальше — тоже как обычные (CI1/CJ2)
-  sm := tg_table_name = 'messages' and exists(select 1 from public.chats c
-          where c.id = public.sc_try_uuid(coalesce(to_jsonb(new), to_jsonb(old))->>'chat_id') and c.kind = 'support');
+  -- чат поддержки удалён целиком (Dashboard/SQL): его строки уже нет, вид оставил sc_chat_del_kind (DN2)
+  sm := tg_table_name = 'messages' and (exists(select 1 from public.chats c
+          where c.id = public.sc_try_uuid(coalesce(to_jsonb(new), to_jsonb(old))->>'chat_id') and c.kind = 'support')
+        or (tg_op = 'DELETE' and position((to_jsonb(old)->>'chat_id') || ',' in coalesce(current_setting('sc.sup_del', true), '')) > 0));
   if sm then k := 'sup_store'; end if;
   if tg_op <> 'DELETE' then
     sup := tg_table_name = 'chats' and to_jsonb(new)->>'kind' = 'support';
@@ -2313,12 +2316,18 @@ begin
       sup := public.quota_take(un, 'sys_free', 1, 200, interval '1 day');
     end if;
   end if;
+  -- правка, где сам текст не вырос: считаем точно, но не отказываем — первая правка добавляет только отметку
+  -- «изменено» (~30 байт), и при полном месте не давала даже сократить сообщение (DM1)
+  if tg_op = 'UPDATE' and un = uo then
+    grow := octet_length((to_jsonb(new) - array['pub_prefs', 'edited_at', 'updated_at'])::text)
+          > octet_length((to_jsonb(old) - array['pub_prefs', 'edited_at', 'updated_at'])::text);
+  end if;
   if uo is not null and (un is distinct from uo or bn < bo) then
     update public.sc_quota set n = greatest(0, n - case when un is distinct from uo then bo else bo - bn end) where user_id = uo and kind = k;
   end if;
   if un is not null and (un is distinct from uo or bn > bo) then
     if not public.quota_take(un, k, case when un is distinct from uo then bn else bn - bo end,
-                             case when me is distinct from un or sup or (sm and public.is_admin()) then 9000000000000000000 when sm then 10000000 else 50000000 end, interval '1000 years') then
+                             case when me is distinct from un or sup or not grow or (sm and public.is_admin()) then 9000000000000000000 when sm then 10000000 else 50000000 end, interval '1000 years') then
       if sm then raise exception 'sc_err_sup_full'; end if;   -- своё место у поддержки — свой текст (DL3)
       raise exception 'sc_err_store_full';
     end if;
@@ -2330,6 +2339,15 @@ begin
   if tg_op = 'DELETE' and tg_table_name = 'profiles' then delete from public.sc_quota where user_id = old.id; end if;   -- аккаунт удалён
   return null;
 end $$;
+-- удаление чата поддержки: вид — в настройку транзакции до каскада, сообщения вычтутся из 'sup_store' (DN2). Замков не берёт
+create or replace function public.sc_chat_del_kind() returns trigger
+language plpgsql set search_path = public, pg_temp as $$
+begin
+  if old.kind = 'support' then perform set_config('sc.sup_del', coalesce(current_setting('sc.sup_del', true), '') || old.id::text || ',', true); end if;
+  return old;
+end $$;
+drop trigger if exists sc_chat_del_kind on public.chats;
+create trigger sc_chat_del_kind before delete on public.chats for each row execute function public.sc_chat_del_kind();
 do $t$
 declare x text[];
 begin
